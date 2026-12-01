@@ -232,6 +232,72 @@ async fn sqlite_backup_and_restore_round_trip_all_rows_and_report_real_verificat
     );
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn sqlite_copy_rechecks_output_directories_between_stages() {
+    for during_preflight in [true, false] {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        let bound = root.join("bound");
+        let elsewhere = root.join("elsewhere");
+        let original = root.join("original");
+        std::fs::create_dir(&bound).unwrap();
+        std::fs::create_dir(&elsewhere).unwrap();
+        let source_path = root.join("source.db");
+        seed(&source_path).await;
+        let source = endpoint(&source_path);
+        let archive = if during_preflight { &bound } else { root }.join("archive.db");
+        let target = if during_preflight { root } else { &bound }.join("target.db");
+        let destination = endpoint(&target);
+        let request = spec(
+            DataOperation::Copy,
+            Some(&source),
+            Some(&destination),
+            &archive,
+        );
+        let connector = DatabaseConnector::new();
+        let cancellation = CancellationToken::new();
+        let plan = native::plan(
+            &request,
+            Some(&source),
+            Some(&destination),
+            &connector,
+            &cancellation,
+        )
+        .await
+        .unwrap();
+        let redirected = elsewhere.clone();
+        let progress = Arc::new(move |event: DataJobProgress| {
+            if (during_preflight && event.status == DataJobStatus::Preflight)
+                || (!during_preflight && event.completed_backup.is_some())
+            {
+                std::fs::rename(&bound, &original).unwrap();
+                std::os::unix::fs::symlink(&redirected, &bound).unwrap();
+            }
+        });
+        let error = native::execute(
+            &request,
+            &plan,
+            Some(&source),
+            Some(&destination),
+            &connector,
+            &cancellation,
+            progress,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            format!("{error:#}").contains("output directory changed"),
+            "{error:#}"
+        );
+        assert_eq!(std::fs::read_dir(elsewhere).unwrap().count(), 0);
+        assert!(!target.exists());
+        if !during_preflight {
+            assert_eq!(count(&archive).await, 800);
+        }
+    }
+}
+
 #[tokio::test]
 async fn sqlite_copy_creates_new_database_and_keeps_complete_backup() {
     let directory = tempfile::tempdir().unwrap();

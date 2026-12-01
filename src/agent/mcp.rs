@@ -28,10 +28,51 @@ use super::{
     service::AgentService,
 };
 
+mod data_tasks;
+use data_tasks::McpDataTasks;
+
+/// Archive directories explicitly authorized when the MCP server starts.
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct DataOperationDirs {
+    pub backup: Option<PathBuf>,
+    pub restore: Option<PathBuf>,
+    pub copy: Option<PathBuf>,
+}
+
+impl DataOperationDirs {
+    fn resolve(mut self, root: &Path) -> anyhow::Result<Self> {
+        for (flag, setting) in [
+            ("--backup-dir", &mut self.backup),
+            ("--restore-dir", &mut self.restore),
+            ("--copy-dir", &mut self.copy),
+        ] {
+            if let Some(path) = setting {
+                *path = project_data_path(root, path, true)
+                    .map_err(|error| anyhow::anyhow!("{flag}: {error}"))?;
+                anyhow::ensure!(path.is_dir(), "{flag} requires an existing directory.");
+            }
+        }
+        Ok(self)
+    }
+
+    fn allows(&self, spec: &DataJobSpec) -> bool {
+        let directory = match spec.operation {
+            DataOperation::Backup => &self.backup,
+            DataOperation::Restore => &self.restore,
+            DataOperation::Copy => &self.copy,
+        };
+        directory
+            .as_ref()
+            .is_some_and(|dir| spec.artifact.starts_with(dir))
+    }
+}
+
 #[derive(Clone)]
 pub struct AgentMcpServer {
     service: Arc<AgentService>,
     policy: WritePolicy,
+    data_dirs: DataOperationDirs,
+    data_tasks: Arc<McpDataTasks>,
     tool_router: ToolRouter<Self>,
 }
 
@@ -103,6 +144,18 @@ pub struct DataEndpointInput {
     pub database: String,
 }
 
+impl TryFrom<DataEndpointInput> for DataEndpoint {
+    type Error = String;
+
+    fn try_from(input: DataEndpointInput) -> Result<Self, Self::Error> {
+        Ok(Self {
+            profile_id: Uuid::parse_str(&input.profile_id)
+                .map_err(|_| "The task references an unavailable connection.".to_owned())?,
+            database: input.database,
+        })
+    }
+}
+
 #[derive(Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct PlanDataOperationInput {
@@ -116,21 +169,14 @@ impl TryFrom<PlanDataOperationInput> for DataJobSpec {
     type Error = String;
 
     fn try_from(input: PlanDataOperationInput) -> Result<Self, Self::Error> {
-        let endpoint = |input: DataEndpointInput| {
-            Ok::<_, String>(DataEndpoint {
-                profile_id: Uuid::parse_str(&input.profile_id)
-                    .map_err(|_| "The task references an unavailable connection.".to_owned())?,
-                database: input.database,
-            })
-        };
         Ok(Self {
             operation: match input.operation {
                 DataOperationInput::Backup => DataOperation::Backup,
                 DataOperationInput::Restore => DataOperation::Restore,
                 DataOperationInput::Copy => DataOperation::Copy,
             },
-            source: input.source.map(endpoint).transpose()?,
-            destination: input.destination.map(endpoint).transpose()?,
+            source: input.source.map(DataEndpoint::try_from).transpose()?,
+            destination: input.destination.map(DataEndpoint::try_from).transpose()?,
             artifact: PathBuf::from(input.artifact),
             tools: NativeToolPaths::default(),
         })
@@ -149,20 +195,36 @@ pub struct GetDataTaskInput {
     pub id: String,
 }
 
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ExecuteBackupInput {
+    /// ID of a backup plan reviewed in this MCP session.
+    pub plan_id: String,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ExecuteDestinationInput {
+    pub plan_id: String,
+    /// Exact destination from the reviewed plan, including the new database name or SQLite path.
+    pub destination: DataEndpointInput,
+}
+
 #[derive(Serialize)]
-struct McpDataOperationPlan {
+struct McpDataOperationPlan<'a> {
     review_only: bool,
     execution_available: bool,
     message: &'static str,
-    plan: DataJobPlan,
+    plan: &'a DataJobPlan,
 }
 
 #[derive(Debug, Serialize)]
-struct McpContext {
+struct McpContext<'a> {
     #[serde(flatten)]
     context: crate::agent::types::AgentContext,
     server_write_policy: &'static str,
     write_capability: McpWriteCapability,
+    data_operation_dirs: &'a DataOperationDirs,
 }
 
 #[derive(Debug, Serialize)]
@@ -174,15 +236,36 @@ struct McpWriteCapability {
 
 impl AgentMcpServer {
     pub fn new(service: AgentService, policy: WritePolicy) -> Self {
+        Self::configured(service, policy, DataOperationDirs::default())
+    }
+
+    fn configured(
+        service: AgentService,
+        policy: WritePolicy,
+        data_dirs: DataOperationDirs,
+    ) -> Self {
+        let mut tool_router = Self::tool_router();
+        for (tool, directory) in [
+            ("execute_backup", &data_dirs.backup),
+            ("execute_restore", &data_dirs.restore),
+            ("execute_copy", &data_dirs.copy),
+        ] {
+            if directory.is_none() {
+                tool_router.remove_route(tool);
+            }
+        }
         Self {
             service: Arc::new(service),
             policy,
-            tool_router: Self::tool_router(),
+            data_dirs,
+            data_tasks: Arc::new(McpDataTasks::default()),
+            tool_router,
         }
     }
 
     pub async fn serve_stdio(self) -> anyhow::Result<()> {
         let agent_service = self.service.clone();
+        let tasks = self.data_tasks.clone();
         let service = match ServiceExt::serve(self, stdio()).await {
             Ok(service) => service,
             Err(error) => {
@@ -191,6 +274,7 @@ impl AgentMcpServer {
             }
         };
         let result = service.waiting().await;
+        tasks.shutdown().await;
         agent_service.shutdown().await;
         result?;
         Ok(())
@@ -221,6 +305,7 @@ impl AgentMcpServer {
             context,
             server_write_policy: self.policy.as_str(),
             write_capability,
+            data_operation_dirs: &self.data_dirs,
         })
         .map_err(|error| error.to_string())
     }
@@ -272,6 +357,34 @@ impl AgentMcpServer {
         }
         Ok(json)
     }
+
+    async fn start_reviewed_task(
+        &self,
+        operation: DataOperation,
+        plan_id: &str,
+        destination: Option<DataEndpoint>,
+    ) -> Result<String, String> {
+        let id = Uuid::parse_str(plan_id).map_err(|_| "Invalid data plan ID.".to_owned())?;
+        let service = self.service.data_job_service().map_err(|e| e.to_string())?;
+        let response = self.data_result_json(&serde_json::json!({ "task_id": id }))?;
+        let validate = |plan: &DataJobPlan, service: &DataJobService| {
+            let mut spec = plan.spec.clone();
+            self.scope_data_paths(service, &mut spec, true)?;
+            if spec != plan.spec || !self.data_dirs.allows(&spec) {
+                return Err(
+                    "The reviewed paths changed or the archive directory is unauthorized.".into(),
+                );
+            }
+            if spec.destination != destination {
+                return Err("The supplied destination must match the reviewed destination.".into());
+            }
+            Ok(())
+        };
+        self.data_tasks
+            .start(id, operation, service, self.policy, validate)
+            .await?;
+        Ok(response)
+    }
 }
 
 #[tool_router(router = tool_router)]
@@ -291,7 +404,7 @@ impl AgentMcpServer {
 
     #[tool(
         name = "plan_data_operation",
-        description = "Review a native backup, restore, or same-engine copy plan. This tool only performs read-only preflight; it does not create archives or databases or execute the plan. Artifact and SQLite paths must be inside the current project; relative paths use the project root. Destination restrictions from --write-policy and the profile apply. Native executables cannot be selected through MCP. Execute a reviewed operation separately through the LazyDB CLI or TUI.",
+        description = "Review a native backup, restore, or same-engine copy. Preflight does not create archives or databases. Paths are relative to the project root. See get_context for authorized archive directories. If execution_available is true, call the matching execution tool with plan.id. For restore/copy also pass plan.spec.destination unchanged. Database write policy and profile restrictions apply.",
         annotations(read_only_hint = true, destructive_hint = false)
     )]
     async fn plan_data_operation(
@@ -321,12 +434,69 @@ impl AgentMcpServer {
             .plan(spec, self.policy, CancellationToken::new())
             .await
             .map_err(|error| error.to_string())?;
-        self.data_result_json(&McpDataOperationPlan {
+        let execution_available = self.data_dirs.allows(&plan.spec);
+        let message = if execution_available {
+            "Reviewed only; no output artifact or destination database was created. Use the matching execution tool in this session, then poll get_data_task with the returned task_id."
+        } else {
+            "Review only: no output artifact or destination database was created. MCP execution requires an authorized archive directory for this operation. See get_context or execute through the LazyDB CLI or TUI."
+        };
+        let result = self.data_result_json(&McpDataOperationPlan {
             review_only: true,
-            execution_available: false,
-            message: "Review only: no backup, restore, or copy was executed; no output artifact or destination database was created. Use the LazyDB CLI or TUI to execute a reviewed operation.",
-            plan,
-        })
+            execution_available,
+            message,
+            plan: &plan,
+        })?;
+        if execution_available {
+            self.data_tasks.remember(plan)?;
+        }
+        Ok(result)
+    }
+
+    #[tool(
+        name = "execute_backup",
+        description = "Start the reviewed full-database backup in the authorized backup directory. Writes an archive and manifest. The returned task_id identifies a started task; poll get_data_task for its outcome.",
+        annotations(read_only_hint = false, destructive_hint = false)
+    )]
+    async fn execute_backup(
+        &self,
+        input: Parameters<ExecuteBackupInput>,
+    ) -> Result<String, String> {
+        self.start_reviewed_task(DataOperation::Backup, &input.0.plan_id, None)
+            .await
+    }
+
+    #[tool(
+        name = "execute_restore",
+        description = "Start a reviewed restore from the authorized archive directory into the specified new database or SQLite file. Pass the exact destination from plan.spec.destination. Poll get_data_task with the returned task_id.",
+        annotations(read_only_hint = false, destructive_hint = true)
+    )]
+    async fn execute_restore(
+        &self,
+        input: Parameters<ExecuteDestinationInput>,
+    ) -> Result<String, String> {
+        self.start_reviewed_task(
+            DataOperation::Restore,
+            &input.0.plan_id,
+            Some(input.0.destination.try_into()?),
+        )
+        .await
+    }
+
+    #[tool(
+        name = "execute_copy",
+        description = "Start a reviewed same-engine copy into the specified new database or SQLite file and retain the intermediate archive. Pass the exact destination from plan.spec.destination. Poll get_data_task with the returned task_id.",
+        annotations(read_only_hint = false, destructive_hint = true)
+    )]
+    async fn execute_copy(
+        &self,
+        input: Parameters<ExecuteDestinationInput>,
+    ) -> Result<String, String> {
+        self.start_reviewed_task(
+            DataOperation::Copy,
+            &input.0.plan_id,
+            Some(input.0.destination.try_into()?),
+        )
+        .await
     }
 
     #[tool(
@@ -568,6 +738,23 @@ pub async fn run(
     policy: WritePolicy,
     config: Option<PathBuf>,
 ) -> anyhow::Result<()> {
+    run_with_data_dirs(
+        project,
+        connection,
+        policy,
+        config,
+        DataOperationDirs::default(),
+    )
+    .await
+}
+
+pub async fn run_with_data_dirs(
+    project: Option<PathBuf>,
+    connection: Option<String>,
+    policy: WritePolicy,
+    config: Option<PathBuf>,
+    dirs: DataOperationDirs,
+) -> anyhow::Result<()> {
     let project = server_project(
         project,
         std::env::var_os("CLAUDE_PROJECT_DIR").map(PathBuf::from),
@@ -576,7 +763,10 @@ pub async fn run(
     if let Some(selector) = connection.as_deref() {
         service.select(Some(selector))?;
     }
-    AgentMcpServer::new(service, policy).serve_stdio().await
+    let dirs = dirs.resolve(service.project_root())?;
+    AgentMcpServer::configured(service, policy, dirs)
+        .serve_stdio()
+        .await
 }
 
 fn server_project(explicit: Option<PathBuf>, client_project: Option<PathBuf>) -> Option<PathBuf> {
@@ -586,6 +776,26 @@ fn server_project(explicit: Option<PathBuf>, client_project: Option<PathBuf>) ->
 #[cfg(test)]
 mod project_tests {
     use super::*;
+
+    #[test]
+    fn archive_permissions_require_existing_project_directories() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap().join("project");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(root.join("file"), b"").unwrap();
+        for invalid in ["file", "missing", ".."] {
+            let dirs = DataOperationDirs {
+                restore: Some(invalid.into()),
+                ..Default::default()
+            };
+            assert!(
+                dirs.resolve(&root)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("--restore-dir")
+            );
+        }
+    }
 
     #[test]
     fn resolves_each_client_project_at_startup_without_pinning_setup_directory() {

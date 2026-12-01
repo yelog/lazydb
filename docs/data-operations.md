@@ -212,14 +212,82 @@ generic resume from an arbitrary committed batch is not supported.
 
 ## MCP
 
-The MCP server exposes:
+By default, the MCP server can review a plan with `plan_data_operation` and
+inspect task history with `list_data_tasks` and `get_data_task`. Enable each
+execution tool separately in the server's launch arguments. `get_context`
+reports the absolute paths of the enabled directories in `data_operation_dirs`.
 
-- `plan_data_operation`: read-only preflight and review.
-- `list_data_tasks`: bounded task history.
-- `get_data_task`: one task's status and verification.
+| Server option | Execution tool | Files in the configured directory |
+| --- | --- | --- |
+| `--backup-dir DIR` | `execute_backup` | New backup archive and its sidecar |
+| `--restore-dir DIR` | `execute_restore` | Archive to restore into a new database or SQLite file |
+| `--copy-dir DIR` | `execute_copy` | New intermediate archive and its sidecar for a same-engine copy |
 
-These tools do not execute backups or restores. Destination write-policy
-checks still apply during planning. Only visible connections and
-project-contained archive/SQLite paths are accepted; relative paths resolve
-against the project root. MCP cannot select arbitrary native executables.
-Execute operations through the TUI or CLI.
+Each directory must already exist inside the project. Relative paths resolve
+from the project root, including the `artifact` path supplied during planning.
+Choose archive directories whose contents and permissions you control. Restore
+only trusted archives, since native restore executes their database definitions.
+This example allows backups in an existing `backups` directory while keeping
+database writes disabled.
+
+```sh
+lazydb mcp serve --project . --backup-dir backups --write-policy deny
+```
+
+Use `list_connections` to find the source connection's UUID. To back up
+`orders`, call `plan_data_operation` with that UUID and an unused archive path.
+
+```json
+{
+  "operation": "backup",
+  "source": {"profile_id": "<source UUID>", "database": "orders"},
+  "artifact": "backups/orders.dump"
+}
+```
+
+Review the resolved source, archive, and warnings.
+When the response has `execution_available: true`, pass `plan.id` to
+`execute_backup` as `{"plan_id": "..."}` in the same MCP session.
+
+For a development or staging destination, this example enables restore from
+an existing `incoming` directory and copy through an existing `copies`
+directory.
+
+```sh
+lazydb mcp serve --project . --write-policy non-production \
+  --restore-dir incoming --copy-dir copies
+```
+
+Plan a restore with an archive such as `incoming/orders.dump`, or a copy
+with a source database and an unused path such as `copies/orders.dump`.
+Review the new destination in each case. Pass both `plan.id` and the exact
+`plan.spec.destination` object to `execute_restore` or `execute_copy`.
+
+```json
+{
+  "plan_id": "<plan.id>",
+  "destination": {"profile_id": "<destination UUID>", "database": "orders_restored"}
+}
+```
+
+For SQLite, use the absolute destination file path returned in the plan.
+SQLite source and destination files must stay within the project. Restore
+and copy also require a writable destination profile and a `--write-policy`
+that permits writes to its environment. Backup can use a read-only source.
+All operations use connections visible to the project and server-selected
+native tools. Starting the server with the global `--read-only` flag forces
+its database write policy to `deny`. Planning, execution, and task history
+use the current saved connection profiles. If a profile changes after review,
+create a fresh plan before executing.
+
+Each execution tool returns a `task_id` after the initial task record is
+saved. Pass it to `get_data_task` as `{"id": "<task_id>"}` and check the final
+status and verification results. If the client loses the startup response,
+use the reviewed plan ID to look up the task. A completed backup's
+`outcome` includes the archive path, byte count, and SHA-256.
+If a restore fails, check the task to see whether the operation left a
+partial destination before retrying with a fresh plan. Keep the MCP server
+running until the task finishes. Each session retains its latest 32 pending
+executable plans. Review a fresh plan if the server restarts or the plan has
+been evicted. For client configuration, see
+[coding agent database access](coding-agent-access.md#native-data-operations).

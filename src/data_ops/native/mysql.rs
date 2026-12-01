@@ -792,7 +792,7 @@ pub(super) async fn execute(
         ..NativeOutcome::default()
     };
     let artifact = if let Some(source) = source {
-        let output = common::output_path(&spec.artifact)?;
+        let output = spec.artifact.clone();
         let stage = StagedArtifact::new(&output)?;
         let partial = stage.path().to_path_buf();
         let dumped = async {

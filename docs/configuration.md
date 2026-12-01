@@ -335,9 +335,10 @@ machine-readable and operational commands are:
 | `lazydb migrate-home --to PATH [--dry-run] [--yes] [--json]` | Move the complete Unix application root |
 
 Agent and MCP execution options include `--project`, `--connection`, `--limit`,
-`--sql`, `--file`, and `--write-policy`; MCP `serve` also accepts `--project`
-and `--connection`. The MCP and agent execution write policy defaults to
-`deny`; see [Coding-Agent Database Access](coding-agent-access.md).
+`--sql`, `--file`, and `--write-policy`. The default database write policy is
+`deny`. For MCP, `serve` also accepts `--backup-dir DIR`, `--restore-dir DIR`
+and `--copy-dir DIR` to enable individual native operations in existing project
+directories. See [Coding-Agent Database Access](coding-agent-access.md#native-data-operations).
 
 ## ClickHouse Profiles
 

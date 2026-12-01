@@ -19,7 +19,15 @@ pub struct DataJobStore {
 }
 
 pub struct DataJobLock {
-    _file: File,
+    file: File,
+}
+
+impl Drop for DataJobLock {
+    fn drop(&mut self) {
+        // A concurrently spawned native client can briefly inherit the open
+        // file before exec. Release the lock when its owning task finishes.
+        let _ = self.file.unlock();
+    }
 }
 
 impl DataJobStore {
@@ -114,7 +122,7 @@ impl DataJobStore {
         }
         let file = options.open(directory.join(format!("{key}.lock")))?;
         match file.try_lock() {
-            Ok(()) => Ok(Some(DataJobLock { _file: file })),
+            Ok(()) => Ok(Some(DataJobLock { file })),
             Err(fs::TryLockError::WouldBlock) => Ok(None),
             Err(fs::TryLockError::Error(error)) => Err(error.into()),
         }
@@ -221,4 +229,23 @@ pub(crate) fn sync_directory(path: &Path) -> anyhow::Result<()> {
     #[cfg(not(unix))]
     let _ = path;
     Ok(())
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::DataJobStore;
+
+    #[test]
+    fn a_duplicate_descriptor_does_not_prolong_the_task_lock() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = DataJobStore::new(directory.path().to_owned());
+        let owner = store.lock_resource("archive").unwrap();
+        let inherited = owner.file.try_clone().unwrap();
+        assert!(store.lock_resource("archive").is_err());
+        drop(owner);
+        let next = store.lock_resource("archive").unwrap();
+        drop(inherited);
+        assert!(store.lock_resource("archive").is_err());
+        drop(next);
+    }
 }

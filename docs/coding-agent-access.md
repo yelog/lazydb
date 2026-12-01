@@ -64,7 +64,8 @@ credential references, and encrypted credential payloads are never returned.
 | Layer | Responsibility |
 | --- | --- |
 | Database role and grants | Final data and write authority |
-| LazyDB profile and MCP `--write-policy` | Server-side operation ceiling |
+| LazyDB profile and MCP `--write-policy` | Database write permissions |
+| MCP `--backup-dir`, `--restore-dir`, and `--copy-dir` | Enable each native operation and scope its archive paths |
 | Agent MCP permission configuration | Tool visibility and human approval |
 
 MCP annotations and `AGENTS.md` are guidance, not authorization. Use a real
@@ -76,6 +77,26 @@ Approving an MCP tool call only permits OpenCode to send the request. It does
 not override the LazyDB process policy. If the MCP command contains
 `--write-policy deny`, every `execute_change` and `execute_file` call is
 rejected after client approval and before database connection.
+
+### Native data operations
+
+`lazydb mcp setup` leaves backup, restore, and copy execution disabled.
+To enable an operation, add its directory option to your client's LazyDB
+server command and restart the MCP server. For example, append
+`"--backup-dir", "backups"` to the argument list to enable backups in an
+existing `backups` directory under the project root. Backup works with
+`--write-policy deny`.
+Restore and copy each require their own directory option, a writable
+destination profile and a write policy that permits the target environment.
+
+If your client restricts tool visibility, include `plan_data_operation`,
+`get_data_task` and the execution tools you enabled. In a Codex configuration
+with an `enabled_tools` list, add those tool names to the list. To request
+approval for each execution, add the matching action to your client's
+permissions. For example, use the `ask` effect on `lazydb_execute_restore`
+in OpenCode, or add `mcp__lazydb__execute_restore` to Claude Code's
+`permissions.ask` array. Backup and copy have corresponding actions.
+See [the MCP planning and execution workflow](data-operations.md#mcp).
 
 ## Codex
 

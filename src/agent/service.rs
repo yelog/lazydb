@@ -31,6 +31,7 @@ pub struct AgentService {
     pub(super) max_rows: usize,
     pub(super) max_result_bytes: usize,
     data_job_store: Option<DataJobStore>,
+    profile_store: Option<ProfileStore>,
 }
 
 impl AgentService {
@@ -75,9 +76,11 @@ impl AgentService {
         let ssh = crate::persistence::settings::AppSettings::load(paths.settings_file())
             .map(|settings| settings.connections.ssh)
             .unwrap_or_default();
-        Ok(Self::new(project, profiles, credentials)
+        let mut service = Self::new(project, profiles, credentials)
             .with_connector(DatabaseConnector::with_ssh_config(ssh))
-            .with_data_job_store(DataJobStore::new(data_job_directory)))
+            .with_data_job_store(DataJobStore::new(data_job_directory));
+        service.profile_store = Some(profile_store);
+        Ok(service)
     }
 
     pub fn new(
@@ -93,6 +96,7 @@ impl AgentService {
             max_rows: DEFAULT_MAX_ROWS,
             max_result_bytes: DEFAULT_MAX_RESULT_BYTES,
             data_job_store: None,
+            profile_store: None,
         }
     }
 
@@ -112,13 +116,24 @@ impl AgentService {
         self
     }
 
+    /// Planning, execution and history each enforce current project permissions.
     pub fn data_job_service(&self) -> anyhow::Result<DataJobService> {
+        let current;
+        let profiles = if let Some(store) = &self.profile_store {
+            current = store
+                .load()
+                .map_err(|_| anyhow::anyhow!("Cannot reload saved connections for data tasks."))?;
+            &current.profiles
+        } else {
+            &self.profiles
+        };
         let store = match &self.data_job_store {
             Some(store) => store.clone(),
             None => DataJobStore::new(AppPaths::discover()?.state_dir.join("data-jobs")),
         };
         let profiles = self
-            .visible_profiles()
+            .project
+            .visible_profiles(profiles)
             .into_iter()
             .map(|entry| {
                 let mut profile = entry.profile.clone();

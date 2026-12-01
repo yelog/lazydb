@@ -68,8 +68,24 @@ async fn main() -> Result<()> {
                     project,
                     connection,
                     write_policy,
+                    backup_dir,
+                    restore_dir,
+                    copy_dir,
                 } => {
-                    lazydb::agent::mcp::run(project, connection, write_policy, config).await?;
+                    let dirs = lazydb::agent::mcp::DataOperationDirs {
+                        backup: backup_dir,
+                        restore: restore_dir,
+                        copy: copy_dir,
+                    };
+                    let policy = if read_only {
+                        lazydb::agent::policy::WritePolicy::Deny
+                    } else {
+                        write_policy
+                    };
+                    lazydb::agent::mcp::run_with_data_dirs(
+                        project, connection, policy, config, dirs,
+                    )
+                    .await?;
                 }
                 lazydb::cli::McpCommand::Setup {
                     client,

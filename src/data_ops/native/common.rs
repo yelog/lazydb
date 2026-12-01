@@ -20,7 +20,7 @@ use crate::{
     connections::DatabaseConnector,
     data_ops::{
         DataJobProgress, DataJobStatus, NativeOutcome, NativeToolVersion, ProgressSink,
-        ResolvedEndpoint,
+        ResolvedEndpoint, service::check_output_parent,
     },
     db::{DatabaseConnection, transport::ConnectionRoute},
 };
@@ -140,6 +140,10 @@ pub(super) struct StagedArtifact {
 
 impl StagedArtifact {
     pub(super) fn new(output: &Path) -> Result<Self> {
+        ensure!(
+            output_path(output)? == output,
+            "The output directory changed after review."
+        );
         let file = tempfile::Builder::new()
             .prefix(".lazydb-")
             .suffix(".partial")
@@ -166,13 +170,14 @@ impl StagedArtifact {
     }
 
     pub(super) fn publish(mut self, output: &Path) -> Result<()> {
-        absent(output)?;
         self.file
             .as_ref()
             .context("artifact was already published")?
             .as_file()
             .sync_all()
             .context("cannot sync artifact")?;
+        check_output_parent(output)?;
+        absent(output)?;
         let file = self.file.take().context("artifact was already published")?;
         match file.persist_noclobber(output) {
             Ok(file) => {
@@ -733,7 +738,7 @@ mod tests {
     #[test]
     fn publication_never_clobbers_a_racing_file() {
         let directory = tempfile::tempdir().unwrap();
-        let target = directory.path().join("backup");
+        let target = directory.path().canonicalize().unwrap().join("backup");
         let stage = StagedArtifact::new(&target).unwrap();
         stage.writer().unwrap().write_all(b"new").unwrap();
         std::fs::write(&target, b"existing").unwrap();

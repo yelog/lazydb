@@ -45,8 +45,9 @@ consult the linked database guide for the supported command scope.
 ## Native Data Operations
 
 PostgreSQL, MySQL, MariaDB, and SQLite provide database-scoped backup,
-restore into a new target, and same-engine copy through the TUI and
-`lazydb data` CLI. Native client/version requirements, verification levels,
+restore into a new target, and same-engine copy through the TUI, the
+`lazydb data` CLI, and individually enabled MCP execution tools.
+Native client/version requirements, verification levels,
 write restrictions, and task history are described in
 [Data operations](data-operations.md).
 

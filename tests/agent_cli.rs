@@ -21,6 +21,9 @@ fn parses_agent_query_inputs_and_defaults_to_read_only_server_policy() {
         Some(Command::Mcp {
             command: McpCommand::Serve {
                 write_policy: lazydb::agent::policy::WritePolicy::Deny,
+                backup_dir: None,
+                restore_dir: None,
+                copy_dir: None,
                 ..
             }
         })
@@ -40,6 +43,35 @@ fn parses_agent_query_inputs_and_defaults_to_read_only_server_policy() {
         ])
         .is_err()
     );
+}
+
+#[test]
+fn parses_mcp_data_operation_directories_independently() {
+    for option in ["--backup-dir", "--restore-dir", "--copy-dir"] {
+        let cli = Cli::try_parse_from(["lazydb", "mcp", "serve", option, "archives"]).unwrap();
+        let Some(Command::Mcp {
+            command:
+                McpCommand::Serve {
+                    backup_dir,
+                    restore_dir,
+                    copy_dir,
+                    write_policy,
+                    ..
+                },
+        }) = cli.command
+        else {
+            panic!("expected an MCP server command");
+        };
+        assert_eq!(write_policy, lazydb::agent::policy::WritePolicy::Deny);
+        for (flag, dir) in [
+            ("--backup-dir", backup_dir),
+            ("--restore-dir", restore_dir),
+            ("--copy-dir", copy_dir),
+        ] {
+            let expected = (flag == option).then_some(std::path::Path::new("archives"));
+            assert_eq!(dir.as_deref(), expected);
+        }
+    }
 }
 
 #[test]

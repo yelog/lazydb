@@ -419,6 +419,15 @@ pub enum McpCommand {
         connection: Option<String>,
         #[arg(long, value_enum, default_value_t = crate::agent::policy::WritePolicy::Deny)]
         write_policy: crate::agent::policy::WritePolicy,
+        /// Enable backup execution with archive output in this existing project directory.
+        #[arg(long, value_name = "DIR")]
+        backup_dir: Option<PathBuf>,
+        /// Enable restore execution from archives in this existing project directory.
+        #[arg(long, value_name = "DIR")]
+        restore_dir: Option<PathBuf>,
+        /// Enable copy execution with intermediate archives in this existing project directory.
+        #[arg(long, value_name = "DIR")]
+        copy_dir: Option<PathBuf>,
     },
     /// Register an MCP server in an existing or new coding-agent configuration.
     Setup {

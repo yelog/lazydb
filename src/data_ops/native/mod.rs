@@ -85,15 +85,56 @@ pub async fn execute(
     cancellation: &CancellationToken,
     progress: ProgressSink,
 ) -> Result<NativeOutcome> {
+    execute_with_paths(
+        spec,
+        plan,
+        (source, destination),
+        connector,
+        cancellation,
+        progress,
+        OutputPaths::ResolveAliases,
+    )
+    .await
+}
+
+pub(super) enum OutputPaths {
+    Reviewed,
+    ResolveAliases,
+}
+
+pub(super) async fn execute_with_paths(
+    request: &DataJobSpec,
+    plan: &NativePlan,
+    endpoints: (Option<&ResolvedEndpoint>, Option<&ResolvedEndpoint>),
+    connector: &DatabaseConnector,
+    cancellation: &CancellationToken,
+    progress: ProgressSink,
+    paths: OutputPaths,
+) -> Result<NativeOutcome> {
+    let (source, destination) = endpoints;
     let redactor = common::Redactor::new(&[source, destination]);
     let operation = async {
+        // Standalone callers may supply relative paths or system directory aliases.
+        // Service plans already contain the canonical paths bound during review.
+        let mut execution = std::borrow::Cow::Borrowed(request);
+        if matches!(paths, OutputPaths::ResolveAliases) {
+            if request.operation != DataOperation::Restore {
+                execution.to_mut().artifact = super::service::new_file_path(&request.artifact)?;
+            }
+            if plan.engine == DatabaseKind::Sqlite
+                && let Some(target) = &mut execution.to_mut().destination
+            {
+                let path = super::service::new_file_path(std::path::Path::new(&target.database))?;
+                target.database = common::path_text(&path)?.to_owned();
+            }
+        }
         common::progress(
             &progress,
             DataJobStatus::Preflight,
             "Revalidating native preflight",
             None,
         );
-        let current = preflight(spec, source, destination, connector, cancellation).await?;
+        let current = preflight(request, source, destination, connector, cancellation).await?;
         ensure!(
             current.engine == plan.engine && current.tools == plan.tools,
             "native tools or engine changed after review; create a new plan"
@@ -102,8 +143,8 @@ pub async fn execute(
             current.steps == plan.steps && current.warnings == plan.warnings,
             "native preflight changed after review; create a new plan"
         );
-        let pinned = if spec.operation == DataOperation::Restore {
-            let input = common::PinnedInput::new(&spec.artifact, cancellation).await?;
+        let pinned = if request.operation == DataOperation::Restore {
+            let input = common::PinnedInput::new(&request.artifact, cancellation).await?;
             ensure!(
                 plan.steps
                     .contains(&common::fingerprint_step(input.bytes, &input.sha256)),
@@ -116,10 +157,9 @@ pub async fn execute(
         match plan.engine {
             DatabaseKind::Sqlite => {
                 Box::pin(sqlite::execute(
-                    spec,
+                    &execution,
                     plan,
                     source,
-                    destination,
                     pinned.as_ref(),
                     cancellation,
                     &progress,
@@ -128,7 +168,7 @@ pub async fn execute(
             }
             DatabaseKind::Postgres => {
                 Box::pin(postgres::execute(
-                    spec,
+                    &execution,
                     plan,
                     (source, destination),
                     pinned.as_ref(),
@@ -140,7 +180,7 @@ pub async fn execute(
             }
             DatabaseKind::MySql | DatabaseKind::MariaDb => {
                 Box::pin(mysql::execute(
-                    spec,
+                    &execution,
                     plan,
                     (source, destination),
                     pinned.as_ref(),

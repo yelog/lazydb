@@ -8,7 +8,7 @@ use tokio_util::sync::CancellationToken;
 use crate::{
     data_ops::{
         DataJobSpec, DataJobStatus, DataOperation, NativeOutcome, NativePlan, ProgressSink,
-        ResolvedEndpoint,
+        ResolvedEndpoint, service::check_output_parent,
     },
     profile::DatabaseKind,
 };
@@ -156,7 +156,6 @@ pub(super) async fn execute(
     spec: &DataJobSpec,
     plan: &NativePlan,
     source: Option<&ResolvedEndpoint>,
-    destination: Option<&ResolvedEndpoint>,
     pinned: Option<&PinnedInput>,
     cancellation: &CancellationToken,
     progress: &ProgressSink,
@@ -167,7 +166,7 @@ pub(super) async fn execute(
     };
     let artifact = if spec.operation != DataOperation::Restore {
         let source = source_path(source.context("SQLite backup source is missing")?)?;
-        let output = common::output_path(&spec.artifact)?;
+        let output = spec.artifact.clone();
         let stage = StagedArtifact::new(&output)?;
         let partial = stage.path().to_path_buf();
         let snapshot = async {
@@ -179,6 +178,7 @@ pub(super) async fn execute(
             );
             let mut connection = connection(&source, cancellation).await?;
             let statement = "VACUUM main INTO ?";
+            check_output_parent(stage.path())?;
             let result = sqlx::query(AssertSqlSafe(statement))
                 .bind(common::path_text(stage.path())?)
                 .execute(&mut connection)
@@ -223,9 +223,13 @@ pub(super) async fn execute(
     };
     if spec.operation.writes_database() {
         common::check_cancel(cancellation)?;
-        let destination = destination.context("SQLite destination is missing")?;
-        let output = destination_path(destination)?;
-        let stage = StagedArtifact::new(&output)?;
+        let destination = spec
+            .destination
+            .as_ref()
+            .context("SQLite destination is missing")?;
+        let output = Path::new(&destination.database);
+        common::sqlite_output(output)?;
+        let stage = StagedArtifact::new(output)?;
         let partial = stage.path().to_path_buf();
         let restore = async {
             common::progress(
@@ -247,8 +251,8 @@ pub(super) async fn execute(
             );
             integrity(stage.path(), cancellation).await?;
             common::check_cancel(cancellation)?;
-            common::sqlite_output(&output)?;
-            stage.publish(&output)?;
+            common::sqlite_output(output)?;
+            stage.publish(output)?;
             Ok::<_, anyhow::Error>(())
         }
         .await;

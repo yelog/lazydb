@@ -236,14 +236,16 @@ impl DataJobService {
                     cancel_for_progress.cancel();
                 }
             });
-            let outcome = native::execute(
+            // The saved plan already contains canonical output paths. Keep them
+            // bound even if a directory moves while native preflight is running.
+            let outcome = native::execute_with_paths(
                 &plan.spec,
                 &plan.native,
-                source.as_ref(),
-                destination.as_ref(),
+                (source.as_ref(), destination.as_ref()),
                 &self.connector,
                 &execution_cancellation,
                 progress,
+                native::OutputPaths::Reviewed,
             )
             .await
             .map_err(|error| anyhow::anyhow!(redact(&format!("{error:#}"), &secrets)));
@@ -560,9 +562,18 @@ impl DataJobService {
         let parent = path
             .parent()
             .ok_or_else(|| anyhow::anyhow!("Archive has no parent directory."))?;
+        let check_archive = || -> anyhow::Result<()> {
+            anyhow::ensure!(
+                artifact.canonicalize()? == *artifact,
+                "The published archive path changed before metadata publication."
+            );
+            Ok(())
+        };
+        check_archive()?;
         let mut temporary = tempfile::NamedTempFile::new_in(parent)?;
         temporary.write_all(&serde_json::to_vec_pretty(&manifest)?)?;
         temporary.as_file().sync_all()?;
+        check_archive()?;
         temporary
             .persist_noclobber(&path)
             .context("Cannot publish backup metadata; the native archive is retained")?;
@@ -649,6 +660,14 @@ pub fn new_file_path(path: &Path) -> anyhow::Result<PathBuf> {
         .canonicalize()
         .context("The destination directory must already exist")?
         .join(name))
+}
+
+pub(super) fn check_output_parent(path: &Path) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        new_file_path(path)? == path,
+        "The output directory changed after review."
+    );
+    Ok(())
 }
 
 pub fn manifest_path(artifact: &Path) -> anyhow::Result<PathBuf> {

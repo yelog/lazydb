@@ -32,7 +32,7 @@ use lazydb::{
     },
 };
 use rmcp::{
-    ClientLifecycleMode, ClientServiceExt, ServiceExt,
+    ClientLifecycleMode, ClientServiceExt, Peer, RoleClient, ServiceExt,
     model::{CallToolRequestParams, ClientCapabilities, ClientInfo, Implementation},
 };
 use secrecy::SecretString;
@@ -121,16 +121,21 @@ async fn call(
         .serve_with_lifecycle((client_read, client_write), ClientLifecycleMode::Initialize)
         .await
         .unwrap();
+    let result = call_tool(&client, name, input).await;
+    client.close().await.unwrap();
+    drop(client);
+    let _server = server_task.await.unwrap().unwrap();
+    result
+}
+
+async fn call_tool(client: &Peer<RoleClient>, name: &str, input: Value) -> Result<Value, String> {
     let result = client
         .call_tool(
             CallToolRequestParams::new(name.to_owned())
                 .with_arguments(input.as_object().unwrap().clone()),
         )
-        .await;
-    client.close().await.unwrap();
-    drop(client);
-    let _server = server_task.await.unwrap().unwrap();
-    let result = result.map_err(|error| error.to_string())?;
+        .await
+        .map_err(|error| error.to_string())?;
     let text = result
         .content
         .iter()
@@ -715,4 +720,422 @@ async fn data_history_responses_obey_the_server_result_size_limit() {
         assert!(error.contains("result-size limit"), "{error}");
     }
     assert_eq!(reads.load(Ordering::SeqCst), 0);
+}
+
+mod execution {
+    use super::*;
+    use rmcp::{service::RunningService, transport::TokioChildProcess};
+    use sha2::{Digest, Sha256};
+    use sqlx::{Connection, SqliteConnection, sqlite::SqliteConnectOptions};
+    use std::time::Duration;
+
+    async fn create_fixture(root: &Path) -> (ConnectionProfile, ConnectionProfile) {
+        fs::create_dir(root.join(".git")).unwrap();
+        fs::create_dir(root.join("archives")).unwrap();
+        let source_file = root.join("source.db");
+        let mut db = SqliteConnection::connect_with(
+            &SqliteConnectOptions::new()
+                .filename(&source_file)
+                .create_if_missing(true),
+        )
+        .await
+        .unwrap();
+        sqlx::raw_sql("CREATE TABLE items (id INTEGER PRIMARY KEY, value TEXT); INSERT INTO items VALUES (1, '归档');")
+            .execute(&mut db).await.unwrap();
+        db.close().await.unwrap();
+        let mut source = sqlite_profile(&source_file);
+        source.read_only = true;
+        let mut destination = sqlite_profile(&root.join("destination-profile.db"));
+        destination.name = "writable".into();
+        ProfileStore::new(root.join("profiles.toml"))
+            .save(vec![source.clone(), destination.clone()])
+            .unwrap();
+        (source, destination)
+    }
+
+    async fn start_server(
+        root: &Path,
+        policy: &str,
+        directory_args: &[&str],
+    ) -> RunningService<RoleClient, ()> {
+        let mut cmd = tokio::process::Command::new(env!("CARGO_BIN_EXE_lazydb"));
+        cmd.current_dir(root)
+            .env("LAZYDB_CONFIG_HOME", root)
+            .arg("--config")
+            .arg(root.join("profiles.toml"))
+            .args(["mcp", "serve", "--project"])
+            .arg(root)
+            .args(["--write-policy", policy])
+            .args(directory_args);
+        let transport = TokioChildProcess::new(cmd).unwrap();
+        tokio::time::timeout(Duration::from_secs(10), rmcp::serve_client((), transport))
+            .await
+            .expect("MCP initialization timed out")
+            .unwrap()
+    }
+
+    fn backup(source: &ConnectionProfile, artifact: &str) -> Value {
+        json!({"operation": "backup", "source": endpoint(source, "source.db"), "artifact": artifact})
+    }
+
+    async fn execute_and_wait(
+        client: &Peer<RoleClient>,
+        tool: &str,
+        parameters: &Value,
+    ) -> DataJobRecord {
+        let started = call_tool(client, tool, parameters.clone()).await.unwrap();
+        let id = started["task_id"].as_str().unwrap();
+        assert_eq!(parameters["plan_id"], id);
+        let record = wait_for_task(client, id).await;
+        assert!(record.status.is_success(), "{record:?}");
+        record
+    }
+
+    async fn wait_for_task(client: &Peer<RoleClient>, id: &str) -> DataJobRecord {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let task = call_tool(client, "get_data_task", json!({"id":id}))
+                    .await
+                    .unwrap();
+                let record: DataJobRecord = serde_json::from_value(task).unwrap();
+                if record.status.is_terminal() {
+                    break record;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("data task did not complete")
+    }
+
+    async fn expect_refusal(client: &Peer<RoleClient>, tool: &str, parameters: Value) {
+        if let Ok(started) = call_tool(client, tool, parameters).await {
+            let record = wait_for_task(client, started["task_id"].as_str().unwrap()).await;
+            assert_eq!(record.status, DataJobStatus::Failed, "{record:?}");
+        }
+    }
+
+    async fn check_contents(path: &Path) {
+        let mut db = SqliteConnection::connect_with(
+            &SqliteConnectOptions::new().filename(path).read_only(true),
+        )
+        .await
+        .unwrap();
+        let value: String = sqlx::query_scalar("SELECT value FROM items WHERE id=1")
+            .fetch_one(&mut db)
+            .await
+            .unwrap();
+        assert_eq!(value, "归档");
+        db.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn each_directory_enables_only_its_own_execution_tool() {
+        let temp = tempfile::tempdir().unwrap();
+        create_fixture(temp.path()).await;
+        for (flag, enabled) in [
+            ("--backup-dir", "execute_backup"),
+            ("--restore-dir", "execute_restore"),
+            ("--copy-dir", "execute_copy"),
+        ] {
+            let mut client = start_server(temp.path(), "non-production", &[flag, "archives"]).await;
+            let tools = client.list_all_tools().await.unwrap();
+            for name in ["execute_backup", "execute_restore", "execute_copy"] {
+                assert_eq!(tools.iter().any(|tool| tool.name == name), name == enabled);
+            }
+            let context = call_tool(&client, "get_context", json!({"connection":"writable"}))
+                .await
+                .unwrap();
+            let dirs = &context["data_operation_dirs"];
+            for op in ["backup", "restore", "copy"] {
+                let expected = (enabled == format!("execute_{op}"))
+                    .then(|| temp.path().join("archives").canonicalize().unwrap());
+                assert_eq!(dirs[op], json!(expected));
+            }
+            client.close().await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn global_read_only_disallows_restore_despite_write_policy_all() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let (_, destination) = create_fixture(root).await;
+        let mut client = start_server(root, "all", &["--restore-dir", ".", "--read-only"]).await;
+        let result = call_tool(
+            &client,
+            "plan_data_operation",
+            json!({
+                "operation": "restore", "destination": endpoint(&destination, "restored.db"),
+                "artifact": "source.db"
+            }),
+        )
+        .await
+        .unwrap_err();
+        assert!(result.contains("write policy is deny"), "{result}");
+        assert!(!root.join("restored.db").exists());
+        client.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn restore_rechecks_profile_permissions_after_review() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let (source, mut destination) = create_fixture(root).await;
+        fs::copy(root.join("source.db"), root.join("archives/input.db")).unwrap();
+        let mut client = start_server(root, "non-production", &["--restore-dir", "archives"]).await;
+        let spec = json!({
+            "operation": "restore",
+            "destination": endpoint(&destination, "restored.db"),
+            "artifact": "archives/input.db",
+        });
+        let review = call_tool(&client, "plan_data_operation", spec.clone())
+            .await
+            .unwrap();
+        assert_eq!(review["execution_available"], true);
+        destination.read_only = true;
+        ProfileStore::new(root.join("profiles.toml"))
+            .save(vec![source, destination])
+            .unwrap();
+        expect_refusal(&client, "execute_restore", json!({
+            "plan_id": review["plan"]["id"], "destination": review["plan"]["spec"]["destination"],
+        })).await;
+        let denial = call_tool(&client, "plan_data_operation", spec)
+            .await
+            .unwrap_err();
+        assert!(denial.contains("configured as read-only"), "{denial}");
+        assert!(!root.join("restored.db").exists());
+        client.close().await.unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn backup_rechecks_the_archive_directory_after_review() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let (source, _) = create_fixture(root).await;
+        let mut client = start_server(root, "deny", &["--backup-dir", "archives"]).await;
+        let review = call_tool(
+            &client,
+            "plan_data_operation",
+            backup(&source, "archives/snapshot.db"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(review["execution_available"], true);
+        let outside = root.join("another-directory");
+        fs::create_dir(&outside).unwrap();
+        fs::rename(root.join("archives"), root.join("original-archives")).unwrap();
+        std::os::unix::fs::symlink(&outside, root.join("archives")).unwrap();
+        expect_refusal(
+            &client,
+            "execute_backup",
+            json!({"plan_id": review["plan"]["id"]}),
+        )
+        .await;
+        assert_eq!(fs::read_dir(outside).unwrap().count(), 0);
+        client.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn backup_with_deny_policy_respects_the_archive_directory_and_runs_once() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let (source, destination) = create_fixture(root).await;
+        let flags = [
+            "--backup-dir",
+            "archives",
+            "--restore-dir",
+            "archives",
+            "--copy-dir",
+            "archives",
+        ];
+        let mut client = start_server(root, "deny", &flags).await;
+        let outside = call_tool(
+            &client,
+            "plan_data_operation",
+            backup(&source, "outside.db"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(outside["execution_available"], false);
+        call_tool(
+            &client,
+            "execute_backup",
+            json!({"plan_id": outside["plan"]["id"]}),
+        )
+        .await
+        .unwrap_err();
+        let artifact = "archives/snapshot.db";
+        let planned = call_tool(&client, "plan_data_operation", backup(&source, artifact))
+            .await
+            .unwrap();
+        assert_eq!(planned["execution_available"], true);
+        let id = &planned["plan"]["id"];
+        let accepted = json!({"plan_id":id});
+        assert!(!root.join(artifact).exists());
+        call_tool(&client, "get_data_task", json!({"id": id}))
+            .await
+            .unwrap_err();
+        call_tool(
+            &client,
+            "execute_backup",
+            json!({"plan_id": Uuid::new_v4()}),
+        )
+        .await
+        .unwrap_err();
+        call_tool(
+            &client,
+            "execute_backup",
+            json!({"plan_id":id, "artifact":"outside.db"}),
+        )
+        .await
+        .unwrap_err();
+        let record = execute_and_wait(&client, "execute_backup", &accepted).await;
+        call_tool(&client, "execute_backup", accepted)
+            .await
+            .unwrap_err();
+        assert!(!root.join("outside.db").exists());
+        check_contents(&root.join(artifact)).await;
+        let digest = format!(
+            "{:x}",
+            Sha256::digest(fs::read(root.join(artifact)).unwrap())
+        );
+        let manifest: Value = serde_json::from_slice(
+            &fs::read(root.join("archives/snapshot.db.lazydb.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(manifest["sha256"], digest);
+        assert_eq!(
+            record.outcome.unwrap().sha256.as_deref(),
+            Some(digest.as_str())
+        );
+        for operation in ["restore", "copy"] {
+            let result = call_tool(
+                &client,
+                "plan_data_operation",
+                json!({
+                    "operation": operation,
+                    "source": (operation == "copy").then(|| endpoint(&source, "source.db")),
+                    "destination": endpoint(&destination, "archives/forbidden.db"),
+                    "artifact": if operation == "restore" { artifact } else { "archives/copy.db" }
+                }),
+            )
+            .await;
+            assert!(result.is_err(), "{operation}: {result:?}");
+        }
+        assert!(!root.join("archives/forbidden.db").exists());
+        client.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn stdio_restore_and_copy_require_the_reviewed_operation_and_destination() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let (source, destination) = create_fixture(root).await;
+        fs::create_dir(root.join("copy-archives")).unwrap();
+        let flags = [
+            "--backup-dir",
+            "archives",
+            "--restore-dir",
+            "archives",
+            "--copy-dir",
+            "copy-archives",
+        ];
+        let mut client = start_server(root, "non-production", &flags).await;
+        let archive = "archives/snapshot.db";
+        let backup_plan = call_tool(&client, "plan_data_operation", backup(&source, archive))
+            .await
+            .unwrap();
+        execute_and_wait(
+            &client,
+            "execute_backup",
+            &json!({"plan_id": backup_plan["plan"]["id"]}),
+        )
+        .await;
+        for (operation, tool, wrong_tool, target, artifact) in [
+            (
+                "restore",
+                "execute_restore",
+                "execute_copy",
+                "archives/restored.db",
+                archive,
+            ),
+            (
+                "copy",
+                "execute_copy",
+                "execute_restore",
+                "archives/copied.db",
+                "copy-archives/copy-archive.db",
+            ),
+        ] {
+            let spec = json!({
+                "operation": operation,
+                "source": (operation == "copy").then(|| endpoint(&source, "source.db")),
+                "destination": endpoint(&destination, target),
+                "artifact": artifact,
+            });
+            let mut outside = spec.clone();
+            outside["artifact"] = if operation == "copy" {
+                json!("archives/outside-copy-dir.db")
+            } else {
+                json!("source.db")
+            };
+            let preview = call_tool(&client, "plan_data_operation", outside)
+                .await
+                .unwrap();
+            assert_eq!(preview["execution_available"], false);
+            call_tool(
+                &client,
+                tool,
+                json!({
+                    "plan_id": preview["plan"]["id"],
+                    "destination": preview["plan"]["spec"]["destination"],
+                }),
+            )
+            .await
+            .unwrap_err();
+            let plan = call_tool(&client, "plan_data_operation", spec)
+                .await
+                .unwrap();
+            assert_eq!(plan["execution_available"], true);
+            let id = &plan["plan"]["id"];
+            let confirmed = &plan["plan"]["spec"]["destination"];
+            let parameters = json!({"plan_id":id, "destination":confirmed});
+            call_tool(&client, "execute_backup", json!({"plan_id":id}))
+                .await
+                .unwrap_err();
+            call_tool(&client, wrong_tool, parameters.clone())
+                .await
+                .unwrap_err();
+            for wrong_destination in [
+                json!({"profile_id":source.id, "database":confirmed["database"]}),
+                json!({"profile_id":confirmed["profile_id"], "database":root.join("archives/unreviewed.db")}),
+            ] {
+                call_tool(
+                    &client,
+                    tool,
+                    json!({"plan_id": id, "destination": wrong_destination}),
+                )
+                .await
+                .unwrap_err();
+            }
+            assert!(!root.join(target).exists());
+            assert!(!root.join("archives/unreviewed.db").exists());
+            execute_and_wait(&client, tool, &parameters).await;
+            check_contents(&root.join(target)).await;
+            call_tool(&client, tool, parameters).await.unwrap_err();
+        }
+        check_contents(&root.join("copy-archives/copy-archive.db")).await;
+        assert_eq!(
+            call_tool(&client, "list_data_tasks", json!({}))
+                .await
+                .unwrap()
+                .as_array()
+                .unwrap()
+                .len(),
+            3
+        );
+        client.close().await.unwrap();
+    }
 }
