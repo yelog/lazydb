@@ -283,7 +283,9 @@ where
         .map_err(|error| DatabaseError::from_sqlx(error, ErrorCategory::Sql))?
     {
         match event {
-            Either::Right(row) => accumulator.row(decode::columns(&row), decode::decode_row(&row)),
+            Either::Right(row) => {
+                accumulator.row_with(|| decode::columns(&row), || decode::decode_row(&row))
+            }
             Either::Left(done) => accumulator.done(done.rows_affected()),
         }
     }

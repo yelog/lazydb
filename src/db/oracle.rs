@@ -65,8 +65,45 @@ fn comment_changed(before: &OptionalMetadata<String>, after: &str) -> bool {
 pub struct OracleAdapter {
     #[cfg(feature = "driver-oracle")]
     connection: Arc<Mutex<oracle::Connection>>,
+    #[cfg(feature = "driver-oracle")]
+    endpoint: Arc<OracleEndpoint>,
     connection_id: uuid::Uuid,
     database: String,
+}
+
+#[cfg(feature = "driver-oracle")]
+struct OracleEndpoint {
+    user: String,
+    password: SecretString,
+    connect_string: String,
+}
+
+#[cfg(feature = "driver-oracle")]
+impl OracleEndpoint {
+    async fn connect(
+        self: &Arc<Self>,
+        autocommit: bool,
+    ) -> Result<Arc<Mutex<oracle::Connection>>, DatabaseError> {
+        let endpoint = Arc::clone(self);
+        tokio::task::spawn_blocking(move || {
+            super::oracle_client::initialize()?;
+            let mut connection = oracle::Connection::connect(
+                &endpoint.user,
+                endpoint.password.expose_secret(),
+                &endpoint.connect_string,
+            )
+            .map_err(|error| DatabaseError {
+                category: ErrorCategory::Network,
+                code: Some("oracle_connect_failed".into()),
+                message: sanitize_terminal_text(&error.to_string()),
+                diagnostic: None,
+            })?;
+            connection.set_autocommit(autocommit);
+            Ok(Arc::new(Mutex::new(connection)))
+        })
+        .await
+        .map_err(|error| oracle_task_error(error.to_string()))?
+    }
 }
 
 impl std::fmt::Debug for OracleAdapter {
@@ -749,32 +786,17 @@ impl OracleAdapter {
                 .user
                 .clone()
                 .ok_or_else(|| DatabaseError::configuration("Oracle profile has no user"))?;
-            let password = password
-                .map(|value| value.expose_secret().to_owned())
-                .ok_or_else(|| {
+            let endpoint = Arc::new(OracleEndpoint {
+                user,
+                password: password.cloned().ok_or_else(|| {
                     DatabaseError::configuration("Oracle profile requires a password")
-                })?;
-            let connect_string = format!("//{host}:{port}/{service}");
-            let connection = tokio::task::spawn_blocking(move || {
-                super::oracle_client::initialize()?;
-                oracle::Connection::connect(user, password, connect_string)
-                    .map_err(|error| oracle_error(error.to_string()))
-            })
-            .await
-            .map_err(|error| DatabaseError {
-                category: ErrorCategory::Internal,
-                code: Some("oracle_connect_task_failed".into()),
-                message: sanitize_terminal_text(&error.to_string()),
-                diagnostic: None,
-            })?
-            .map_err(|error| DatabaseError {
-                category: ErrorCategory::Network,
-                code: Some("oracle_connect_failed".into()),
-                message: sanitize_terminal_text(&error.to_string()),
-                diagnostic: None,
-            })?;
+                })?,
+                connect_string: format!("//{host}:{port}/{service}"),
+            });
+            let connection = endpoint.connect(true).await?;
             Ok(Self {
-                connection: Arc::new(Mutex::new(connection)),
+                connection,
+                endpoint,
                 connection_id: profile.id,
                 database: service,
             })
@@ -1338,7 +1360,7 @@ impl OracleAdapter {
                 };
                 let started = Instant::now();
                 let mut fetched_row_count: usize = 0;
-                let mut retained_bytes = 0usize;
+                let mut remaining_bytes = budget.max_bytes;
                 let mut truncated = false;
                 for row in rows {
                     let row = row.map_err(|error| oracle_error_with_query(error, &sql))?;
@@ -1350,16 +1372,14 @@ impl OracleAdapter {
                     let values = (0..result.columns.len())
                         .map(|index| decode_value(&row, index, &result.columns[index].type_name))
                         .collect::<Result<Vec<_>, DatabaseError>>()?;
-                    let row_bytes = serde_json::to_vec(&values)
-                        .map_err(|error| oracle_error(error.to_string()))?
-                        .len();
-                    if budget.max_bytes != usize::MAX
-                        && retained_bytes.saturating_add(row_bytes) > budget.max_bytes
-                    {
-                        truncated = true;
-                        break;
+                    if budget.max_bytes != usize::MAX {
+                        let Some(size) = super::query::retained_row_bytes(&values, remaining_bytes)
+                        else {
+                            truncated = true;
+                            break;
+                        };
+                        remaining_bytes -= size;
                     }
-                    retained_bytes = retained_bytes.saturating_add(row_bytes);
                     result.rows.push(values);
                 }
                 let elapsed = started.elapsed();
@@ -1389,8 +1409,14 @@ impl OracleAdapter {
     pub(crate) async fn transaction_backend(
         &self,
     ) -> Result<OracleTransactionBackend, DatabaseError> {
+        #[cfg(not(feature = "driver-oracle"))]
+        return Err(oracle_disabled());
+        #[cfg(feature = "driver-oracle")]
         Ok(OracleTransactionBackend {
-            adapter: self.clone(),
+            adapter: Self {
+                connection: self.endpoint.connect(false).await?,
+                ..self.clone()
+            },
             depth: 0,
         })
     }
@@ -1415,28 +1441,43 @@ pub(crate) struct OracleTransactionBackend {
 #[async_trait::async_trait]
 impl TransactionBackend for OracleTransactionBackend {
     async fn begin(&mut self) -> Result<(), TransactionError> {
+        if self.depth != 0 {
+            return Err(TransactionError(
+                "Oracle transaction is already active".into(),
+            ));
+        }
         self.adapter
-            .execute_pool_with_budget("BEGIN", QueryBudget::UNBOUNDED)
-            .await
-            .map(|_| {
-                self.depth = self.depth.saturating_add(1);
-            })
-            .map_err(TransactionError::from)
+            .execute_pool_with_budget("SET TRANSACTION NAME 'LazyDB'", QueryBudget::UNBOUNDED)
+            .await?;
+        self.depth = 1;
+        Ok(())
     }
 
     async fn execute(&mut self, sql: &str) -> Result<QueryOutcome, TransactionError> {
-        self.adapter
-            .execute_pool_with_budget(sql, QueryBudget::UNBOUNDED)
+        let outcome = self
+            .adapter
+            .execute_pool_with_budget(sql, QueryBudget::INTERACTIVE)
             .await
-            .map_err(TransactionError::from)
+            .map_err(TransactionError::from);
+        #[cfg(feature = "driver-oracle")]
+        {
+            // DDL can commit prior DML even when the DDL itself fails.
+            self.depth = usize::from(
+                self.control(
+                    oracle::Connection::oci_attr::<oracle::oci_attr::TransactionInProgress>,
+                )
+                .await?,
+            );
+        }
+        outcome
     }
 
     async fn commit(&mut self) -> Result<(), TransactionError> {
-        self.control_statement("COMMIT").await
+        self.finish(true).await
     }
 
     async fn rollback(&mut self) -> Result<(), TransactionError> {
-        self.control_statement("ROLLBACK").await
+        self.finish(false).await
     }
 
     async fn cancel(&mut self) -> Result<(), TransactionError> {
@@ -1451,21 +1492,52 @@ impl TransactionBackend for OracleTransactionBackend {
 
     fn force_close(self) -> BoxFuture<'static, Result<(), TransactionError>> {
         Box::pin(async move {
-            drop(self);
+            #[cfg(feature = "driver-oracle")]
+            {
+                // The native call can outlive a cancelled worker future. Wait for
+                // it to release this private session before closing and rolling back.
+                self.control(oracle::Connection::close).await?;
+            }
             Ok(())
         })
     }
 }
 
 impl OracleTransactionBackend {
-    async fn control_statement(&mut self, sql: &str) -> Result<(), TransactionError> {
-        self.adapter
-            .execute_pool_with_budget(sql, QueryBudget::UNBOUNDED)
-            .await
-            .map(|_| {
-                self.depth = 0;
+    async fn finish(&mut self, commit: bool) -> Result<(), TransactionError> {
+        #[cfg(not(feature = "driver-oracle"))]
+        {
+            let _ = commit;
+            Err(TransactionError::from(oracle_disabled()))
+        }
+        #[cfg(feature = "driver-oracle")]
+        {
+            self.control(if commit {
+                oracle::Connection::commit
+            } else {
+                oracle::Connection::rollback
             })
-            .map_err(TransactionError::from)
+            .await?;
+            self.depth = 0;
+            Ok(())
+        }
+    }
+
+    #[cfg(feature = "driver-oracle")]
+    async fn control<T: Send + 'static>(
+        &self,
+        operation: fn(&oracle::Connection) -> oracle::Result<T>,
+    ) -> Result<T, TransactionError> {
+        let connection = Arc::clone(&self.adapter.connection);
+        tokio::task::spawn_blocking(move || {
+            let connection = connection
+                .lock()
+                .map_err(|_| oracle_error("Oracle connection lock poisoned"))?;
+            operation(&connection).map_err(oracle_error)
+        })
+        .await
+        .map_err(|error| oracle_task_error(error.to_string()))?
+        .map_err(TransactionError::from)
     }
 }
 
@@ -2297,6 +2369,112 @@ fn oracle_task_error(message: String) -> DatabaseError {
 #[cfg(all(test, feature = "driver-oracle"))]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    #[ignore = "requires a disposable Oracle service with CREATE TABLE privileges"]
+    async fn oracle_auto_and_manual_sessions_commit_and_rollback_independently() {
+        use futures_util::FutureExt;
+        use std::panic::AssertUnwindSafe;
+
+        let url = std::env::var("LAZYDB_TEST_ORACLE_URL").expect("set LAZYDB_TEST_ORACLE_URL");
+        let mut profile =
+            crate::profile::import_connection_url(&url, Some("Oracle transaction test"))
+                .unwrap()
+                .profile;
+        profile.user =
+            Some(std::env::var("LAZYDB_TEST_ORACLE_USER").expect("set LAZYDB_TEST_ORACLE_USER"));
+        let password = SecretString::from(
+            std::env::var("LAZYDB_TEST_ORACLE_PASSWORD").expect("set LAZYDB_TEST_ORACLE_PASSWORD"),
+        );
+        let auto = OracleAdapter::connect(&profile, Some(&password))
+            .await
+            .unwrap();
+        let observer = OracleAdapter::connect(&profile, Some(&password))
+            .await
+            .unwrap();
+        let uuid = uuid::Uuid::new_v4().simple().to_string();
+        let table = format!("LDB_TX_{}", &uuid[..20]);
+        let select = format!("SELECT id FROM {table} ORDER BY id");
+        auto.execute_pool_with_budget(
+            &format!("CREATE TABLE {table} (id INTEGER PRIMARY KEY)"),
+            QueryBudget::UNBOUNDED,
+        )
+        .await
+        .unwrap();
+        let check = AssertUnwindSafe(async {
+            let ids = || async {
+                observer
+                    .execute_pool_with_budget(&select, QueryBudget::UNBOUNDED)
+                    .await
+                    .unwrap()
+                    .result_sets[0]
+                    .rows
+                    .iter()
+                    .map(|row| row[0].clipboard_text())
+                    .collect::<Vec<_>>()
+            };
+            auto.execute_pool_with_budget(
+                &format!("INSERT INTO {table} VALUES (1)"),
+                QueryBudget::UNBOUNDED,
+            )
+            .await
+            .unwrap();
+            assert_eq!(ids().await, ["1"]);
+
+            let mut first = auto.transaction_backend().await.unwrap();
+            let mut second = auto.transaction_backend().await.unwrap();
+            first.begin().await.unwrap();
+            first.execute("SELECT 1 FROM dual").await.unwrap();
+            assert_eq!(first.depth(), 1);
+            second.begin().await.unwrap();
+            first
+                .execute(&format!("INSERT INTO {table} VALUES (2)"))
+                .await
+                .unwrap();
+            second
+                .execute(&format!("INSERT INTO {table} VALUES (3)"))
+                .await
+                .unwrap();
+            second.commit().await.unwrap();
+            auto.execute_pool_with_budget(
+                &format!("INSERT INTO {table} VALUES (4)"),
+                QueryBudget::UNBOUNDED,
+            )
+            .await
+            .unwrap();
+            assert_eq!(ids().await, ["1", "3", "4"]);
+            first.rollback().await.unwrap();
+            assert_eq!(ids().await, ["1", "3", "4"]);
+
+            first.begin().await.unwrap();
+            first
+                .execute(&format!("INSERT INTO {table} VALUES (5)"))
+                .await
+                .unwrap();
+            first.force_close().await.unwrap();
+            assert_eq!(ids().await, ["1", "3", "4"]);
+
+            second.begin().await.unwrap();
+            second
+                .execute(&format!("INSERT INTO {table} VALUES (6)"))
+                .await
+                .unwrap();
+            second
+                .execute(&format!("ALTER TABLE {table} ADD note VARCHAR2(10)"))
+                .await
+                .unwrap();
+            assert_eq!(second.depth(), 0);
+            assert_eq!(ids().await, ["1", "3", "4", "6"]);
+        })
+        .catch_unwind()
+        .await;
+        auto.execute_pool_with_budget(&format!("DROP TABLE {table} PURGE"), QueryBudget::UNBOUNDED)
+            .await
+            .unwrap();
+        if let Err(panic) = check {
+            std::panic::resume_unwind(panic);
+        }
+    }
 
     #[test]
     fn oracle_user_ddl_never_includes_password_material() {

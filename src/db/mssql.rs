@@ -2953,15 +2953,29 @@ fn qualified_name_sql(name: &QualifiedName) -> String {
 async fn execute_pool(
     pool: &MsSqlConnectionPool,
     sql: &str,
-    mut budget: QueryBudget,
+    budget: QueryBudget,
 ) -> Result<QueryOutcome, DatabaseError> {
-    let batches = crate::sql::split_sql_server_batches(sql).map_err(|error| DatabaseError {
+    let batches = parse_batches(sql)?;
+    let mut lease = pool.checkout().await?;
+    let outcome = execute_batches(&mut lease, batches, budget).await?;
+    lease.mark_reusable();
+    Ok(outcome)
+}
+
+fn parse_batches(sql: &str) -> Result<Vec<&str>, DatabaseError> {
+    crate::sql::split_sql_server_batches(sql).map_err(|error| DatabaseError {
         category: ErrorCategory::Sql,
         code: Some("sql_server_go_count_unsupported".to_owned()),
         message: crate::security::sanitize_terminal_text(&error.to_string()),
         diagnostic: None,
-    })?;
-    let mut lease = pool.checkout().await?;
+    })
+}
+
+async fn execute_batches(
+    client: &mut TdsClient,
+    batches: Vec<&str>,
+    mut budget: QueryBudget,
+) -> Result<QueryOutcome, DatabaseError> {
     let mut result_sets = Vec::new();
     let mut execution = std::time::Duration::ZERO;
     let mut fetch = std::time::Duration::ZERO;
@@ -2970,7 +2984,7 @@ async fn execute_pool(
     let mut truncated = false;
 
     for (index, batch) in batches.into_iter().enumerate() {
-        let outcome = execute_one_batch(&mut lease, batch, &mut budget)
+        let outcome = execute_one_batch(client, batch, &mut budget)
             .await
             .map_err(|error| batch_error(index + 1, error))?;
         result_sets.extend(outcome.result_sets);
@@ -2981,7 +2995,6 @@ async fn execute_pool(
         truncated |= outcome.stats.truncated;
     }
 
-    lease.mark_reusable();
     Ok(QueryOutcome {
         result_sets,
         stats: QueryStats {
@@ -3048,30 +3061,24 @@ async fn execute_one_batch(
                 let result_set = current.as_mut().ok_or_else(|| {
                     decode_error("SQL Server returned a row before its result metadata")
                 })?;
-                let decoded = decode_row(row);
-                let row_bytes = if budget.max_bytes == usize::MAX {
-                    0
-                } else {
-                    decoded
-                        .iter()
-                        .map(|cell| serde_json::to_vec(cell).map_or(0, |value| value.len()))
-                        .fold(0usize, usize::saturating_add)
-                };
-                if budget.max_rows > 0
-                    && (budget.max_bytes == usize::MAX || row_bytes <= budget.max_bytes)
-                {
-                    result_set.rows.push(decoded);
-                    if budget.max_rows != usize::MAX {
-                        budget.max_rows = budget.max_rows.saturating_sub(1);
-                    }
-                    if budget.max_bytes != usize::MAX {
-                        budget.max_bytes = budget.max_bytes.saturating_sub(row_bytes);
-                    }
-                } else {
+                if budget.max_rows == 0 {
                     truncated = true;
-                    // Exhaust the shared budget so later batches cannot resume retention.
-                    budget.max_rows = 0;
+                    continue;
                 }
+                let decoded = decode_row(row);
+                if budget.max_bytes != usize::MAX {
+                    let Some(size) = super::query::retained_row_bytes(&decoded, budget.max_bytes)
+                    else {
+                        truncated = true;
+                        budget.max_rows = 0;
+                        continue;
+                    };
+                    budget.max_bytes -= size;
+                }
+                if budget.max_rows != usize::MAX {
+                    budget.max_rows -= 1;
+                }
+                result_set.rows.push(decoded);
             }
         }
     }
@@ -3085,7 +3092,11 @@ async fn execute_one_batch(
     if result_sets.is_empty() {
         result_sets.push(ResultSet::default());
     }
-    if affected_rows != 0 && !has_tabular_result {
+    if affected_rows != 0
+        && (!has_tabular_result
+            || crate::sql::classify_statement_kind(sql, crate::sql::SqlDialect::SqlServer)
+                == crate::sql::SqlStatementKind::Dml)
+    {
         if let Some(result_set) = result_sets.last_mut() {
             result_set.affected_rows = affected_rows;
         } else {
@@ -3134,30 +3145,14 @@ impl TransactionBackend for MsSqlTransactionBackend {
     }
 
     async fn execute(&mut self, sql: &str) -> Result<QueryOutcome, TransactionError> {
-        let batches = crate::sql::split_sql_server_batches(sql)
-            .map_err(|error| TransactionError(error.to_string()))?;
+        let batches = parse_batches(sql)?;
         let client = self
             .client
             .as_mut()
             .ok_or_else(|| TransactionError("SQL Server transaction client is closed".into()))?;
-        let mut result_sets = Vec::new();
-        let mut execution = std::time::Duration::ZERO;
-        let mut fetch = std::time::Duration::ZERO;
-        let mut row_count = 0;
-        for (index, batch) in batches.into_iter().enumerate() {
-            let mut budget = QueryBudget::UNBOUNDED;
-            let outcome = execute_one_batch(client, batch, &mut budget)
-                .await
-                .map_err(|error| TransactionError(batch_error(index + 1, error).to_string()))?;
-            result_sets.extend(outcome.result_sets);
-            execution += outcome.stats.execution;
-            fetch += outcome.stats.fetch;
-            row_count += outcome.stats.row_count;
-        }
-        Ok(QueryOutcome {
-            result_sets,
-            stats: QueryStats::new(execution, fetch, row_count),
-        })
+        execute_batches(client, batches, QueryBudget::INTERACTIVE)
+            .await
+            .map_err(Into::into)
     }
 
     async fn relation_mutation(

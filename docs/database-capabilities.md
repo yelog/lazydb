@@ -25,7 +25,7 @@ disable it at runtime.
 | MySQL | Relational | Available; table/view catalog mutation | Insert requires reliable primary-key lookup; update/delete require primary key | AUTO/MANUAL | Supported | Metrics and bounded process list |
 | MariaDB | Relational | Available; table/view mutation plus version-gated sequences | Insert supports `RETURNING`, including keyless insert; update/delete require primary key | AUTO/MANUAL | Supported | Metrics and bounded process list |
 | TiDB | Relational, MySQL-compatible | Table/view discovery, relation metadata and native DDL display; structured catalog mutations unavailable | Not advertised | Automatic SQL execution only; no manual transaction UI | Not advertised | Not implemented |
-| Oracle | Relational | Available; table/view/sequence DDL and catalog mutation slices | Not advertised | AUTO/MANUAL | Not advertised | Not implemented |
+| Oracle | Relational | Available; table/view/sequence DDL and catalog mutation slices | Not advertised | AUTO commits each statement. MANUAL uses a dedicated native session per transaction | Not advertised | Not implemented |
 | SQL Server | Relational | Available; table/view mutation; complex children gated | Insert supports `OUTPUT`; update/delete require primary key | AUTO/MANUAL | Session close; open transaction rolls back | Not supported |
 | SQLite | Relational | Available; table/view DDL and catalog mutation | Rowid-table insert lookup; update/delete require primary key; table shape is gated | AUTO/MANUAL | Progress handler / close | Not applicable |
 | DuckDB | Embedded relational | Catalog/search/preview and native DDL; schema/table/view/sequence/ART index create; typed PK/UNIQUE/CHECK/FK constraints on table creation; table/column rename, nullable add, column drop/type/default/nullability and comment change; view rename/query/comment change; authoritative table constraints/index metadata and sequence/index definitions; table constraint edit and table index draft edit gated; macro structured management unavailable | Insert/update/delete for primary-key tables | AUTO/MANUAL | Native operation interrupt | Not applicable |
@@ -331,8 +331,8 @@ Relation Data 的行操作能力与 Catalog DDL 能力分开判断。新增一�
 | MySQL | Primary-key lookup / auto-increment result | Requires reliable key metadata | Primary key |
 | TiDB | Not implemented | Not advertised | Not advertised |
 | SQL Server | `OUTPUT inserted.*` | Available where OUTPUT semantics are supported | Primary key |
-| SQLite rowid table | Same-connection `last_insert_rowid()` lookup | Available for ordinary rowid tables | Primary key |
-| SQLite `WITHOUT ROWID` / unsupported virtual table shape | Shape-specific strategy required | Capability-gated | Primary key |
+| SQLite rowid table | Same-connection lookup through an unshadowed rowid alias after INSERT triggers complete | Available | Primary key |
+| SQLite `WITHOUT ROWID` or all rowid aliases shadowed | SQLite 3.35+ `RETURNING *` supplies default and generated values before any AFTER-trigger changes | Available for tables with all aliases shadowed | Primary key |
 | DuckDB | Typed insert for primary-key tables; see [DuckDB](duckdb.md#catalog-and-data) | Not advertised | Primary key |
 
 Review SQL uses the canonical catalog identity and driver identifier quoting. MariaDB/MySQL use backticks and `() VALUES ()` for an empty-column insert; PostgreSQL/SQLite retain `DEFAULT VALUES`. Review SQL is display-only; execution always uses typed, bound mutation requests.

@@ -589,14 +589,23 @@ toggle.
 
 ## Workspace File
 
-Workspace state is not an application-settings file. Its current format is
-version `3` and contains `version`, optional `active_profile`, and `profiles`.
-Each profile workspace contains `profile_id`, optional `active_tab`, `consoles`,
-and `tabs`. A console contains `id`, `name`, `sql_file`, optional `target`,
-`transaction_mode`, and `open` (default `true`). A tab is either a console tab
-or a relation tab with its relation identity, qualified name, catalog kind, title,
-and view. SQL contents are stored in the referenced `sql/UUID.sql` file.
-Workspace files do not contain passwords.
+LazyDB saves global and per-profile console records, tabs, and recent targets
+in `workspace.toml`. The current format is version `5`. SQL text lives in
+`sql/<UUID>.sql`. MongoDB stores console targets and open/closed state in
+`mongodb/workspace.toml` and command text in `mongodb/<UUID>.mongodb.json`.
+Closing a console keeps its draft on disk.
+
+Multiple windows can share the same workspace. Each save briefly locks it and
+merges changes by console UUID. Edits to separate drafts survive in either save
+order. When two windows edit the same draft, the later save keeps its text in
+the console and writes the previous disk version to a recovery file. Deleting
+a draft that another window has edited also saves the other window's text.
+
+The Workspace notification gives the recovery file's path. Recovery files
+are plain text in `conflicts/` beside `workspace.toml`, with names of the form
+`<UUID>-<SHA256>.sql` or `<UUID>-<SHA256>.mongodb.json`. Open the file in a
+text editor and copy its contents into a new SQL or MongoDB console to keep
+both versions as editable drafts. The files remain available after a restart.
 
 ## Installation Updates
 

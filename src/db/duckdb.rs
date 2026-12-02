@@ -97,7 +97,10 @@ impl crate::db::transaction::TransactionBackend for DuckDbTransactionBackend {
         &mut self,
         sql: &str,
     ) -> Result<QueryOutcome, crate::db::transaction::TransactionError> {
-        self.adapter.execute(sql).await.map_err(Into::into)
+        self.adapter
+            .execute_with_budget(sql, QueryBudget::INTERACTIVE)
+            .await
+            .map_err(Into::into)
     }
 
     async fn commit(&mut self) -> Result<(), crate::db::transaction::TransactionError> {
@@ -1797,11 +1800,11 @@ impl DuckDbAdapter {
                 outcome.start_result(columns.clone());
                 let mut returned_rows = 0_u64;
                 while let Some(row) = rows.next().map_err(duck_error)? {
-                    let remaining = outcome.budget_remaining();
-                    if remaining == (0, 0) {
-                        outcome.exhaust_budget();
-                        while rows.next().map_err(duck_error)?.is_some() {}
-                        break;
+                    returned_rows = returned_rows.saturating_add(1);
+                    if outcome.budget_remaining().0 == 0 {
+                        // Keep draining DML RETURNING, including its row count.
+                        outcome.row_with(|| columns.clone(), Vec::new);
+                        continue;
                     }
                     let values = (0..columns.len())
                         .map(|index| {
@@ -1825,7 +1828,6 @@ impl DuckDbAdapter {
                         })
                         .collect::<Result<Vec<_>, _>>()?;
                     outcome.row(columns.clone(), values);
-                    returned_rows = returned_rows.saturating_add(1);
                 }
                 outcome.done(if is_dml_returning { returned_rows } else { 0 });
             }
@@ -3163,9 +3165,13 @@ mod transaction_tests {
             .unwrap()
             .profile;
         let adapter = DuckDbAdapter::connect(&profile).await.unwrap();
+        adapter
+            .execute("CREATE TABLE returned (id INTEGER)")
+            .await
+            .unwrap();
         let outcome = adapter
             .execute_with_budget(
-                "SELECT * FROM range(100); SELECT 7 AS next",
+                "SELECT * FROM range(100); INSERT INTO returned VALUES (7), (8) RETURNING id",
                 QueryBudget {
                     max_rows: 2,
                     max_bytes: usize::MAX,
@@ -3174,9 +3180,10 @@ mod transaction_tests {
             .await
             .unwrap();
         assert!(outcome.stats.truncated);
-        assert_eq!(outcome.stats.fetched_row_count, 3);
+        assert_eq!(outcome.stats.fetched_row_count, 102);
         assert_eq!(outcome.result_sets[0].rows.len(), 2);
         assert!(outcome.result_sets[1].rows.is_empty());
+        assert_eq!(outcome.result_sets[1].affected_rows, 2);
         adapter.close().await;
     }
 

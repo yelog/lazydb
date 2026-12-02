@@ -67,6 +67,12 @@ pub struct QueryBudget {
 }
 
 impl QueryBudget {
+    /// Maximum result data retained by an interactive SQL console.
+    pub const INTERACTIVE: Self = Self {
+        max_rows: 10_000,
+        max_bytes: 16 * 1024 * 1024,
+    };
+
     pub const UNBOUNDED: Self = Self {
         max_rows: usize::MAX,
         max_bytes: usize::MAX,
@@ -91,6 +97,30 @@ impl QueryOutcome {
             stats: QueryStats::new(execution, fetch, row_count),
         }
     }
+}
+
+/// Count the same serialized cell bytes used by the result budget without
+/// allocating another copy of a potentially large text or binary value.
+pub(crate) fn retained_row_bytes(row: &[CellValue], limit: usize) -> Option<usize> {
+    struct Remaining(usize);
+    impl std::io::Write for Remaining {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0 = self
+                .0
+                .checked_sub(bytes.len())
+                .ok_or(std::io::ErrorKind::WriteZero)?;
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut remaining = Remaining(limit);
+    for cell in row {
+        serde_json::to_writer(&mut remaining, cell).ok()?;
+    }
+    Some(limit - remaining.0)
 }
 
 /// Collects SQLx stream events without knowing which database produced them.
@@ -122,33 +152,35 @@ impl QueryOutcomeAccumulator {
     }
 
     pub(crate) fn row(&mut self, columns: Vec<ColumnMeta>, row: Vec<CellValue>) {
+        self.row_with(|| columns, || row);
+    }
+
+    pub(crate) fn row_with(
+        &mut self,
+        columns: impl FnOnce() -> Vec<ColumnMeta>,
+        decode: impl FnOnce() -> Vec<CellValue>,
+    ) {
         self.mark_event();
         self.fetched_rows = self.fetched_rows.saturating_add(1);
-        self.metadata(columns);
-        if self.truncated {
-            return;
-        }
-        let row_bytes = if self.budget.max_bytes == usize::MAX {
-            0
-        } else {
-            row.iter()
-                .map(|cell| serde_json::to_vec(cell).map_or(0, |value| value.len()))
-                .fold(0usize, usize::saturating_add)
-        };
-        let retain = self.retained_rows < self.budget.max_rows
-            && (self.budget.max_bytes == usize::MAX
-                || self.retained_bytes.saturating_add(row_bytes) <= self.budget.max_bytes);
-        if !retain {
+        let result = self.current.get_or_insert_with(|| ResultSet {
+            columns: columns(),
+            ..ResultSet::default()
+        });
+        if self.truncated || self.retained_rows >= self.budget.max_rows {
             self.truncated = true;
             return;
         }
-        self.retained_rows = self.retained_rows.saturating_add(1);
-        self.retained_bytes = self.retained_bytes.saturating_add(row_bytes);
-        self.current
-            .as_mut()
-            .expect("result metadata was initialized above")
-            .rows
-            .push(row);
+        let row = decode();
+        if self.budget.max_bytes != usize::MAX {
+            let remaining = self.budget.max_bytes.saturating_sub(self.retained_bytes);
+            let Some(size) = retained_row_bytes(&row, remaining) else {
+                self.truncated = true;
+                return;
+            };
+            self.retained_bytes += size;
+        }
+        self.retained_rows += 1;
+        result.rows.push(row);
     }
 
     pub(crate) fn metadata(&mut self, columns: Vec<ColumnMeta>) {
@@ -201,10 +233,6 @@ impl QueryOutcomeAccumulator {
                 self.budget.max_bytes.saturating_sub(self.retained_bytes),
             )
         }
-    }
-
-    pub(crate) fn exhaust_budget(&mut self) {
-        self.truncated = true;
     }
 
     pub(crate) fn finish(mut self) -> QueryOutcome {

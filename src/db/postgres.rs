@@ -4021,8 +4021,9 @@ LIMIT 2001
         &self,
         connection: &mut PgConnection,
         sql: &str,
+        budget: QueryBudget,
     ) -> Result<QueryOutcome, DatabaseError> {
-        super::pgwire::execute_connection(connection, sql, QueryBudget::UNBOUNDED).await
+        super::pgwire::execute_connection(connection, sql, budget).await
     }
 
     pub(crate) async fn execute_catalog_mutation(
@@ -4045,7 +4046,7 @@ LIMIT 2001
                     })
                     .unwrap_or_else(|| statement.clone());
                 outcome = Some(
-                    self.execute_connection(&mut *connection, &executable)
+                    self.execute_connection(&mut *connection, &executable, QueryBudget::UNBOUNDED)
                         .await?,
                 );
             }
@@ -4061,7 +4062,7 @@ LIMIT 2001
                 .map(|secret| statement.replace("'<REDACTED>'", &quote_literal(secret.expose())))
                 .unwrap_or_else(|| statement.clone());
             outcome = Some(
-                self.execute_connection(&mut *transaction, &executable)
+                self.execute_connection(&mut *transaction, &executable, QueryBudget::UNBOUNDED)
                     .await?,
             );
         }
@@ -6414,7 +6415,7 @@ impl TransactionBackend for PostgresTransactionBackend {
     }
     async fn execute(&mut self, sql: &str) -> Result<QueryOutcome, TransactionError> {
         self.adapter
-            .execute_connection(&mut self.connection, sql)
+            .execute_connection(&mut self.connection, sql, QueryBudget::INTERACTIVE)
             .await
             .map_err(Into::into)
     }

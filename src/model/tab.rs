@@ -245,6 +245,7 @@ pub struct ConsoleTab {
     pub result_view: ResultView,
     pub grid: DataGridState,
     pub pagination: ResultPagination,
+    pub short_page_offsets: super::pagination::ShortPageOffsets,
     pub completion: Option<CompletionPopup>,
     pub completion_request: Option<CompletionRequest>,
     pub transaction_generation: u64,
@@ -278,6 +279,7 @@ pub struct DerivedResultState {
     pub error: Option<String>,
     pub running: bool,
     pub pagination: ResultPagination,
+    pub short_page_offsets: super::pagination::ShortPageOffsets,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -335,6 +337,7 @@ impl ConsoleTab {
             result_view: ResultView::Data,
             grid: DataGridState::default(),
             pagination: default_pagination(),
+            short_page_offsets: Default::default(),
             completion: None,
             completion_request: None,
             transaction_generation: 0,

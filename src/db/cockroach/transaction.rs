@@ -52,7 +52,7 @@ impl TransactionBackend for CockroachTransactionBackend {
     }
 
     async fn execute(&mut self, sql: &str) -> Result<QueryOutcome, TransactionError> {
-        pgwire::execute_connection(self.connection()?, sql, QueryBudget::UNBOUNDED)
+        pgwire::execute_connection(self.connection()?, sql, QueryBudget::INTERACTIVE)
             .await
             .map_err(|error| transaction_error(error, "execute"))
     }

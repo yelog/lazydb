@@ -1304,10 +1304,10 @@ impl MySqlAdapter {
         &self,
         connection: &mut MySqlConnection,
         sql: &str,
+        budget: QueryBudget,
     ) -> Result<QueryOutcome, DatabaseError> {
         let mut stream = sqlx::raw_sql(AssertSqlSafe(sql)).fetch_many(&mut *connection);
-        self.collect_stream(&mut stream, QueryBudget::UNBOUNDED)
-            .await
+        self.collect_stream(&mut stream, budget).await
     }
 
     async fn collect_stream<E>(
@@ -1329,7 +1329,7 @@ impl MySqlAdapter {
         {
             match event {
                 Either::Right(row) => {
-                    accumulator.row(columns(&row), decode_row(&row));
+                    accumulator.row_with(|| columns(&row), || decode_row(&row));
                 }
                 Either::Left(done) => {
                     accumulator.done(done.rows_affected());
@@ -3498,7 +3498,7 @@ impl TransactionBackend for MySqlTransactionBackend {
     }
     async fn execute(&mut self, sql: &str) -> Result<QueryOutcome, TransactionError> {
         self.adapter
-            .execute_connection(&mut self.connection, sql)
+            .execute_connection(&mut self.connection, sql, QueryBudget::INTERACTIVE)
             .await
             .map_err(Into::into)
     }

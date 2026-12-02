@@ -8,6 +8,9 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use uuid::Uuid;
 
+mod merge;
+pub(crate) use merge::WorkspaceSession;
+
 use crate::db::catalog::{CatalogId, CatalogKind, QualifiedName};
 use crate::model::relation::RelationView;
 use crate::model::{execution_target::ExecutionTarget, transaction::TransactionMode};
@@ -24,6 +27,8 @@ pub enum WorkspaceError {
     Encode(#[from] toml::ser::Error),
     #[error("workspace version {found} is not supported; expected {expected}")]
     UnsupportedVersion { found: u16, expected: u16 },
+    #[error(transparent)]
+    Mongo(#[from] super::mongodb_workspace::MongoWorkspaceError),
     #[error("workspace is already locked by another LazyDB process")]
     Locked,
     #[error("workspace is invalid: {0}")]
@@ -32,7 +37,13 @@ pub enum WorkspaceError {
 
 impl WorkspaceError {
     pub const fn is_retryable(&self) -> bool {
-        matches!(self, Self::Io(_) | Self::Encode(_))
+        matches!(
+            self,
+            Self::Io(_)
+                | Self::Encode(_)
+                | Self::Locked
+                | Self::Mongo(super::mongodb_workspace::MongoWorkspaceError::Io(_))
+        )
     }
 }
 
@@ -138,7 +149,7 @@ fn default_dashboard_refresh() -> bool {
     true
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct WorkspaceSnapshot {
     pub active_profile: Option<Uuid>,
     pub profiles: Vec<PersistedProfileWorkspace>,
@@ -157,13 +168,43 @@ pub struct WorkspaceStore {
 }
 
 pub struct WorkspaceLock {
-    path: PathBuf,
     _file: File,
 }
 
-impl Drop for WorkspaceLock {
-    fn drop(&mut self) {
-        let _ = fs::remove_file(&self.path);
+fn workspace_lock_error(error: std::io::Error) -> WorkspaceError {
+    if error.kind() == std::io::ErrorKind::WouldBlock {
+        WorkspaceError::Locked
+    } else {
+        WorkspaceError::Io(error)
+    }
+}
+
+fn lock_file(path: &Path) -> std::io::Result<WorkspaceLock> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path)?;
+    file.try_lock().map_err(std::io::Error::from)?;
+    Ok(WorkspaceLock { _file: file })
+}
+
+pub(super) fn wait_for_file_lock(path: &Path) -> std::io::Result<WorkspaceLock> {
+    use std::time::{Duration, Instant};
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        match lock_file(path) {
+            Err(error)
+                if error.kind() == std::io::ErrorKind::WouldBlock && Instant::now() < deadline =>
+            {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            result => return result,
+        }
     }
 }
 
@@ -182,22 +223,26 @@ impl WorkspaceStore {
     }
 
     pub fn lock(&self) -> Result<WorkspaceLock, WorkspaceError> {
-        if let Some(parent) = self.manifest.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        let path = self.manifest.with_extension("lock");
-        let file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&path)
-            .map_err(|error| {
-                if error.kind() == std::io::ErrorKind::AlreadyExists {
-                    WorkspaceError::Locked
-                } else {
-                    WorkspaceError::Io(error)
-                }
-            })?;
-        Ok(WorkspaceLock { path, _file: file })
+        lock_file(&self.manifest.with_extension("lock")).map_err(workspace_lock_error)
+    }
+
+    pub(crate) fn wait_for_lock(&self) -> Result<WorkspaceLock, WorkspaceError> {
+        wait_for_file_lock(&self.manifest.with_extension("lock")).map_err(workspace_lock_error)
+    }
+
+    pub(crate) fn load_session(
+        &self,
+    ) -> Result<
+        (
+            Option<WorkspaceSnapshot>,
+            Option<super::mongodb_workspace::PersistedMongoWorkspace>,
+        ),
+        WorkspaceError,
+    > {
+        let _lock = self.wait_for_lock()?;
+        let mongo = self.mongodb_store();
+        let _mongo_lock = mongo.lock()?;
+        Ok((self.load()?, mongo.load()?))
     }
 
     pub fn load(&self) -> Result<Option<WorkspaceSnapshot>, WorkspaceError> {
@@ -487,6 +532,7 @@ pub fn validate_snapshot(snapshot: &WorkspaceSnapshot) -> Result<(), WorkspaceEr
     if !snapshot.tabs.is_empty()
         && snapshot.active_console != Uuid::nil()
         && !global_tab_ids.contains(&snapshot.active_console)
+        && !tab_ids.contains(&snapshot.active_console)
     {
         return Err(WorkspaceError::Invalid("active tab is not open".into()));
     }

@@ -35,7 +35,7 @@ use crate::{
             NativeSecretStore, SecretStore, SecretStoreAvailability, SecretStoreError, keyring_ref,
             profile_id_from_ref,
         },
-        workspace::WorkspaceStore,
+        workspace::{WorkspaceSession, WorkspaceStore},
     },
     profile::{ConnectionProfile, CredentialPolicy, ProfileCollection, import_connection_url},
     security::sanitize_terminal_text,
@@ -507,15 +507,17 @@ struct ManualTransactionEntry {
     forced_close_handle: ForcedCloseHandle,
 }
 
+type WorkspaceRevision = (
+    u64,
+    crate::persistence::workspace::WorkspaceSnapshot,
+    crate::persistence::mongodb_workspace::PersistedMongoWorkspace,
+);
+
 struct WorkspaceSaveQueue {
+    session: Arc<StdMutex<WorkspaceSession>>,
     store: WorkspaceStore,
-    pending: Option<(u64, crate::persistence::workspace::WorkspaceSnapshot)>,
-    pending_mongo: Option<crate::persistence::mongodb_workspace::PersistedMongoWorkspace>,
-    failed: Option<(
-        u64,
-        crate::persistence::workspace::WorkspaceSnapshot,
-        crate::persistence::mongodb_workspace::PersistedMongoWorkspace,
-    )>,
+    pending: Option<WorkspaceRevision>,
+    failed: Option<WorkspaceRevision>,
     active: Option<JoinHandle<()>>,
     next_revision: u64,
     acknowledged_revision: u64,
@@ -523,11 +525,11 @@ struct WorkspaceSaveQueue {
 }
 
 impl WorkspaceSaveQueue {
-    fn new(store: WorkspaceStore) -> Self {
+    fn new(store: WorkspaceStore, session: WorkspaceSession) -> Self {
         Self {
+            session: Arc::new(StdMutex::new(session)),
             store,
             pending: None,
-            pending_mongo: None,
             failed: None,
             active: None,
             next_revision: 0,
@@ -543,8 +545,7 @@ impl WorkspaceSaveQueue {
         mongo: crate::persistence::mongodb_workspace::PersistedMongoWorkspace,
     ) {
         self.next_revision = self.next_revision.max(revision);
-        self.pending = Some((revision, snapshot));
-        self.pending_mongo = Some(mongo);
+        self.pending = Some((revision, snapshot, mongo));
     }
 
     fn flush(&mut self, revision: u64, sender: mpsc::UnboundedSender<Action>) {
@@ -553,16 +554,12 @@ impl WorkspaceSaveQueue {
     }
 
     fn poll(&mut self, sender: mpsc::UnboundedSender<Action>) {
-        if self.active.as_ref().is_some_and(|task| !task.is_finished()) {
+        // The acknowledgement releases the slot. A finished worker can still
+        // have an unread completion event in the UI queue.
+        if self.active.is_some() {
             return;
         }
-        if let Some(active) = self.active.take()
-            && !active.is_finished()
-        {
-            self.active = Some(active);
-            return;
-        }
-        let Some((revision, snapshot)) = self.pending.take() else {
+        let Some((revision, snapshot, mongo_snapshot)) = self.pending.take() else {
             if let Some(revision) = self.flushing
                 && self.acknowledged_revision >= revision
             {
@@ -572,23 +569,14 @@ impl WorkspaceSaveQueue {
             return;
         };
         let store = self.store.clone();
-        let mongo_store = store.mongodb_store();
-        let mongo_snapshot = self.pending_mongo.take().unwrap_or(
-            crate::persistence::mongodb_workspace::PersistedMongoWorkspace {
-                consoles: Vec::new(),
-                commands: Vec::new(),
-            },
-        );
-        let retry_snapshot = snapshot.clone();
-        let retry_mongo = mongo_snapshot.clone();
-        self.failed = Some((revision, retry_snapshot, retry_mongo));
+        let session = Arc::clone(&self.session);
+        self.failed = Some((revision, snapshot.clone(), mongo_snapshot.clone()));
         self.active = Some(tokio::spawn(async move {
             let result = tokio::task::spawn_blocking(move || {
-                store.save(&snapshot).and_then(|()| {
-                    mongo_store.save(&mongo_snapshot).map_err(|error| {
-                        crate::persistence::workspace::WorkspaceError::Invalid(error.to_string())
-                    })
-                })
+                session
+                    .lock()
+                    .expect("workspace session mutex poisoned")
+                    .save(&store, snapshot, mongo_snapshot)
             })
             .await
             .unwrap_or_else(|error| {
@@ -597,7 +585,15 @@ impl WorkspaceSaveQueue {
                 ))
             });
             let action = match result {
-                Ok(()) => Action::WorkspaceSaveSucceeded { revision },
+                Ok(backups) => {
+                    for path in backups {
+                        let _ = sender.send(Action::WorkspaceSaveWarning(format!(
+                            "Concurrent draft edits. The previous disk version was saved to {}",
+                            path.display()
+                        )));
+                    }
+                    Action::WorkspaceSaveSucceeded { revision }
+                }
                 Err(error) => Action::WorkspaceSaveFailed {
                     revision,
                     message: error.to_string(),
@@ -631,11 +627,8 @@ impl WorkspaceSaveQueue {
     }
 
     fn retry(&mut self, sender: mpsc::UnboundedSender<Action>) {
-        if self.pending.is_none()
-            && let Some((revision, snapshot, mongo)) = self.failed.take()
-        {
-            self.pending = Some((revision, snapshot));
-            self.pending_mongo = Some(mongo);
+        if self.pending.is_none() {
+            self.pending = self.failed.take();
         }
         self.poll(sender);
     }
@@ -648,7 +641,6 @@ pub struct Runtime {
     workspace_store: Option<WorkspaceStore>,
     mongo_workspace_store: Option<crate::persistence::mongodb_workspace::MongoWorkspaceStore>,
     settings_store: Option<crate::persistence::settings::SettingsStore>,
-    workspace_mutation: Arc<Mutex<()>>,
     workspace_save: Option<WorkspaceSaveQueue>,
     secret_store: Arc<dyn SecretStore>,
     local_credential_store: LocalCredentialStore,
@@ -801,7 +793,6 @@ impl Runtime {
             workspace_store: None,
             mongo_workspace_store: None,
             settings_store: None,
-            workspace_mutation: Arc::new(Mutex::new(())),
             workspace_save: None,
             secret_store,
             local_credential_store,
@@ -867,8 +858,20 @@ impl Runtime {
     }
 
     pub fn set_workspace_store(&mut self, store: WorkspaceStore) {
-        self.workspace_save = Some(WorkspaceSaveQueue::new(store.clone()));
-        self.workspace_store = Some(store);
+        let session = match store.load_session() {
+            Ok((sql, mongo)) => {
+                WorkspaceSession::new(sql.unwrap_or_default(), mongo.unwrap_or_default())
+            }
+            Err(error) => {
+                // With no trusted baseline we can admit additions and archive
+                // conflicting content, but cannot infer deletions from absence.
+                let _ = self.event_sender.send(Action::WorkspaceSaveWarning(format!(
+                    "Could not read the initial workspace: {error}. Existing drafts will be preserved on the next save."
+                )));
+                WorkspaceSession::default()
+            }
+        };
+        self.install_workspace_store(store, session);
     }
 
     pub fn set_mongo_workspace_store(
@@ -876,6 +879,11 @@ impl Runtime {
         store: crate::persistence::mongodb_workspace::MongoWorkspaceStore,
     ) {
         self.mongo_workspace_store = Some(store);
+    }
+
+    fn install_workspace_store(&mut self, store: WorkspaceStore, session: WorkspaceSession) {
+        self.workspace_save = Some(WorkspaceSaveQueue::new(store.clone(), session));
+        self.workspace_store = Some(store);
     }
 
     pub fn set_settings_store(&mut self, store: crate::persistence::settings::SettingsStore) {
@@ -1831,17 +1839,32 @@ impl Runtime {
                     queue.poll(self.event_sender.clone());
                 }
             }
-            Command::CloseMongoConsoleDocument(id) => {
-                if let Some(store) = self.mongo_workspace_store.clone() {
+            Command::CloseMongoConsoleDocument(id) | Command::DeleteMongoConsoleDocument(id) => {
+                if let Some(store) = self.mongo_workspace_store.clone().or_else(|| {
+                    self.workspace_store
+                        .as_ref()
+                        .map(WorkspaceStore::mongodb_store)
+                }) {
+                    let delete = matches!(command, Command::DeleteMongoConsoleDocument(_));
+                    let sender = self.event_sender.clone();
                     self.background_tasks.push(tokio::spawn(async move {
-                        let _ = tokio::task::spawn_blocking(move || store.mark_closed(id)).await;
-                    }));
-                }
-            }
-            Command::DeleteMongoConsoleDocument(id) => {
-                if let Some(store) = self.mongo_workspace_store.clone() {
-                    self.background_tasks.push(tokio::spawn(async move {
-                        let _ = tokio::task::spawn_blocking(move || store.delete_console(id)).await;
+                        let result = tokio::task::spawn_blocking(move || {
+                            if delete {
+                                store.delete_console(id)
+                            } else {
+                                store.mark_closed(id)
+                            }
+                        })
+                        .await;
+                        if let Err(error) = result
+                            .map_err(|error| error.to_string())
+                            .and_then(|result| result.map_err(|error| error.to_string()))
+                        {
+                            let operation = if delete { "delete" } else { "close" };
+                            let _ = sender.send(Action::WorkspaceSaveWarning(format!(
+                                "Could not {operation} Mongo draft {id}: {error}"
+                            )));
+                        }
                     }));
                 }
             }
@@ -1870,11 +1893,26 @@ impl Runtime {
             }
             Command::DeleteSqlFile(id) => {
                 if let Some(store) = self.workspace_store.clone() {
-                    let mutation = Arc::clone(&self.workspace_mutation);
+                    let sender = self.event_sender.clone();
                     self.background_tasks.push(tokio::spawn(async move {
-                        let _guard = mutation.lock().await;
-                        let _ =
-                            tokio::task::spawn_blocking(move || store.delete_sql_file(id)).await;
+                        let result = tokio::task::spawn_blocking(move || {
+                            let _lock = store.wait_for_lock()?;
+                            if store.load()?.is_some_and(|snapshot| {
+                                snapshot.sql.iter().any(|(found, _)| *found == id)
+                            }) {
+                                return Ok(());
+                            }
+                            store.delete_sql_file(id)
+                        })
+                        .await;
+                        if let Err(error) = result
+                            .map_err(|error| error.to_string())
+                            .and_then(|result| result.map_err(|error| error.to_string()))
+                        {
+                            let _ = sender.send(Action::WorkspaceSaveWarning(format!(
+                                "Could not remove SQL draft {id}: {error}"
+                            )));
+                        }
                     }));
                 }
             }
@@ -6029,10 +6067,7 @@ impl Runtime {
             } else {
                 Ok(())
             };
-            let budget = crate::db::query::QueryBudget {
-                max_rows: 10_000,
-                max_bytes: 16 * 1024 * 1024,
-            };
+            let budget = crate::db::query::QueryBudget::INTERACTIVE;
             let result = match authorization {
                 Err(error) => Err(error),
                 Ok(()) => {
@@ -6111,8 +6146,14 @@ impl Runtime {
                                 execution_id,
                                 status,
                                 crate::model::sql_history::HistoryResultCertainty::Confirmed,
-                                None,
-                                Some(outcome.stats.row_count),
+                                Some(
+                                    outcome
+                                        .result_sets
+                                        .iter()
+                                        .map(|set| set.affected_rows)
+                                        .sum(),
+                                ),
+                                Some(outcome.stats.fetched_row_count),
                                 Some(outcome.stats.total().as_millis()),
                             )
                             .await;
@@ -6504,7 +6545,10 @@ impl Runtime {
                     })
                     .await;
             }
-            match database.execute(&query.page_sql).await {
+            match database
+                .execute_with_budget(&query.page_sql, crate::db::query::QueryBudget::INTERACTIVE)
+                .await
+            {
                 Ok(mut outcome) => {
                     if let Some(recorder) = &recorder {
                         let _ = recorder
@@ -6518,22 +6562,11 @@ impl Runtime {
                             )
                             .await;
                     }
-                    let fetched = outcome.stats.row_count;
-                    if let Some(result) = outcome.result_sets.first_mut() {
-                        result.rows.truncate(page.size.get());
-                    }
-                    outcome.stats.row_count = outcome
-                        .result_sets
-                        .iter()
-                        .map(|result| result.rows.len())
-                        .sum();
-                    let mut pagination =
-                        crate::model::pagination::ResultPagination::from_page(page, fetched);
-                    if let Some(total) = total {
-                        pagination.total = crate::model::pagination::TotalRows::Exact(total);
-                        pagination.has_next =
-                            page.offset.saturating_add(pagination.visible_rows as u64) < total;
-                    }
+                    let pagination = crate::model::pagination::ResultPagination::from_query(
+                        page,
+                        &mut outcome,
+                        total,
+                    );
                     let _ = sender.send(Action::QueryPageFinished {
                         tab_id,
                         generation,
@@ -6604,13 +6637,7 @@ impl Runtime {
                 return;
             };
             match database
-                .execute_with_budget(
-                    &sql,
-                    crate::db::query::QueryBudget {
-                        max_rows: 10_000,
-                        max_bytes: 16 * 1024 * 1024,
-                    },
-                )
+                .execute_with_budget(&sql, crate::db::query::QueryBudget::INTERACTIVE)
                 .await
             {
                 Ok(outcome) => {
@@ -6753,24 +6780,16 @@ impl Runtime {
                     return;
                 }
             };
-            match database.execute(&query.page_sql).await {
+            match database
+                .execute_with_budget(&query.page_sql, crate::db::query::QueryBudget::INTERACTIVE)
+                .await
+            {
                 Ok(mut outcome) => {
-                    let fetched = outcome.stats.row_count;
-                    if let Some(result) = outcome.result_sets.first_mut() {
-                        result.rows.truncate(page.size.get());
-                    }
-                    outcome.stats.row_count = outcome
-                        .result_sets
-                        .iter()
-                        .map(|result| result.rows.len())
-                        .sum();
-                    let mut pagination =
-                        crate::model::pagination::ResultPagination::from_page(page, fetched);
-                    if let Some(total) = total {
-                        pagination.total = crate::model::pagination::TotalRows::Exact(total);
-                        pagination.has_next =
-                            page.offset.saturating_add(pagination.visible_rows as u64) < total;
-                    }
+                    let pagination = crate::model::pagination::ResultPagination::from_query(
+                        page,
+                        &mut outcome,
+                        total,
+                    );
                     let _ = sender.send(Action::DerivedQueryPageFinished {
                         tab_id,
                         source_generation,
@@ -7251,8 +7270,8 @@ impl Runtime {
                                         execution_id,
                                         crate::model::sql_history::HistoryExecutionStatus::Succeeded,
                                         crate::model::sql_history::HistoryResultCertainty::Confirmed,
-                                        None,
-                                        Some(outcome.stats.row_count),
+                                        Some(outcome.result_sets.iter().map(|set| set.affected_rows).sum()),
+                                        Some(outcome.stats.fetched_row_count),
                                         Some(outcome.stats.total().as_millis()),
                                     )
                                     .await;
@@ -9175,11 +9194,9 @@ pub async fn run_tui(cli: Cli) -> Result<RunOutcome> {
         cli.confirm_execution,
     );
     let workspace_store = WorkspaceStore::new(paths.workspace_file(), paths.workspace_sql_dir());
-    let workspace = workspace_store.load().context("failed to load workspace")?;
-    let mongo_workspace_store = workspace_store.mongodb_store();
-    let mongo_workspace = mongo_workspace_store
-        .load()
-        .context("failed to load Mongo workspace")?;
+    let (workspace, mongo_workspace) = workspace_store
+        .load_session()
+        .context("failed to load workspace")?;
     let mut app = App::with_startup_project(
         startup.profiles.clone(),
         startup.persisted.clone(),
@@ -9242,8 +9259,10 @@ pub async fn run_tui(cli: Cli) -> Result<RunOutcome> {
         history_store.clone(),
     ));
     runtime.set_history_store(history_store);
-    runtime.set_workspace_store(workspace_store);
-    runtime.set_mongo_workspace_store(mongo_workspace_store);
+    runtime.install_workspace_store(
+        workspace_store,
+        WorkspaceSession::new(app.workspace_snapshot(), app.mongo_workspace_snapshot()),
+    );
     runtime.set_settings_store(crate::persistence::settings::SettingsStore::new(
         paths.settings_file(),
     ));
@@ -9782,7 +9801,7 @@ mod workspace_save_tests {
             temp.path().join("workspace.toml"),
             temp.path().join("sql"),
         );
-        let mut queue = WorkspaceSaveQueue::new(store);
+        let mut queue = WorkspaceSaveQueue::new(store, Default::default());
         let mongo = || crate::persistence::mongodb_workspace::PersistedMongoWorkspace {
             consoles: Vec::new(),
             commands: Vec::new(),
@@ -9791,7 +9810,7 @@ mod workspace_save_tests {
         queue.offer(2, snapshot(), mongo());
 
         assert_eq!(
-            queue.pending.as_ref().map(|(revision, _)| *revision),
+            queue.pending.as_ref().map(|(revision, _, _)| *revision),
             Some(2)
         );
         assert_eq!(queue.next_revision, 2);
@@ -9804,7 +9823,7 @@ mod workspace_save_tests {
             temp.path().join("workspace.toml"),
             temp.path().join("sql"),
         );
-        let mut queue = WorkspaceSaveQueue::new(store);
+        let mut queue = WorkspaceSaveQueue::new(store, Default::default());
         let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
         queue.next_revision = 1;
         queue.failed = Some((
@@ -10371,6 +10390,111 @@ fn authorize_profile_execution(
 mod tests {
     use super::*;
     use crate::{db::transaction::WorkerDisposition, profile::import_connection_url};
+
+    #[tokio::test]
+    async fn sqlite_console_pages_resume_wide_results_without_skipping_rows() {
+        use crate::db::value::CellValue;
+        use crate::model::pagination::{PageRequest, PageSize};
+        use crate::sql::SqlDialect;
+
+        let profile = import_connection_url(":memory:", None).unwrap().profile;
+        let owner = ConnectionIdentity {
+            profile_id: profile.id,
+            generation: 1,
+        };
+        let target = ExecutionTarget::from_profile(&profile);
+        let database = DatabaseConnection::connect(&profile, None).await.unwrap();
+        database
+            .execute(
+                "CREATE TABLE items(id INTEGER PRIMARY KEY);
+             WITH RECURSIVE n(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM n WHERE x<20)
+             INSERT INTO items SELECT x FROM n",
+            )
+            .await
+            .unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        let (sender, mut events) = mpsc::unbounded_channel();
+        let mut runtime = Runtime::new(
+            vec![profile],
+            HashSet::new(),
+            HashMap::new(),
+            None,
+            ProfileStore::new(temp.path().join("connections.toml")),
+            Arc::new(NativeSecretStore),
+            sender,
+        );
+        runtime.connection.lock().await.insert(
+            ConnectionKey::new(owner, target.clone()),
+            ActiveConnection {
+                database,
+                target: target.clone(),
+            },
+        );
+        let tab = Uuid::new_v4();
+        let sql = "SELECT id, printf('%01048576d',id) AS payload FROM items ORDER BY id";
+        for derived in [false, true] {
+            let mut page = PageRequest::first(PageSize::FiveHundred);
+            let mut seen = Vec::new();
+            loop {
+                if derived {
+                    runtime.run_derived_query_page(
+                        owner,
+                        target.clone(),
+                        tab,
+                        tab,
+                        1,
+                        1,
+                        sql.into(),
+                        "id > 0".into(),
+                        "id".into(),
+                        SqlDialect::Sqlite,
+                        page,
+                    );
+                } else {
+                    runtime.run_query_page(
+                        owner,
+                        target.clone(),
+                        tab,
+                        1,
+                        tab,
+                        sql.into(),
+                        SqlDialect::Sqlite,
+                        page,
+                    );
+                }
+                let (outcome, pagination) = match events.recv().await.unwrap() {
+                    Action::QueryPageFinished {
+                        outcome,
+                        pagination,
+                        ..
+                    }
+                    | Action::DerivedQueryPageFinished {
+                        outcome,
+                        pagination,
+                        ..
+                    } => (outcome, pagination),
+                    other => panic!("unexpected page result: {other:?}"),
+                };
+                if page.offset == 0 {
+                    assert!(outcome.stats.truncated);
+                    assert!(pagination.has_next);
+                    assert!(pagination.visible_rows < 20);
+                }
+                for row in &outcome.result_sets[0].rows {
+                    let CellValue::Integer(id) = row[0] else {
+                        panic!("expected integer id")
+                    };
+                    seen.push(id);
+                }
+                let Some(next) = pagination.next_request() else {
+                    break;
+                };
+                assert!(next.offset > page.offset);
+                page = next;
+            }
+            assert_eq!(seen, (1..=20).collect::<Vec<_>>());
+        }
+    }
 
     #[tokio::test]
     async fn sqlite_catalog_apply_keeps_attachments_on_their_owning_connection() {

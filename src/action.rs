@@ -1772,6 +1772,7 @@ pub enum Action {
         column: usize,
     },
     ToggleResultView,
+    WorkspaceSaveWarning(String),
     WorkspaceSaveSucceeded {
         revision: u64,
     },

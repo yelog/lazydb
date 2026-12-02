@@ -247,26 +247,11 @@ where
                     };
                     match result {
                         Ok(mut outcome) => {
-                            let fetched = outcome.stats.row_count;
-                            if let Some(result) = outcome.result_sets.first_mut() {
-                                result.rows.truncate(page.size.get());
-                            }
-                            outcome.stats.row_count = outcome
-                                .result_sets
-                                .iter()
-                                .map(|result| result.rows.len())
-                                .sum();
-                            let mut pagination =
-                                crate::model::pagination::ResultPagination::from_page(
-                                    page, fetched,
-                                );
-                            if let Some(total) = total {
-                                pagination.total =
-                                    crate::model::pagination::TotalRows::Exact(total);
-                                pagination.has_next =
-                                    page.offset.saturating_add(pagination.visible_rows as u64)
-                                        < total;
-                            }
+                            let pagination = crate::model::pagination::ResultPagination::from_query(
+                                page,
+                                &mut outcome,
+                                total,
+                            );
                             let _ = reply.send(Ok((outcome, pagination)));
                         }
                         Err(error) => {

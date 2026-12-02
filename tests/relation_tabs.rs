@@ -707,6 +707,73 @@ fn relation_cell_edit_confirm_changes_only_the_local_draft() {
 }
 
 #[test]
+fn closing_a_relation_reviews_its_draft_before_removing_any_tabs() {
+    use lazydb::model::{
+        relation_edit::RelationEditSession, transaction::TransactionExitChoice, workspace::Overlay,
+    };
+    for close_others in [false, true] {
+        let mut app = app_with_relation_columns(&["value"]);
+        let id = relation_tab(&app).id;
+        let WorkspaceTab::Relation(tab) = &mut app.tabs[1] else {
+            unreachable!()
+        };
+        let mut edit = RelationEditSession::from_rows(vec![vec![CellValue::Text("old".into())]]);
+        assert!(edit.update_cell(0, 0, CellValue::Text("new".into())));
+        tab.edit = Some(edit);
+        let leave = if close_others {
+            app.active_tab = 0;
+            Action::CloseOtherTabs
+        } else {
+            Action::CloseActiveTab
+        };
+        assert!(app.update(leave.clone()).is_empty());
+        assert!(
+            matches!(app.overlay, Some(Overlay::RelationTransactionConfirm(ref review)) if review.tab_id == id)
+        );
+        app.update(Action::CancelTransactionExit);
+        assert_eq!(app.tabs.len(), 2);
+        assert_eq!(
+            relation_tab_at(&app, 1).edit.as_ref().unwrap().rows[0].current[0],
+            CellValue::Text("new".into())
+        );
+        app.update(leave);
+        let commands = app.update(Action::ConfirmTransactionExitChoice(
+            TransactionExitChoice::Rollback,
+        ));
+        assert!(!app.tabs.iter().any(|tab| tab.id() == id));
+        assert!(
+            commands
+                .iter()
+                .any(|cmd| matches!(cmd, Command::PersistWorkspace { .. }))
+        );
+    }
+}
+
+#[test]
+fn unknown_relation_transaction_requires_an_explicit_local_abandon() {
+    use lazydb::model::transaction::{TransactionExitChoice, TransactionState};
+
+    let mut app = app_with_relation_columns(&["value"]);
+    let id = relation_tab(&app).id;
+    let WorkspaceTab::Relation(tab) = &mut app.tabs[1] else {
+        unreachable!()
+    };
+    tab.transaction_state = TransactionState::OutcomeUnknown;
+    app.update(Action::CloseTab(id));
+    app.update(Action::CancelTransactionExit);
+    assert!(app.tabs.iter().any(|tab| tab.id() == id));
+    app.update(Action::CloseTab(id));
+    let commands = app.update(Action::ConfirmTransactionExitChoice(
+        TransactionExitChoice::Abandon,
+    ));
+    assert!(!app.tabs.iter().any(|tab| tab.id() == id));
+    assert!(commands.iter().all(|cmd| !matches!(
+        cmd,
+        Command::RelationCommit { .. } | Command::RelationRollback { .. }
+    )));
+}
+
+#[test]
 fn relation_cell_paste_changes_only_the_cell_draft_even_with_a_yanked_row() {
     use lazydb::input::keymap::map_paste;
     use lazydb::model::cell_editor::{CellEditorContent, CellEditorPresence};

@@ -2,6 +2,7 @@
 
 mod data_ops;
 mod explorer;
+mod leave;
 
 use std::{
     collections::{BTreeSet, HashMap, HashSet},
@@ -293,7 +294,7 @@ pub struct App {
     next_pending_execution_id: u64,
     pending_workspace_database_switch: Option<(Uuid, u64)>,
     pending_redis_browser_target: Option<(crate::db::redis::types::RedisTarget, u64)>,
-    pending_redis_leave: Option<PendingRedisLeave>,
+    pending_redis_leave: Option<(Uuid, PendingRedisLeave)>,
     pending_redis_object_create: Option<(crate::db::redis::types::RedisTarget, u64)>,
     pending_dashboard_target: Option<PendingDashboardTarget>,
     connect_started_at: Option<Instant>,
@@ -361,12 +362,9 @@ struct PendingNavigation {
 
 enum PendingRedisLeave {
     OpenKey {
-        tab_id: Uuid,
         node: crate::model::redis_key_tree::KeyTreeNodeId,
     },
-    CloseTab(Uuid),
-    DisconnectProfile(Uuid),
-    Quit,
+    Workspace(DeferredIntent),
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -2512,10 +2510,19 @@ impl App {
                 .iter()
                 .map(|record| (record.id, self.editor_text(record.id).unwrap_or_default())),
         );
+        // Mongo tabs have their own manifest. Only save a focus reference
+        // here when the tab is represented in this SQL workspace.
+        let active_console = self.active_tab_id().filter(|id| {
+            global_workspace
+                .tabs
+                .iter()
+                .chain(profiles.iter().flat_map(|p| p.tabs.iter()))
+                .any(|tab| crate::persistence::workspace::tab_id(tab) == *id)
+        });
         let mut snapshot = WorkspaceSnapshot {
             active_profile: self.active_workspace_profile,
             profiles,
-            active_console: self.active_tab_id().unwrap_or(Uuid::nil()),
+            active_console: active_console.unwrap_or_default(),
             consoles: global_workspace.consoles,
             tabs: global_workspace.tabs,
             sql,
@@ -3097,48 +3104,54 @@ impl App {
         Command::PersistWorkspace {
             revision,
             snapshot: self.workspace_snapshot(),
-            mongo: crate::persistence::mongodb_workspace::PersistedMongoWorkspace {
-                consoles: self
-                    .tabs
-                    .iter()
-                    .filter_map(|tab| match tab {
-                        WorkspaceTab::MongoConsole(console) => Some(
-                            crate::persistence::mongodb_workspace::PersistedMongoConsole {
-                                id: console.id,
-                                profile_id: console.profile_id,
-                                database: console.database.clone(),
-                                command_file: format!("{}.mongodb.json", console.id).into(),
-                                open: true,
-                            },
-                        ),
-                        _ => None,
-                    })
-                    .chain(self.closed_mongo_consoles.iter().map(|(console, _)| {
+            mongo: self.mongo_workspace_snapshot(),
+        }
+    }
+
+    pub(crate) fn mongo_workspace_snapshot(
+        &self,
+    ) -> crate::persistence::mongodb_workspace::PersistedMongoWorkspace {
+        crate::persistence::mongodb_workspace::PersistedMongoWorkspace {
+            consoles: self
+                .tabs
+                .iter()
+                .filter_map(|tab| match tab {
+                    WorkspaceTab::MongoConsole(console) => Some(
                         crate::persistence::mongodb_workspace::PersistedMongoConsole {
-                            open: false,
-                            ..console.clone()
-                        }
-                    }))
-                    .collect(),
-                commands: self
-                    .tabs
-                    .iter()
-                    .filter_map(|tab| match tab {
-                        WorkspaceTab::MongoConsole(console) => Some((
-                            console.id,
-                            self.editor
-                                .text(console.id)
-                                .unwrap_or_else(|_| console.command_text.clone()),
-                        )),
-                        _ => None,
-                    })
-                    .chain(
-                        self.closed_mongo_consoles
-                            .iter()
-                            .map(|(console, command)| (console.id, command.clone())),
-                    )
-                    .collect(),
-            },
+                            id: console.id,
+                            profile_id: console.profile_id,
+                            database: console.database.clone(),
+                            command_file: format!("{}.mongodb.json", console.id).into(),
+                            open: true,
+                        },
+                    ),
+                    _ => None,
+                })
+                .chain(self.closed_mongo_consoles.iter().map(|(console, _)| {
+                    crate::persistence::mongodb_workspace::PersistedMongoConsole {
+                        open: false,
+                        ..console.clone()
+                    }
+                }))
+                .collect(),
+            commands: self
+                .tabs
+                .iter()
+                .filter_map(|tab| match tab {
+                    WorkspaceTab::MongoConsole(console) => Some((
+                        console.id,
+                        self.editor
+                            .text(console.id)
+                            .unwrap_or_else(|_| console.command_text.clone()),
+                    )),
+                    _ => None,
+                })
+                .chain(
+                    self.closed_mongo_consoles
+                        .iter()
+                        .map(|(console, command)| (console.id, command.clone())),
+                )
+                .collect(),
         }
     }
 
@@ -4470,6 +4483,17 @@ impl App {
     }
 
     fn update_inner(&mut self, action: Action) -> Vec<Command> {
+        if self.pending_redis_leave.is_some()
+            && matches!(
+                action,
+                Action::OpenOmni | Action::OpenSqlEditorList | Action::ShowHelp
+            )
+        {
+            // Redis save acknowledgements are routed to the editor in this modal.
+            // Keep its review and retry/cancel controls reachable until resolved.
+            self.notify_info("Redis", "Finish or cancel the pending value save first");
+            return Vec::new();
+        }
         if self.omni.is_some() && matches!(action, Action::EditorKey(_) | Action::EditorPaste(_)) {
             return Vec::new();
         }
@@ -6120,6 +6144,10 @@ impl App {
                 }
                 Vec::new()
             }
+            Action::WorkspaceSaveWarning(message) => {
+                self.notify_warning("Workspace", message);
+                Vec::new()
+            }
             Action::WorkspaceSaveSucceeded { revision } => {
                 self.workspace_save.succeeded(revision);
                 let live_ids = self
@@ -6885,30 +6913,10 @@ impl App {
                 }
                 Vec::new()
             }
-            Action::CloseOtherTabs => {
-                if self.tabs.is_empty() {
-                    return Vec::new();
-                }
-                let active_id = self.tabs[self.active_tab].id();
-                let ids = self
-                    .tabs
-                    .iter()
-                    .filter(|tab| tab.id() != active_id)
-                    .map(WorkspaceTab::id)
-                    .collect::<Vec<_>>();
-                let transaction_ids = ids
-                    .iter()
-                    .copied()
-                    .filter(|id| self.transaction_needs_exit(*id))
-                    .collect::<Vec<_>>();
-                if !transaction_ids.is_empty() {
-                    return self
-                        .defer_intent(DeferredIntent::CloseOtherTabs(active_id), transaction_ids);
-                }
-                ids.into_iter()
-                    .flat_map(|id| self.request_close_tab(id))
-                    .collect()
-            }
+            Action::CloseOtherTabs => self
+                .active_tab_id()
+                .map(|keep| self.request_close_other_tabs(keep))
+                .unwrap_or_default(),
             Action::CloseTab(id) => self.request_close_tab(id),
             Action::RequestDeleteActiveConsole => {
                 let Some(tab) = self.active_console_opt() else {
@@ -14903,12 +14911,11 @@ impl App {
                     .and_then(WorkspaceTab::as_console_mut)
                 {
                     let previous_total = tab.pagination.total;
+                    tab.short_page_offsets.record(pagination);
                     tab.pagination = pagination;
                     tab.grid.selected_row = 0;
                     tab.grid.row_offset = 0;
-                    if let crate::model::pagination::TotalRows::Exact(total) = previous_total {
-                        tab.pagination.total = crate::model::pagination::TotalRows::Exact(total);
-                    }
+                    tab.pagination.retain_known_total(previous_total);
                     if let Some(last) = tab.last_execution.as_mut() {
                         last.result = ExecutionResult::Succeeded;
                     }
@@ -15012,11 +15019,9 @@ impl App {
                     derived.running = false;
                     derived.error = None;
                     derived.outcome = Some(outcome);
+                    derived.short_page_offsets.record(pagination);
                     derived.pagination = pagination;
-                    if let crate::model::pagination::TotalRows::Exact(total) = previous_total {
-                        derived.pagination.total =
-                            crate::model::pagination::TotalRows::Exact(total);
-                    }
+                    derived.pagination.retain_known_total(previous_total);
                 }
                 tab.grid.selected_row = 0;
                 tab.grid.row_offset = 0;
@@ -15172,7 +15177,7 @@ impl App {
                 query_generation,
                 transaction_generation,
                 connection,
-                outcome,
+                mut outcome,
             } => {
                 if self.manual_matches(
                     tab_id,
@@ -15188,6 +15193,25 @@ impl App {
                         .and_then(WorkspaceTab::as_console)
                         .and_then(|tab| tab.last_execution.as_ref())
                         .map(|last| last.draft.catalog_change_impact.clone());
+                    let console = self
+                        .tabs
+                        .iter_mut()
+                        .find(|tab| tab.id() == tab_id)
+                        .and_then(WorkspaceTab::as_console_mut);
+                    if let Some(console) = console
+                        && let Some(last) = &console.last_execution
+                        && sql::derived_query_capable(&last.draft.sql, last.draft.dialect)
+                    {
+                        let page = crate::model::pagination::PageRequest::first(
+                            console.pagination.page_size,
+                        );
+                        console.pagination = crate::model::pagination::ResultPagination::from_query(
+                            page,
+                            &mut outcome,
+                            None,
+                        );
+                        console.short_page_offsets.record(console.pagination);
+                    }
                     self.finish_query(tab_id, query_generation, outcome, true);
                     if let Some(impact) = impact
                         && let Some(tab) = self
@@ -15231,13 +15255,11 @@ impl App {
                         .and_then(WorkspaceTab::as_console_mut)
                     {
                         let previous_total = tab.pagination.total;
+                        tab.short_page_offsets.record(pagination);
                         tab.pagination = pagination;
                         tab.grid.selected_row = 0;
                         tab.grid.row_offset = 0;
-                        if let crate::model::pagination::TotalRows::Exact(total) = previous_total {
-                            tab.pagination.total =
-                                crate::model::pagination::TotalRows::Exact(total);
-                        }
+                        tab.pagination.retain_known_total(previous_total);
                     }
                     if let Some(impact) = impact
                         && let Some(tab) = self
@@ -17644,6 +17666,7 @@ impl App {
             }
             Action::RedisValueSaveCancel => {
                 if matches!(self.overlay, Some(Overlay::RedisValueSaveConfirm { .. })) {
+                    self.pending_redis_leave = None;
                     self.overlay = None;
                 }
                 Vec::new()
@@ -17683,7 +17706,6 @@ impl App {
                 }
                 let tab_id = *tab_id;
                 let format = *format;
-                let _ = self.overlay.take();
                 let Some(index) = self.tabs.iter().position(|tab| tab.id() == tab_id) else {
                     return Vec::new();
                 };
@@ -17775,18 +17797,9 @@ impl App {
                 {
                     return Vec::new();
                 }
+                let tab_id = *tab_id;
                 self.overlay = None;
-                match self.pending_redis_leave.take() {
-                    Some(PendingRedisLeave::CloseTab(tab_id)) => self.close_tab(tab_id),
-                    Some(PendingRedisLeave::DisconnectProfile(profile_id)) => {
-                        self.request_profile_disconnect(profile_id)
-                    }
-                    Some(PendingRedisLeave::OpenKey { tab_id, node }) => {
-                        self.open_redis_key(tab_id, node)
-                    }
-                    Some(PendingRedisLeave::Quit) => self.update(Action::Quit),
-                    None => Vec::new(),
-                }
+                self.resume_redis_leave(tab_id)
             }
             Action::RedisUnsavedValueCancel => {
                 self.pending_redis_leave = None;
@@ -17978,6 +17991,7 @@ impl App {
                 {
                     self.overlay = None;
                 }
+                let saved_tab = saved_text.as_ref().map(|(tab_id, _)| *tab_id);
                 if let Some((tab_id, text)) = saved_text {
                     let _ = self.editor.set_text(
                         self.tabs
@@ -17998,24 +18012,8 @@ impl App {
                     }
                 }
                 let mut commands = self.apply_redis_mutation(plan, result);
-                if let Some(leave) = self.pending_redis_leave.take() {
-                    match leave {
-                        PendingRedisLeave::OpenKey { tab_id, node }
-                            if self.tabs.iter().any(|tab| tab.id() == tab_id) =>
-                        {
-                            commands.extend(self.open_redis_key(tab_id, node));
-                        }
-                        PendingRedisLeave::CloseTab(tab_id)
-                            if self.tabs.iter().any(|tab| tab.id() == tab_id) =>
-                        {
-                            commands.extend(self.close_tab(tab_id));
-                        }
-                        PendingRedisLeave::DisconnectProfile(profile_id) => {
-                            commands.extend(self.request_profile_disconnect(profile_id));
-                        }
-                        PendingRedisLeave::Quit => commands.extend(self.update(Action::Quit)),
-                        _ => {}
-                    }
+                if let Some(tab_id) = saved_tab {
+                    commands.extend(self.resume_redis_leave(tab_id));
                 }
                 commands
             }
@@ -19090,70 +19088,7 @@ impl App {
                 {
                     return Vec::new();
                 }
-                if let Some(WorkspaceTab::RedisBrowser(tab)) = self.tabs.iter().find(|tab| {
-                    matches!(tab, WorkspaceTab::RedisBrowser(redis) if redis.opened_key.is_some())
-                }) {
-                    if self.editor.text(tab.preview_editor_id).ok().is_some_and(|text| tab.value_is_dirty(&text)) {
-                        self.pending_redis_leave = Some(PendingRedisLeave::Quit);
-                        self.overlay = Some(Overlay::RedisUnsavedValueConfirm { tab_id: tab.id, next_key: tab.opened_key.clone().unwrap(), focus: 2 });
-                        return Vec::new();
-                    }
-                }
-                let mut ordered_indices = Vec::with_capacity(self.tabs.len());
-                if self.active_tab < self.tabs.len() {
-                    ordered_indices.push(self.active_tab);
-                }
-                ordered_indices
-                    .extend((0..self.tabs.len()).filter(|index| *index != self.active_tab));
-                if let Some(target) = ordered_indices.into_iter().find_map(|index| {
-                    let tab = self.tabs.get(index)?;
-                    match tab {
-                        WorkspaceTab::Relation(relation)
-                            if relation.transaction_state != TransactionState::Idle
-                                || relation.edit.as_ref().is_some_and(|edit| {
-                                    edit.rows.iter().any(|row| {
-                                        !matches!(
-                                            row.state,
-                                            crate::model::relation_edit::EditableRowState::Clean
-                                        )
-                                    })
-                                }) =>
-                        {
-                            Some(DeferredTransactionTarget::Relation(relation.id))
-                        }
-                        WorkspaceTab::Sql(console)
-                            if console.transaction_state != TransactionState::Idle =>
-                        {
-                            Some(DeferredTransactionTarget::Console(console.id))
-                        }
-                        WorkspaceTab::MongoConsole(console)
-                            if matches!(console.transaction,
-                                crate::model::mongodb_console::MongoConsoleTransactionState::Starting
-                                    | crate::model::mongodb_console::MongoConsoleTransactionState::Active
-                                    | crate::model::mongodb_console::MongoConsoleTransactionState::Committing
-                                    | crate::model::mongodb_console::MongoConsoleTransactionState::Aborting
-                                    | crate::model::mongodb_console::MongoConsoleTransactionState::OutcomeUnknown) =>
-                        {
-                            Some(DeferredTransactionTarget::MongoConsole(console.id))
-                        }
-                        _ => None,
-                    }
-                }) {
-                    match target {
-                        DeferredTransactionTarget::Relation(tab_id) => {
-                            self.notify_warning(
-                                "LazyDB",
-                                "Commit or roll back relation edits before quitting",
-                            );
-                            self.open_relation_transaction_control(tab_id, DeferredIntent::Quit);
-                        }
-                        DeferredTransactionTarget::Console(console_id) => {
-                            self.defer_intent(DeferredIntent::Quit, [console_id]);
-                        }
-                        DeferredTransactionTarget::MongoConsole(console_id) => {
-                            self.defer_mongo_transaction(DeferredIntent::Quit, console_id);
-                        }
-                    }
+                if self.review_before_leaving(DeferredIntent::Quit) {
                     return Vec::new();
                 }
                 match self.workspace_exit_check() {
@@ -19918,7 +19853,9 @@ impl App {
                     crate::model::relation_review::preview_sql_for_relation(
                         edit,
                         &tab.descriptor.qualified_name,
-                        self.active_profile()
+                        self.profiles
+                            .iter()
+                            .find(|profile| profile.id == tab.descriptor.key.profile_id)
                             .map(|profile| profile.kind)
                             .unwrap_or(DatabaseKind::Sqlite),
                         &columns,
@@ -20059,6 +19996,30 @@ impl App {
             );
             return Vec::new();
         }
+        if current.is_some_and(|tab| tab.transaction_state == TransactionState::OutcomeUnknown) {
+            // The second action explicitly abandons local state. A rollback can
+            // no longer establish what the server did.
+            if choice == TransactionExitChoice::Rollback || choice == TransactionExitChoice::Abandon
+            {
+                if let Some(WorkspaceTab::Relation(tab)) =
+                    self.tabs.iter_mut().find(|tab| tab.id() == review.tab_id)
+                {
+                    tab.transaction_state = TransactionState::Idle;
+                    tab.transaction_snapshot = None;
+                    tab.transaction_review_sql = None;
+                    tab.transaction_generation = tab.transaction_generation.saturating_add(1);
+                    if let Some(edit) = tab.edit.as_mut() {
+                        edit.discard_changes();
+                    }
+                    tab.stale_native_identity = true;
+                }
+                return review
+                    .prompt
+                    .map(|prompt| self.continue_deferred(prompt.intent))
+                    .unwrap_or_default();
+            }
+            return Vec::new();
+        }
         let commands = match choice {
             TransactionExitChoice::Commit => {
                 self.relation_commit_for_tab(true, Some(review.tab_id))
@@ -20127,17 +20088,6 @@ impl App {
             self.show_next_deferred();
             return Vec::new();
         }
-        if tab.query_status == QueryStatus::Running {
-            self.overlay = Some(Overlay::TransactionExitConfirm {
-                prompt,
-                choice: TransactionExitChoice::Rollback,
-            });
-            self.notify_warning(
-                "Transaction",
-                "Wait for the query to finish or cancel it before resolving",
-            );
-            return Vec::new();
-        }
         if choice == TransactionExitChoice::Cancel {
             let intent = prompt.intent;
             self.deferred
@@ -20152,6 +20102,17 @@ impl App {
                     crate::model::sql_editor_list::SqlEditorListState::new(Some(id)),
                 ));
             }
+            return Vec::new();
+        }
+        if tab.query_status == QueryStatus::Running {
+            self.overlay = Some(Overlay::TransactionExitConfirm {
+                prompt,
+                choice: TransactionExitChoice::Rollback,
+            });
+            self.notify_warning(
+                "Transaction",
+                "Wait for the query to finish or cancel it before resolving",
+            );
             return Vec::new();
         }
         if tab.transaction_state == TransactionState::OutcomeUnknown {
@@ -20188,7 +20149,15 @@ impl App {
             return Vec::new();
         }
         let commit = choice == TransactionExitChoice::Commit;
-        let Some(connection) = self.database_command_identity() else {
+        let connection = match tab.execution_connection {
+            Some(owner) => self.session_is_connected(owner).then_some(owner),
+            None => self.database_command_identity().filter(|owner| {
+                tab.execution_target
+                    .as_ref()
+                    .is_none_or(|target| target.profile_id == owner.profile_id)
+            }),
+        };
+        let Some(connection) = connection else {
             self.overlay = Some(Overlay::TransactionExitConfirm { prompt, choice });
             return Vec::new();
         };
@@ -20422,7 +20391,9 @@ impl App {
             if local_rollback_finished {
                 return self.continue_deferred(prompt.intent);
             }
-            self.resolving_deferred = None;
+            let awaiting_metadata = self.tabs.iter().any(|tab| matches!(tab, WorkspaceTab::Relation(r)
+                if prompt.target == DeferredTransactionTarget::Relation(r.id) && r.edit.as_ref().is_some_and(|e| e.save_after_metadata_load)));
+            self.resolving_deferred = awaiting_metadata.then_some(prompt);
         } else {
             self.resolving_deferred = Some(prompt);
         }
@@ -20488,18 +20459,8 @@ impl App {
                 };
                 self.close_console(id)
             }
-            DeferredIntent::CloseTab(id) => self.close_tab(id),
-            DeferredIntent::CloseOtherTabs(active_id) => {
-                let ids = self
-                    .tabs
-                    .iter()
-                    .filter(|tab| tab.id() != active_id)
-                    .map(WorkspaceTab::id)
-                    .collect::<Vec<_>>();
-                ids.into_iter()
-                    .flat_map(|id| self.request_close_tab(id))
-                    .collect()
-            }
+            DeferredIntent::CloseTab(id) => self.request_close_tab(id),
+            DeferredIntent::CloseOtherTabs(keep) => self.request_close_other_tabs(keep),
             DeferredIntent::SetMode(TransactionMode::Auto) => {
                 self.set_transaction_mode(TransactionMode::Auto)
             }
@@ -20513,7 +20474,13 @@ impl App {
                 request_id,
                 profile_id,
             }],
-            DeferredIntent::Disconnect { connection } => vec![Command::Disconnect { connection }],
+            DeferredIntent::Disconnect { connection } => {
+                if self.connection_identity_is_live(connection) {
+                    self.request_profile_disconnect(connection.profile_id)
+                } else {
+                    Vec::new()
+                }
+            }
             DeferredIntent::Quit => self.update(Action::Quit),
             DeferredIntent::Restart => {
                 let Some(inspection) = self.update_inspection().cloned() else {
@@ -20539,49 +20506,10 @@ impl App {
         self.close_tab(id)
     }
 
-    fn request_close_tab(&mut self, id: Uuid) -> Vec<Command> {
-        if !self.tabs.iter().any(|tab| tab.id() == id) {
-            return Vec::new();
-        }
-        if self.transaction_needs_exit(id) {
-            return self.defer_intent(DeferredIntent::CloseTab(id), [id]);
-        }
-        if matches!(self.tabs.iter().find(|tab| tab.id() == id), Some(WorkspaceTab::MongoConsole(tab)) if Self::mongo_transaction_needs_exit(tab))
-        {
-            return self.defer_mongo_transaction(DeferredIntent::CloseTab(id), id);
-        }
-        if let Some(WorkspaceTab::RedisBrowser(tab)) = self.tabs.iter().find(|tab| tab.id() == id)
-            && tab.opened_key.is_some()
-            && self
-                .editor
-                .text(tab.preview_editor_id)
-                .ok()
-                .is_some_and(|text| tab.value_is_dirty(&text))
-        {
-            self.pending_redis_leave = Some(PendingRedisLeave::CloseTab(id));
-            self.overlay = Some(Overlay::RedisUnsavedValueConfirm {
-                tab_id: id,
-                next_key: tab.opened_key.clone().expect("checked above"),
-                focus: 2,
-            });
-            return Vec::new();
-        }
-        self.close_tab(id)
-    }
-
     fn close_tab(&mut self, id: Uuid) -> Vec<Command> {
         let Some(index) = self.tabs.iter().position(|tab| tab.id() == id) else {
             return Vec::new();
         };
-        if matches!(&self.tabs[index], WorkspaceTab::Relation(tab)
-            if tab.edit.as_ref().is_some_and(|edit| edit.pending_mongodb_delete.is_some()))
-        {
-            self.notify_warning(
-                "Relation",
-                "Wait for the document deletion to finish before closing this tab",
-            );
-            return Vec::new();
-        }
         let was_console = self.tabs[index].as_console().is_some();
         if let WorkspaceTab::MongoConsole(console) = &self.tabs[index] {
             let command = self
@@ -20611,7 +20539,6 @@ impl App {
             None
         };
         self.pending_executions.remove(&id);
-        let closed_mongo = matches!(self.tabs.get(index), Some(WorkspaceTab::MongoConsole(_)));
         if let Some(tab) = self.tabs[index].as_console()
             && let Some(record) = self.sql_editors.iter_mut().find(|record| record.id == id)
         {
@@ -20682,9 +20609,6 @@ impl App {
             self.focus = Focus::Explorer;
         }
         commands.push(self.persist_workspace_command());
-        if closed_mongo {
-            commands.push(Command::CloseMongoConsoleDocument(id));
-        }
         commands
     }
 
@@ -24018,8 +23942,10 @@ impl App {
             let connection = draft.connection;
             let target = draft.target.clone();
             let tab_id = draft.console_id;
-            let sql =
-                sql::bounded_query(&draft.sql, draft.dialect).unwrap_or_else(|| draft.sql.clone());
+            let page = crate::model::pagination::PageRequest::first(tab.pagination.page_size);
+            let sql = sql::build_paginated_query(&draft.sql, draft.dialect, page)
+                .map(|query| query.page_sql)
+                .unwrap_or_else(|_| draft.sql.clone());
             let mode_state = tab.transaction_state;
             if mode_state == TransactionState::Idle || mode_state == TransactionState::Active {
                 let mut snapshot = tab_snapshot(tab);
@@ -24096,7 +24022,9 @@ impl App {
             }
             let page = match action {
                 Action::ResultFirstPage => derived.pagination.first_request(),
-                Action::ResultPreviousPage => derived.pagination.previous_request(),
+                Action::ResultPreviousPage => {
+                    derived.short_page_offsets.previous(derived.pagination)
+                }
                 Action::ResultNextPage => derived.pagination.next_request(),
                 Action::ResultLastPage => derived.pagination.last_request(),
                 Action::SetResultPageSize(size) => {
@@ -24144,7 +24072,7 @@ impl App {
         {
             let page = match action {
                 Action::ResultFirstPage => tab.pagination.first_request(),
-                Action::ResultPreviousPage => tab.pagination.previous_request(),
+                Action::ResultPreviousPage => tab.short_page_offsets.previous(tab.pagination),
                 Action::ResultNextPage => tab.pagination.next_request(),
                 Action::ResultLastPage => tab.pagination.last_request(),
                 Action::SetResultPageSize(size) => {
@@ -24191,7 +24119,7 @@ impl App {
         }
         let page = match action {
             Action::ResultFirstPage => tab.pagination.first_request(),
-            Action::ResultPreviousPage => tab.pagination.previous_request(),
+            Action::ResultPreviousPage => tab.short_page_offsets.previous(tab.pagination),
             Action::ResultNextPage => tab.pagination.next_request(),
             Action::ResultLastPage => tab.pagination.last_request(),
             Action::SetResultPageSize(size) => {
@@ -26880,10 +26808,8 @@ impl App {
                     .is_some_and(|text| tab.value_is_dirty(&text))
             })
         {
-            self.pending_redis_leave = Some(PendingRedisLeave::OpenKey {
-                tab_id,
-                node: node.clone(),
-            });
+            self.pending_redis_leave =
+                Some((tab_id, PendingRedisLeave::OpenKey { node: node.clone() }));
             self.overlay = Some(Overlay::RedisUnsavedValueConfirm {
                 tab_id,
                 next_key: crate::db::redis::types::RedisKeyId {
@@ -27554,14 +27480,15 @@ impl App {
     }
 
     fn cancel_redis_object_editor(&mut self) -> Vec<Command> {
-        if let Some(Overlay::RedisObjectEditor(editor)) = self.overlay.as_ref()
-            && editor.busy
+        if matches!(&self.overlay, Some(Overlay::RedisObjectEditor(editor)) if editor.busy)
+            || matches!(&self.overlay, Some(Overlay::RedisTableEditor(editor)) if editor.busy)
         {
             self.notify_warning("Redis", "Wait for the Redis mutation to finish");
         } else if matches!(
             self.overlay,
             Some(Overlay::RedisObjectEditor(_) | Overlay::RedisTableEditor(_))
         ) {
+            self.pending_redis_leave = None;
             self.overlay = None;
         }
         Vec::new()
@@ -28129,19 +28056,6 @@ impl App {
     }
 
     fn request_profile_disconnect(&mut self, profile_id: Uuid) -> Vec<Command> {
-        if let Some(WorkspaceTab::RedisBrowser(tab)) = self.tabs.iter().find(|tab| {
-            matches!(tab, WorkspaceTab::RedisBrowser(redis) if redis.target.profile_id == profile_id)
-        }) && tab.opened_key.is_some()
-            && self.editor.text(tab.preview_editor_id).ok().is_some_and(|text| tab.value_is_dirty(&text))
-        {
-            self.pending_redis_leave = Some(PendingRedisLeave::DisconnectProfile(profile_id));
-            self.overlay = Some(Overlay::RedisUnsavedValueConfirm {
-                tab_id: tab.id,
-                next_key: tab.opened_key.clone().expect("checked above"),
-                focus: 2,
-            });
-            return Vec::new();
-        }
         let connection = self
             .connection
             .active_identity()
@@ -28155,25 +28069,18 @@ impl App {
         let Some(connection) = connection else {
             return Vec::new();
         };
-        match self.profile_exit_check(profile_id) {
-            WorkspaceExitCheck::Running => {
-                self.notify_warning(
-                    "Connection",
-                    "Wait for running SQL or relation loads to finish before disconnecting",
-                );
-                return Vec::new();
-            }
-            WorkspaceExitCheck::RelationTransaction => {
-                self.notify_warning(
-                    "Connection",
-                    "Commit or roll back relation edits before disconnecting",
-                );
-                return Vec::new();
-            }
-            WorkspaceExitCheck::Ready => {}
-            WorkspaceExitCheck::ConsoleTransactions(ids) => {
-                return self.defer_intent(DeferredIntent::Disconnect { connection }, ids);
-            }
+        if self.review_before_leaving(DeferredIntent::Disconnect { connection }) {
+            return Vec::new();
+        }
+        if matches!(
+            self.profile_exit_check(profile_id),
+            WorkspaceExitCheck::Running
+        ) {
+            self.notify_warning(
+                "Connection",
+                "Wait for running SQL or relation loads to finish before disconnecting",
+            );
+            return Vec::new();
         }
         let mut commands = self.cancel_relation_requests_for_profile(profile_id);
         let identities = self.sessions.identities_for_profile(profile_id);
@@ -28610,6 +28517,7 @@ impl App {
         console.query.completion = None;
         console.query.error = None;
         console.derived = Some(DerivedResultState {
+            short_page_offsets: Default::default(),
             source: last,
             query: options,
             generation: derived_generation,
@@ -30011,6 +29919,25 @@ impl App {
         Vec::new()
     }
 
+    fn relation_write_session(&self) -> Option<(ConnectionIdentity, ExecutionTarget)> {
+        let WorkspaceTab::Relation(tab) = self.tabs.get(self.active_tab)? else {
+            return None;
+        };
+        let snapshot = crate::model::relation::relation_snapshot(&tab.data)?;
+        let owner = snapshot.attribution.connection;
+        if owner.profile_id != tab.descriptor.key.profile_id
+            || self.profile_operation_blocks_database_commands()
+        {
+            return None;
+        }
+        if self.database_command_identity() == Some(owner) {
+            return Some((owner, self.connection.target.clone()?));
+        }
+        let session = self.sessions.get_by_identity(owner)?;
+        (session.status == crate::model::session::SessionStatus::Connected)
+            .then(|| (owner, session.target.clone()))
+    }
+
     fn relation_commit_for_tab(&mut self, commit: bool, tab_id: Option<Uuid>) -> Vec<Command> {
         let Some(tab_id) = tab_id else {
             return self.relation_commit(commit);
@@ -30047,7 +29974,7 @@ impl App {
             }
             return self.relation_save();
         }
-        let connection = self.database_command_identity();
+        let connection = self.relation_write_session().map(|(identity, _)| identity);
         let Some(WorkspaceTab::Relation(tab)) = self.tabs.get_mut(self.active_tab) else {
             return Vec::new();
         };
@@ -30111,7 +30038,11 @@ impl App {
             return self.mongo_relation_documents_delete();
         }
 
-        let Some(connection) = self.database_command_identity() else {
+        let Some((connection, _)) = self.relation_write_session() else {
+            self.notify_warning(
+                "Relation",
+                "Reconnect the relation's session before saving its edits",
+            );
             return Vec::new();
         };
         if self.tabs.get(self.active_tab).is_some_and(
@@ -30475,6 +30406,17 @@ impl App {
             && tab.transaction_generation == generation
         {
             tab.transaction_state = TransactionState::Idle;
+            if let Some(edit) = tab.edit.as_mut() {
+                edit.mode = RelationGridMode::Browse;
+                edit.pending_save.clear();
+                edit.pending_mutation_history = None;
+            }
+            if self
+                .resolving_deferred
+                .is_some_and(|prompt| prompt.target == DeferredTransactionTarget::Relation(tab_id))
+            {
+                self.resolving_deferred = None;
+            }
             tab.transaction_snapshot = None;
         }
         self.notify_error("Relation", &message);
@@ -30579,7 +30521,11 @@ impl App {
                 }
             }
             Err((message, diagnostic)) => {
-                self.resolving_deferred = None;
+                if self.resolving_deferred.is_some_and(|prompt| {
+                    prompt.target == DeferredTransactionTarget::Relation(tab.id)
+                }) {
+                    self.resolving_deferred = None;
+                }
                 edit.pending_mutation_history = None;
                 edit.pending_save.clear();
                 let ids = match &request.operation {
@@ -30650,6 +30596,9 @@ impl App {
                 return Vec::new();
             }
             matched = true;
+            if let Some(edit) = tab.edit.as_mut() {
+                edit.mode = RelationGridMode::Browse;
+            }
             if success {
                 if tab.transaction_state == TransactionState::RollingBack {
                     tab.edit = tab.transaction_snapshot.clone();
@@ -30678,14 +30627,15 @@ impl App {
             }
             self.notify_success("Relation", "Relation changes committed");
         }
-        if matched && success {
-            if let Some(prompt) = self.resolving_deferred.take()
-                && matches!(prompt.target, DeferredTransactionTarget::Relation(id) if id == tab_id)
-            {
+        if matched
+            && self
+                .resolving_deferred
+                .is_some_and(|prompt| prompt.target == DeferredTransactionTarget::Relation(tab_id))
+        {
+            let prompt = self.resolving_deferred.take().expect("matching relation");
+            if success {
                 return self.continue_deferred(prompt.intent);
             }
-        } else if matched && error.is_some() {
-            self.resolving_deferred = None;
         }
         Vec::new()
     }
@@ -30789,12 +30739,11 @@ impl App {
             crate::profile::CatalogScope,
         ) -> Option<T>,
     ) -> Option<T> {
-        let connection = self.database_command_identity()?;
+        let (connection, target) = self.relation_write_session()?;
         let WorkspaceTab::Relation(tab) = self.tabs.get(self.active_tab)? else {
             return None;
         };
         let edit = tab.edit.as_ref()?;
-        let target = self.connection.target.clone()?;
         let scope = self
             .profiles
             .iter()
@@ -30844,6 +30793,9 @@ impl App {
         }
         request.edit_generation = tab.transaction_generation;
         tab.transaction_state = TransactionState::Active;
+        if let Some(edit) = tab.edit.as_mut() {
+            edit.mode = RelationGridMode::Busy;
+        }
         request.connection = connection;
         Some(())
     }
@@ -31840,16 +31792,23 @@ impl App {
             }
             _ => {}
         }
-        let should_continue = continue_save && tab_index == self.active_tab;
-        let _ = tab;
+        let reviewing = self.resolving_deferred.is_some_and(|prompt| {
+            prompt.target == DeferredTransactionTarget::Relation(request.tab_id)
+        });
         if let Some(message) = metadata_error {
+            if reviewing {
+                self.resolving_deferred = None;
+            }
             self.notify_error("Relation", message);
         }
-        if should_continue {
-            self.relation_save()
-        } else {
-            Vec::new()
+        if continue_save && (tab_index == self.active_tab || reviewing) {
+            let commands = self.relation_commit_for_tab(true, Some(request.tab_id));
+            if reviewing && commands.is_empty() {
+                self.resolving_deferred = None;
+            }
+            return commands;
         }
+        Vec::new()
     }
 
     fn relation_result_is_current(&self, request: &RelationRequest, tab: &RelationTab) -> bool {
@@ -33949,6 +33908,7 @@ mod tests {
             tab.query.error = Some("old error".into());
             let source = tab.last_execution.clone().unwrap();
             tab.derived = Some(DerivedResultState {
+                short_page_offsets: Default::default(),
                 source,
                 query: tab.query.submitted.clone(),
                 generation: 1,
@@ -34517,8 +34477,7 @@ mod tests {
         (app, request)
     }
 
-    #[test]
-    fn relation_save_loads_missing_metadata_then_submits_three_deleted_rows() {
+    fn relation_with_three_deleted_rows() -> (App, CatalogId) {
         let mut profile = import_connection_url("sqlite::memory:", Some("items"))
             .unwrap()
             .profile;
@@ -34601,6 +34560,12 @@ mod tests {
         app.tabs.push(WorkspaceTab::Relation(tab));
         app.active_tab = app.tabs.len() - 1;
 
+        (app, relation_id)
+    }
+
+    #[test]
+    fn relation_save_loads_missing_metadata_then_submits_three_deleted_rows() {
+        let (mut app, relation_id) = relation_with_three_deleted_rows();
         let commands = app.update(Action::RelationCommit);
         let [Command::LoadRelationDdl(request)] = commands.as_slice() else {
             panic!("expected metadata request, got {commands:?}")
@@ -34624,6 +34589,57 @@ mod tests {
             [Command::RelationMutation { request }]
                 if matches!(&request.operation, RelationMutation::DeleteRows(rows) if rows.len() == 3)
         ));
+    }
+
+    #[test]
+    fn closing_background_relation_waits_for_the_matching_save_and_commit() {
+        let (mut app, relation_id) = relation_with_three_deleted_rows();
+        let tab_id = app.active_tab_id().unwrap();
+        app.active_tab = 0;
+        app.update(Action::CloseTab(tab_id));
+        assert!(matches!(
+            app.overlay,
+            Some(Overlay::RelationTransactionConfirm(_))
+        ));
+        let commands = app.update(Action::ConfirmTransactionExitChoice(
+            crate::model::transaction::TransactionExitChoice::Commit,
+        ));
+        let [Command::LoadRelationDdl(request)] = commands.as_slice() else {
+            panic!("expected metadata: {commands:?}")
+        };
+        let commands = app.update(Action::RelationSucceeded {
+            request: request.clone(),
+            snapshot: Box::new(RelationSnapshot::Ddl(Box::new(test_relation_ddl(
+                request.clone(),
+                relation_id,
+            )))),
+        });
+        let [Command::RelationMutation { request }] = commands.as_slice() else {
+            panic!("expected mutation: {commands:?}")
+        };
+        assert_eq!(request.tab_id, tab_id);
+        assert!(app.update(Action::CloseTab(tab_id)).is_empty());
+        assert!(app.tabs.iter().any(|tab| tab.id() == tab_id));
+        let commands = app.update(Action::RelationMutationSucceeded {
+            request: request.clone(),
+            result: crate::db::mutation::MutationResult::Deleted { rows: 3 },
+        });
+        let [
+            Command::RelationCommit {
+                connection,
+                generation,
+                ..
+            },
+        ] = commands.as_slice()
+        else {
+            panic!("expected commit: {commands:?}")
+        };
+        app.update(Action::RelationCommitted {
+            tab_id,
+            generation: *generation,
+            connection: *connection,
+        });
+        assert!(!app.tabs.iter().any(|tab| tab.id() == tab_id));
     }
 
     #[test]

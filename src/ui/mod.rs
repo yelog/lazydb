@@ -4449,10 +4449,10 @@ fn render_result_tabs(
         .map_or(ResultView::Data, |tab| tab.result_view);
     let stats = app
         .active_console_opt()
-        .and_then(|tab| tab.outcome.as_ref())
+        .and_then(|tab| tab.displayed_result_page())
         .map_or_else(
             || "no result".to_owned(),
-            |outcome| {
+            |(outcome, page)| {
                 let mut text = format!(
                     "{} rows  ·  {} ms{}",
                     outcome.stats.row_count,
@@ -4463,6 +4463,12 @@ fn render_result_tabs(
                         ""
                     }
                 );
+                if outcome.stats.truncated && outcome.stats.row_count == 0 {
+                    text.push_str(&format!(
+                        "  ·  row {} exceeds preview limit",
+                        page.offset.saturating_add(1)
+                    ));
+                }
                 if let Some(job) = &outcome.stats.bigquery {
                     if let Some(bytes) = job.total_bytes_billed {
                         text.push_str(&format!("  ·  {bytes} bytes billed"));
@@ -5027,8 +5033,24 @@ fn render_overlay(
             let _ = tab_id;
         }
         Overlay::RedisUnsavedValueConfirm {
-            next_key, focus, ..
+            tab_id,
+            next_key,
+            focus,
         } => {
+            let edited_key = app
+                .tabs
+                .iter()
+                .find_map(|tab| match tab {
+                    WorkspaceTab::RedisBrowser(tab) if tab.id == *tab_id => tab.opened_key.as_ref(),
+                    _ => None,
+                })
+                .unwrap_or(next_key);
+            let profile = app
+                .profiles
+                .iter()
+                .find(|profile| profile.id == edited_key.target.profile_id)
+                .map(|profile| sanitize_terminal_text(&profile.name))
+                .unwrap_or_default();
             let popup = centered(area, 82, 12.min(area.height));
             let inner = dialog::render_frame(frame, popup, " UNSAVED REDIS VALUE ", theme);
             dialog::render_body(
@@ -5045,8 +5067,10 @@ fn render_overlay(
                         theme.title(true),
                     )),
                     Line::from(format!(
-                        "Target: {}",
-                        crate::ui::redis_value::display_bytes_lossless(&next_key.key)
+                        "{} / DB {} / {}",
+                        profile,
+                        edited_key.target.database,
+                        crate::ui::redis_value::display_bytes_lossless(&edited_key.key)
                     )),
                     Line::raw("Choose how to continue."),
                 ],
@@ -5250,6 +5274,9 @@ fn render_overlay(
                         WorkspaceTab::Relation(tab) => Some(tab.transaction_state),
                         _ => None,
                     });
+            let unknown = transaction_state
+                == Some(crate::model::transaction::TransactionState::OutcomeUnknown);
+            let rollback_label = if unknown { "Abandon" } else { "Rollback" };
             let (status, status_color, commit_help, rollback_help) = match transaction_state {
                 Some(crate::model::transaction::TransactionState::Active) => (
                     "ACTIVE TRANSACTION",
@@ -5262,6 +5289,12 @@ fn render_overlay(
                     theme.error,
                     "Unavailable",
                     "Undo transaction",
+                ),
+                Some(crate::model::transaction::TransactionState::OutcomeUnknown) => (
+                    "UNKNOWN TRANSACTION OUTCOME",
+                    theme.error,
+                    "Unavailable",
+                    "Discard local state; verify the result on the server",
                 ),
                 _ => (
                     "LOCAL CHANGES",
@@ -5342,7 +5375,7 @@ fn render_overlay(
                 Paragraph::new(Line::from(vec![
                     Span::styled("Commit", Style::new().fg(theme.accent)),
                     Span::styled(format!("  {commit_help}   /   "), muted),
-                    Span::styled("Rollback", Style::new().fg(theme.error)),
+                    Span::styled(rollback_label, Style::new().fg(theme.error)),
                     Span::styled(format!("  {rollback_help}"), muted),
                 ]))
                 .wrap(Wrap { trim: true })
@@ -5359,10 +5392,10 @@ fn render_overlay(
                     label: "Commit",
                     tone: dialog::DialogTone::Normal,
                     emphasis: dialog::DialogEmphasis::Secondary,
-                    enabled: true,
+                    enabled: !unknown,
                 },
                 dialog::DialogButton {
-                    label: "Rollback",
+                    label: rollback_label,
                     tone: dialog::DialogTone::Danger,
                     emphasis: dialog::DialogEmphasis::Secondary,
                     enabled: true,

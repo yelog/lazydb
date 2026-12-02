@@ -359,7 +359,7 @@ fn mutation_stale<T>(load: RelationLoad<T>) -> RelationLoad<T> {
     }
 }
 
-fn relation_snapshot<T>(load: &RelationLoad<T>) -> Option<&OwnedSnapshot<T>> {
+pub(crate) fn relation_snapshot<T>(load: &RelationLoad<T>) -> Option<&OwnedSnapshot<T>> {
     match load {
         RelationLoad::Ready(snapshot) => Some(snapshot),
         RelationLoad::Loading { previous, .. }

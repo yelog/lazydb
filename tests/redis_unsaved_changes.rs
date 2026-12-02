@@ -132,6 +132,11 @@ fn dirty_fixture() -> (App, Uuid, RedisKeyId) {
         profile_id: Uuid::new_v4(),
         database: 0,
     };
+    let (id, next) = add_dirty_tab(&mut app, target);
+    (app, id, next)
+}
+
+fn add_dirty_tab(app: &mut App, target: RedisTarget) -> (Uuid, RedisKeyId) {
     let old = RedisKeyId {
         target: target.clone(),
         key: b"old".to_vec(),
@@ -168,7 +173,7 @@ fn dirty_fixture() -> (App, Uuid, RedisKeyId) {
         KeyModifiers::NONE,
     )));
     app.update(Action::EditorPaste("changed".into()));
-    (app, id, next)
+    (id, next)
 }
 
 #[test]
@@ -243,4 +248,190 @@ fn collection_preview_after_string_allows_quit_without_unsaved_prompt() {
             Some(Overlay::RedisUnsavedValueConfirm { .. })
         ));
     }
+}
+
+#[test]
+fn leaving_reviews_each_dirty_redis_tab_before_acting() {
+    use lazydb::action::Command;
+
+    for disconnect in [false, true] {
+        let (mut app, first, _, _) = preview_fixture();
+        let WorkspaceTab::RedisBrowser(clean) = app.tabs.iter().find(|t| t.id() == first).unwrap()
+        else {
+            unreachable!()
+        };
+        let profile_id = clean.target.profile_id;
+        let (second, _) = add_dirty_tab(
+            &mut app,
+            RedisTarget {
+                profile_id,
+                database: 1,
+            },
+        );
+        let (third, _) = add_dirty_tab(
+            &mut app,
+            RedisTarget {
+                profile_id,
+                database: 2,
+            },
+        );
+        app.active_tab = app.tabs.iter().position(|t| t.id() == first).unwrap();
+        let leave = if disconnect {
+            Action::RequestProfileDisconnect { profile_id }
+        } else {
+            Action::Quit
+        };
+        assert!(app.update(leave.clone()).is_empty());
+        assert!(
+            matches!(app.overlay, Some(Overlay::RedisUnsavedValueConfirm { tab_id, .. }) if tab_id == second)
+        );
+        assert!(app.update(Action::RedisUnsavedValueDiscard).is_empty());
+        assert!(
+            matches!(app.overlay, Some(Overlay::RedisUnsavedValueConfirm { tab_id, .. }) if tab_id == third)
+        );
+        app.update(Action::RedisUnsavedValueSave);
+        app.update(Action::RedisValueSaveCancel);
+        assert!(app.overlay.is_none());
+        assert!(app.update(leave).is_empty());
+        assert!(
+            matches!(app.overlay, Some(Overlay::RedisUnsavedValueConfirm { tab_id, .. }) if tab_id == third)
+        );
+        let commands = app.update(Action::RedisUnsavedValueDiscard);
+        assert!(commands.iter().any(|cmd| if disconnect {
+            matches!(cmd, Command::Disconnect { connection } if connection.profile_id == profile_id)
+        } else {
+            matches!(cmd, Command::FlushWorkspace { .. })
+        }));
+    }
+}
+
+#[test]
+fn close_others_preserves_all_tabs_until_the_last_review_is_resolved() {
+    let (mut app, first, key) = dirty_fixture();
+    let (second, _) = add_dirty_tab(
+        &mut app,
+        RedisTarget {
+            profile_id: key.target.profile_id,
+            database: 1,
+        },
+    );
+    app.active_tab = 0;
+    let before: Vec<_> = app.tabs.iter().map(WorkspaceTab::id).collect();
+    app.update(Action::CloseOtherTabs);
+    assert!(
+        matches!(app.overlay, Some(Overlay::RedisUnsavedValueConfirm { tab_id, .. }) if tab_id == first)
+    );
+    app.update(Action::RedisUnsavedValueDiscard);
+    assert!(
+        matches!(app.overlay, Some(Overlay::RedisUnsavedValueConfirm { tab_id, .. }) if tab_id == second)
+    );
+    app.update(Action::RedisUnsavedValueCancel);
+    assert_eq!(
+        app.tabs.iter().map(WorkspaceTab::id).collect::<Vec<_>>(),
+        before
+    );
+    app.update(Action::CloseOtherTabs);
+    app.update(Action::RedisUnsavedValueDiscard);
+    assert_eq!(
+        app.tabs.iter().map(WorkspaceTab::id).collect::<Vec<_>>(),
+        [before[0]]
+    );
+}
+
+#[test]
+fn saving_a_redis_draft_only_continues_close_after_its_own_acknowledgement() {
+    use lazydb::{
+        action::Command,
+        db::redis::{RedisAdapter, mutation::RedisMutationResult},
+        profile::import_connection_url,
+    };
+
+    let profile = import_connection_url("redis://localhost:6379/0", Some("cache"))
+        .unwrap()
+        .profile;
+    let profile_id = profile.id;
+    let mut app = App::new(vec![profile]);
+    let (id, _) = add_dirty_tab(
+        &mut app,
+        RedisTarget {
+            profile_id,
+            database: 0,
+        },
+    );
+    app.connection.status = ConnectionStatus::Connected;
+    app.connection.profile_id = Some(profile_id);
+    app.connection.generation = 1;
+    app.connection.target = Some(ExecutionTarget {
+        profile_id,
+        database: "0".into(),
+        schema: None,
+    });
+
+    app.update(Action::CloseTab(id));
+    app.update(Action::RedisUnsavedValueSave);
+    let commands = app.update(Action::RedisValueSave);
+    let [
+        Command::PlanRedisMutation {
+            request,
+            operation,
+            ttl,
+            baseline,
+        },
+    ] = commands.as_slice()
+    else {
+        panic!("expected a save plan: {commands:?}");
+    };
+    let plan =
+        RedisAdapter::plan_operation(request.clone(), operation.clone(), *ttl, *baseline).unwrap();
+    app.update(Action::RedisMutationPlanReady(plan.clone()));
+    let result = RedisMutationResult {
+        key: request.key.clone(),
+        value_type: RedisType::String,
+        ttl_millis: None,
+    };
+    let mut unrelated = plan.clone();
+    unrelated.request.request_id += 1;
+    unrelated.request.key.key = b"other".to_vec();
+    let mut unrelated_result = result.clone();
+    unrelated_result.key = unrelated.request.key.clone();
+    app.update(Action::RedisMutationSucceeded {
+        plan: unrelated,
+        result: unrelated_result,
+    });
+    assert!(app.tabs.iter().any(|tab| tab.id() == id));
+    assert!(app.update(Action::CloseTab(id)).is_empty());
+    let mut keymap = lazydb::input::keymap::Keymap::default();
+    let open_consoles = keymap
+        .map(KeyEvent::new(KeyCode::F(6), KeyModifiers::NONE), &app)
+        .unwrap();
+    app.update(open_consoles);
+    assert!(matches!(app.overlay, Some(Overlay::RedisObjectEditor(ref editor)) if editor.busy));
+    app.update(Action::RedisMutationFailed {
+        plan: plan.clone(),
+        message: "save failed".into(),
+    });
+    assert!(
+        matches!(app.overlay, Some(Overlay::RedisObjectEditor(ref editor)) if !editor.busy && editor.error.as_deref() == Some("save failed"))
+    );
+    let retry = app.update(Action::RedisObjectEditorApply);
+    let [
+        Command::PlanRedisMutation {
+            request,
+            operation,
+            ttl,
+            baseline,
+        },
+    ] = retry.as_slice()
+    else {
+        panic!("expected retry: {retry:?}")
+    };
+    let retry_plan =
+        RedisAdapter::plan_operation(request.clone(), operation.clone(), *ttl, *baseline).unwrap();
+    assert_ne!(plan.request.request_id, retry_plan.request.request_id);
+    app.update(Action::RedisMutationPlanReady(retry_plan.clone()));
+    app.update(Action::RedisMutationSucceeded {
+        plan: retry_plan,
+        result,
+    });
+    assert!(!app.tabs.iter().any(|tab| tab.id() == id));
 }

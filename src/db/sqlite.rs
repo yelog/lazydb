@@ -655,7 +655,10 @@ impl SqliteAdapter {
                 .map_err(|error| DatabaseError::from_sqlx(error, ErrorCategory::Sql))?;
             let mut outcome = None;
             for statement in plan.statements() {
-                match self.execute_connection(&mut connection, statement).await {
+                match self
+                    .execute_connection(&mut connection, statement, QueryBudget::UNBOUNDED)
+                    .await
+                {
                     Ok(result) => outcome = Some(result),
                     Err(error) => {
                         let _ = <Sqlite as sqlx::Database>::TransactionManager::rollback(
@@ -1208,10 +1211,10 @@ impl SqliteAdapter {
         &self,
         connection: &mut SqliteConnection,
         sql: &str,
+        budget: QueryBudget,
     ) -> Result<QueryOutcome, DatabaseError> {
         let mut stream = sqlx::raw_sql(AssertSqlSafe(sql)).fetch_many(&mut *connection);
-        self.collect_stream(&mut stream, QueryBudget::UNBOUNDED)
-            .await
+        self.collect_stream(&mut stream, budget).await
     }
 
     async fn collect_stream<E>(
@@ -1233,7 +1236,7 @@ impl SqliteAdapter {
         {
             match event {
                 Either::Right(row) => {
-                    accumulator.row(columns(&row), decode_row(&row));
+                    accumulator.row_with(|| columns(&row), || decode_row(&row));
                 }
                 Either::Left(done) => {
                     accumulator.done(done.rows_affected());
@@ -3533,7 +3536,7 @@ impl TransactionBackend for SqliteTransactionBackend {
     async fn execute(&mut self, sql: &str) -> Result<QueryOutcome, TransactionError> {
         let result = self
             .adapter
-            .execute_connection(&mut self.connection, sql)
+            .execute_connection(&mut self.connection, sql, QueryBudget::INTERACTIVE)
             .await
             .map_err(Into::into);
         self.connection
@@ -3645,6 +3648,27 @@ impl TransactionBackend for SqliteTransactionBackend {
                         expressions.join(", ")
                     )
                 };
+                // For a table name, index_info exposes the storage key only for
+                // WITHOUT ROWID (SQLite 3.30+). table_xinfo includes hidden
+                // and generated columns that can mask a built-in rowid alias.
+                let rowid_alias = sqlx::query_scalar::<_, String>(
+                    "WITH aliases(alias) AS (VALUES ('rowid'), ('_rowid_'), ('oid'))
+                     SELECT alias FROM aliases
+                     WHERE NOT EXISTS (SELECT 1 FROM pragma_index_info(?1, ?2))
+                       AND NOT EXISTS (SELECT 1 FROM pragma_table_xinfo(?1, ?2) AS col
+                                       WHERE col.name = alias COLLATE NOCASE)
+                     LIMIT 1",
+                )
+                .bind(relation)
+                .bind(schema)
+                .fetch_optional(&mut *self.connection)
+                .await
+                .map_err(|error| TransactionError(error.to_string()))?;
+                let sql = if rowid_alias.is_some() {
+                    sql
+                } else {
+                    format!("{sql} RETURNING *")
+                };
                 let mut query = sqlx::query(AssertSqlSafe(sql));
                 for (_, value) in supplied {
                     match value {
@@ -3653,18 +3677,27 @@ impl TransactionBackend for SqliteTransactionBackend {
                         InputValue::Value(value) => query = bind_cell(query, value)?,
                     }
                 }
-                query
-                    .execute(&mut *self.connection)
-                    .await
-                    .map_err(|e| TransactionError(e.to_string()))?;
-                // Avoid SQLite 3.35+'s RETURNING syntax so older system SQLite
-                // versions can still complete an insert and return its values.
-                let row = sqlx::query(AssertSqlSafe(format!(
-                    "SELECT * FROM {quoted_table} WHERE rowid = last_insert_rowid()"
-                )))
-                .fetch_one(&mut *self.connection)
-                .await
-                .map_err(|e| TransactionError(e.to_string()))?;
+                let row = if let Some(alias) = rowid_alias {
+                    let select = format!(
+                        "SELECT * FROM {quoted_table} AS inserted WHERE inserted.{alias} = ?"
+                    );
+                    let inserted = query
+                        .execute(&mut *self.connection)
+                        .await
+                        .map_err(|error| TransactionError(error.to_string()))?;
+                    if inserted.rows_affected() != 1 {
+                        return Err(TransactionError(
+                            "SQLite did not insert the requested row".into(),
+                        ));
+                    }
+                    sqlx::query(AssertSqlSafe(select))
+                        .bind(inserted.last_insert_rowid())
+                        .fetch_one(&mut *self.connection)
+                        .await
+                } else {
+                    query.fetch_one(&mut *self.connection).await
+                }
+                .map_err(|error| TransactionError(error.to_string()))?;
                 return Ok(MutationResult::Inserted {
                     row: decode_row(&row),
                     version: None,
@@ -3981,6 +4014,42 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn manual_returning_limits_display_and_finishes_the_write() {
+        let adapter = memory_adapter().await;
+        adapter
+            .execute("CREATE TABLE budget_items (id INTEGER PRIMARY KEY)")
+            .await
+            .unwrap();
+        let mut backend = adapter.transaction_backend().await.unwrap();
+        backend.begin().await.unwrap();
+        let outcome = backend
+            .execute(
+                "WITH RECURSIVE n(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM n WHERE x<10001)
+             INSERT INTO budget_items SELECT x FROM n RETURNING id",
+            )
+            .await
+            .unwrap();
+        assert_eq!(outcome.stats.row_count, 10_000);
+        assert_eq!(outcome.stats.fetched_row_count, 10_001);
+        assert!(outcome.stats.truncated);
+        assert_eq!(
+            outcome
+                .result_sets
+                .iter()
+                .map(|set| set.affected_rows)
+                .sum::<u64>(),
+            10_001
+        );
+        backend.rollback().await.unwrap();
+        drop(backend);
+        let after = adapter
+            .execute("SELECT count(*) FROM budget_items")
+            .await
+            .unwrap();
+        assert_eq!(after.result_sets[0].rows[0][0], CellValue::Integer(0));
+    }
+
+    #[tokio::test]
     async fn relation_mutation_updates_full_row_and_observes_transaction_outcome() {
         let adapter = memory_adapter().await;
         let mut backend = adapter.transaction_backend().await.unwrap();
@@ -4207,6 +4276,114 @@ mod tests {
         backend.rollback().await.unwrap();
         drop(backend);
         adapter.close().await;
+    }
+
+    #[tokio::test]
+    async fn inserted_row_uses_unshadowed_rowid_and_observes_after_insert_trigger() {
+        let adapter = memory_adapter().await;
+        let mut backend = adapter.transaction_backend().await.unwrap();
+        backend.begin().await.unwrap();
+        backend
+            .execute(
+                "CREATE TABLE items (id TEXT PRIMARY KEY, RoWiD INTEGER, value TEXT);
+             INSERT INTO items VALUES ('A', 2, 'old');
+             CREATE TRIGGER normalize AFTER INSERT ON items BEGIN
+                 UPDATE items SET value = upper(new.value) WHERE id = new.id;
+             END;",
+            )
+            .await
+            .unwrap();
+        let mut request = mutation_request(RelationMutation::InsertRow(InsertRowMutation {
+            columns: vec![0, 1, 2],
+            values: vec![
+                InputValue::Value(CellValue::Text("B".into())),
+                InputValue::Value(CellValue::Integer(100)),
+                InputValue::Value(CellValue::Text("new".into())),
+            ],
+        }));
+        request.metadata.columns = vec![
+            ("id".into(), "TEXT".into(), false),
+            ("RoWiD".into(), "INTEGER".into(), true),
+            ("value".into(), "TEXT".into(), true),
+        ];
+        let super::MutationResult::Inserted { row, .. } =
+            backend.relation_mutation(request.clone()).await.unwrap()
+        else {
+            panic!("expected inserted row")
+        };
+        assert_eq!(
+            row,
+            vec![
+                CellValue::Text("B".into()),
+                CellValue::Integer(100),
+                CellValue::Text("NEW".into())
+            ]
+        );
+        request.operation = RelationMutation::UpdateCell(UpdateCellMutation {
+            row: RowLocator {
+                columns: vec![0],
+                values: vec![row[0].clone()],
+            },
+            column: 2,
+            original: row[2].clone(),
+            value: InputValue::Value(CellValue::Text("edited".into())),
+        });
+        backend.relation_mutation(request).await.unwrap();
+        backend.commit().await.unwrap();
+        let rows = backend
+            .execute("SELECT id, value FROM items ORDER BY id")
+            .await
+            .unwrap();
+        assert_eq!(
+            rows.result_sets[0].rows,
+            vec![
+                vec![CellValue::Text("A".into()), CellValue::Text("old".into())],
+                vec![
+                    CellValue::Text("B".into()),
+                    CellValue::Text("edited".into())
+                ],
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn inserted_row_returns_generated_composite_key_without_rowid() {
+        let adapter = memory_adapter().await;
+        let mut backend = adapter.transaction_backend().await.unwrap();
+        backend.begin().await.unwrap();
+        backend.execute("CREATE TABLE items (id TEXT DEFAULT 'generated', value TEXT, PRIMARY KEY(id, value)) WITHOUT ROWID").await.unwrap();
+        let mut request = mutation_request(RelationMutation::InsertRow(InsertRowMutation {
+            columns: vec![1],
+            values: vec![InputValue::Value(CellValue::Text("new".into()))],
+        }));
+        request.metadata.columns[0].1 = "TEXT".into();
+        request.metadata.primary_key.push("value".into());
+        assert_eq!(
+            backend.relation_mutation(request).await.unwrap(),
+            super::MutationResult::Inserted {
+                row: vec![
+                    CellValue::Text("generated".into()),
+                    CellValue::Text("new".into())
+                ],
+                version: None,
+            }
+        );
+        backend.commit().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn ignored_insert_never_returns_a_previously_inserted_row() {
+        let adapter = memory_adapter().await;
+        let mut backend = adapter.transaction_backend().await.unwrap();
+        backend.begin().await.unwrap();
+        backend.execute("CREATE TABLE items (id INTEGER PRIMARY KEY, value TEXT); INSERT INTO items VALUES (1, 'existing');
+            CREATE TRIGGER skip BEFORE INSERT ON items BEGIN SELECT RAISE(IGNORE); END;").await.unwrap();
+        let request = mutation_request(RelationMutation::InsertRow(InsertRowMutation {
+            columns: vec![],
+            values: vec![],
+        }));
+        assert!(backend.relation_mutation(request).await.is_err());
+        backend.rollback().await.unwrap();
     }
 
     #[tokio::test]

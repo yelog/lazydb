@@ -440,8 +440,15 @@ handle, and lifecycle/health checks. It does not parse SQL, connect to
 databases, or store credentials. The launched LazyDB process provides the same
 Profile Manager and keyring behavior as a direct CLI session.
 
-Workspace manifests and SQL files are persisted atomically in the normal save
-path. A failed quit-save offers retry, discard-and-quit, or cancel-quit; an
+Before closing tabs, disconnecting a profile, or quitting, the reducer reviews
+the affected tabs for unfinished edits and transactions. After an owner resolves
+its changes, the original action checks the remaining tabs.
+
+Workspace saves take a short process-shared file lock. The save coordinator
+merges the last local snapshot, current edits and disk contents by document
+identity before publishing files. Conflicting text is kept in the workspace's
+`conflicts` directory and its path is reported. MongoDB console close state
+and text use the same coordinated save. A failed quit-save offers retry, discard-and-quit, or cancel-quit; an
 automatic recovery bundle for partially unreadable workspace data remains a
 separate follow-up.
 
