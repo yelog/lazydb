@@ -321,6 +321,31 @@
 - [`25bb7d1`](https://github.com/yelog/lazydb/commit/25bb7d1) chore(ui): keep table renderer clippy-clean
 - [`3e52b0e`](https://github.com/yelog/lazydb/commit/3e52b0e) fix(catalog): support SQLite table constraints
 
+## [0.3.6] - 2026-12-02
+
+### Added
+
+- Run reviewed backups, restores, and same-engine database copies through MCP. Enable each operation with its own project directory and use the returned task ID to track progress and verification.
+
+### Changed
+
+- Interactive SQL queries now retain up to 10,000 rows and 16 MiB of cell data, including in manual transactions and paged or filtered results. Paging resumes at the first unshown row. If one row exceeds the byte limit, the grid marks it and Next skips it.
+
+### Fixed
+
+- Keep manual Oracle transactions on a dedicated session and commit successful statements in AUTO mode. Locate newly inserted SQLite rows correctly when insert triggers run.
+- Preserve conflicting SQL and MongoDB drafts when multiple windows save the same workspace, and prompt before leaving unsaved work.
+
+### Security
+
+- Upgrade SQLx to 0.9.1 and bundled SQLite to 3.54.1 to address RUSTSEC-2026-0459.
+
+### Commits
+
+- [`6f79a55`](https://github.com/yelog/lazydb/commit/6f79a55) fix: harden transactions, workspaces, and query results
+- [`2ff9c2d`](https://github.com/yelog/lazydb/commit/2ff9c2d) fix(deps): upgrade SQLx and bundled SQLite
+- [`d718302`](https://github.com/yelog/lazydb/commit/d718302) feat(mcp): execute reviewed backups, restores, and database copies
+
 ## Unreleased
 
 ### Fixed
@@ -2673,7 +2698,8 @@ Changes that are not part of a tagged release go here.
   lazy shells without persisting result data across restarts, and profile
   deletion removes the workspace.
 
-[unreleased]: https://github.com/yelog/lazydb/compare/v0.3.5...HEAD
+[unreleased]: https://github.com/yelog/lazydb/compare/v0.3.6...HEAD
+[0.3.6]: https://github.com/yelog/lazydb/compare/v0.3.5...v0.3.6
 [0.3.5]: https://github.com/yelog/lazydb/compare/v0.3.4...v0.3.5
 [0.3.4]: https://github.com/yelog/lazydb/compare/v0.3.3...v0.3.4
 [0.3.3]: https://github.com/yelog/lazydb/compare/v0.3.2...v0.3.3
