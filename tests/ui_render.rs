@@ -5372,6 +5372,31 @@ fn empty_relation_preview_renders_clean_empty_state() {
 }
 
 #[test]
+fn empty_console_result_keeps_columns_and_reports_no_rows() {
+    let mut app = fixture();
+    app.active_console_mut()
+        .outcome
+        .as_mut()
+        .unwrap()
+        .result_sets[0]
+        .rows
+        .clear();
+    app.focus = Focus::Results;
+
+    let output = render(&app, 120, 36);
+    let header = output
+        .lines()
+        .find(|line| line.contains('#') && line.contains("id") && line.contains("name"))
+        .unwrap_or_else(|| panic!("missing zero-row column header in:\n{output}"));
+    assert!(header.contains("active"), "{header}");
+    assert!(output.contains("No rows"), "{output}");
+    assert!(
+        !output.contains("Statement complete · 0 row(s) affected"),
+        "{output}"
+    );
+}
+
+#[test]
 fn relation_query_completion_is_anchored_to_active_input() {
     let mut app = fixture();
     let mut relation = RelationTab::new("users");

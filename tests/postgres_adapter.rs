@@ -607,6 +607,51 @@ async fn connects_and_decodes_common_postgres_values_when_configured() {
 }
 
 #[tokio::test]
+async fn zero_row_query_keeps_columns_when_configured() {
+    let Ok(url) = std::env::var("LAZYDB_TEST_POSTGRES_URL") else {
+        return;
+    };
+    let imported = import_connection_url(&url, Some("postgres-zero-row")).unwrap();
+    let database =
+        DatabaseConnection::connect(&imported.profile, imported.transient_password.as_ref())
+            .await
+            .unwrap();
+
+    let empty = database
+        .execute("SELECT 1::integer AS menu_id, 'dashboard'::text AS title WHERE false")
+        .await
+        .unwrap();
+    let empty_result = &empty.result_sets[0];
+    assert!(empty_result.rows.is_empty());
+    assert_eq!(empty_result.affected_rows, 0);
+    assert_eq!(
+        empty_result
+            .columns
+            .iter()
+            .map(|column| column.name.as_str())
+            .collect::<Vec<_>>(),
+        ["menu_id", "title"]
+    );
+    assert_eq!(
+        empty_result
+            .columns
+            .iter()
+            .map(|column| column.type_name.as_str())
+            .collect::<Vec<_>>(),
+        ["INT4", "TEXT"]
+    );
+
+    let one = database
+        .execute("SELECT 1::integer AS menu_id, 'dashboard'::text AS title")
+        .await
+        .unwrap();
+    assert_eq!(one.result_sets[0].columns, empty_result.columns);
+    assert_eq!(one.result_sets[0].rows.len(), 1);
+
+    database.close().await;
+}
+
+#[tokio::test]
 async fn privileged_role_mutation_is_gated_by_environment_and_createrole() {
     let Ok(url) = std::env::var("LAZYDB_TEST_POSTGRES_URL") else {
         eprintln!("skipping role mutation: LAZYDB_TEST_POSTGRES_URL is not set");

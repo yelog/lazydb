@@ -1293,11 +1293,8 @@ impl MySqlAdapter {
         sql: &str,
         budget: QueryBudget,
     ) -> Result<QueryOutcome, DatabaseError> {
-        if self.kind == DatabaseKind::TiDb {
-            return self.execute_tidb_with_budget(sql, budget).await;
-        }
-        let mut stream = sqlx::raw_sql(AssertSqlSafe(sql)).fetch_many(&self.pool);
-        self.collect_stream(&mut stream, budget).await
+        let mut connection = self.pool.acquire().await.map_err(sql_error)?;
+        self.execute_with_budget(&mut connection, sql, budget).await
     }
 
     pub(crate) async fn execute_connection(
@@ -1306,22 +1303,103 @@ impl MySqlAdapter {
         sql: &str,
         budget: QueryBudget,
     ) -> Result<QueryOutcome, DatabaseError> {
-        let mut stream = sqlx::raw_sql(AssertSqlSafe(sql)).fetch_many(&mut *connection);
-        self.collect_stream(&mut stream, budget).await
+        self.execute_with_budget(connection, sql, budget).await
     }
 
-    async fn collect_stream<E>(
+    async fn execute_with_budget(
         &self,
-        stream: &mut E,
+        connection: &mut MySqlConnection,
+        sql: &str,
         budget: QueryBudget,
-    ) -> Result<QueryOutcome, DatabaseError>
+    ) -> Result<QueryOutcome, DatabaseError> {
+        if self.kind == DatabaseKind::TiDb && self.read_only {
+            tidb::validate_read_only_sql(sql)?;
+        }
+        let mut sql_mode: String = sqlx::query_scalar("SELECT @@SESSION.sql_mode")
+            .fetch_one(&mut *connection)
+            .await
+            .map_err(sql_error)?;
+        let mut accumulator = QueryOutcomeAccumulator::with_budget(budget);
+        let mut remaining = sql;
+        loop {
+            let ansi_quotes = sql_mode
+                .split(',')
+                .any(|mode| mode.eq_ignore_ascii_case("ANSI_QUOTES"));
+            let no_backslash_escapes = sql_mode
+                .split(',')
+                .any(|mode| mode.eq_ignore_ascii_case("NO_BACKSLASH_ESCAPES"));
+            if self.kind == DatabaseKind::TiDb
+                && self.read_only
+                && (ansi_quotes || no_backslash_escapes)
+            {
+                return Err(DatabaseError::unsupported(
+                    "TiDB read-only SQL validation requires the default SQL quote modes",
+                ));
+            }
+            let ranges =
+                crate::sql::scan_mysql_statements(remaining, ansi_quotes, no_backslash_escapes);
+            let Some(range) = ranges.first().copied() else {
+                break;
+            };
+            if self.kind != DatabaseKind::TiDb
+                && ranges.len() > 1
+                && !ranges_have_simple_kinds(
+                    remaining,
+                    &ranges,
+                    crate::sql::SqlDialect::for_database_kind(self.kind),
+                )
+            {
+                // A compound statement such as CREATE PROCEDURE ... BEGIN ... END
+                // must stay in one server request. Splitting it on the scanner's
+                // semicolons would execute only fragments of its body.
+                let mut stream =
+                    sqlx::raw_sql(AssertSqlSafe(remaining)).fetch_many(&mut *connection);
+                self.collect_stream_into(&mut accumulator, &mut stream)
+                    .await?;
+                break;
+            }
+            let statement = remaining.get(range.start..range.end).ok_or_else(|| {
+                DatabaseError::internal("MySQL scanner returned an invalid SQL range")
+            })?;
+            let is_query =
+                crate::sql::classify_statement_kind(statement, crate::sql::SqlDialect::MySql)
+                    == crate::sql::SqlStatementKind::Dql;
+            if is_query {
+                // SQLx's raw MySQL row stream does not emit metadata for zero-row
+                // results. Prepare the statement to retain its columns, then run
+                // the original text so execution semantics stay unchanged.
+                if let Some(columns) = prepared_mysql_columns(connection, statement).await
+                    && !columns.is_empty()
+                {
+                    accumulator.prepared_metadata(columns);
+                }
+            }
+            let mut stream = sqlx::raw_sql(AssertSqlSafe(statement)).fetch_many(&mut *connection);
+            self.collect_stream_into(&mut accumulator, &mut stream)
+                .await?;
+            drop(stream);
+            remaining = &remaining[range.end..];
+            if !is_query && !remaining.trim().is_empty() {
+                sql_mode = sqlx::query_scalar("SELECT @@SESSION.sql_mode")
+                    .fetch_one(&mut *connection)
+                    .await
+                    .map_err(sql_error)?;
+            }
+        }
+        Ok(accumulator.finish())
+    }
+
+    async fn collect_stream_into<E>(
+        &self,
+        accumulator: &mut QueryOutcomeAccumulator,
+        stream: &mut E,
+    ) -> Result<(), DatabaseError>
     where
         E: futures_util::TryStream<
                 Ok = Either<sqlx::mysql::MySqlQueryResult, MySqlRow>,
                 Error = sqlx::Error,
             > + Unpin,
     {
-        let mut accumulator = QueryOutcomeAccumulator::with_budget(budget);
         while let Some(event) = stream
             .try_next()
             .await
@@ -1336,7 +1414,7 @@ impl MySqlAdapter {
                 }
             }
         }
-        Ok(accumulator.finish())
+        Ok(())
     }
 
     pub async fn load_catalog_page(
@@ -4832,6 +4910,48 @@ fn columns(row: &MySqlRow) -> Vec<ColumnMeta> {
         .collect()
 }
 
+fn ranges_have_simple_kinds(
+    sql: &str,
+    ranges: &[crate::sql::TextRange],
+    dialect: crate::sql::SqlDialect,
+) -> bool {
+    ranges.iter().all(|range| {
+        sql.get(range.start..range.end).is_some_and(|statement| {
+            !matches!(
+                crate::sql::classify_statement_kind(statement, dialect),
+                crate::sql::SqlStatementKind::Other | crate::sql::SqlStatementKind::Mixed
+            )
+        })
+    })
+}
+
+async fn prepared_mysql_columns(
+    connection: &mut MySqlConnection,
+    statement: &str,
+) -> Option<Vec<ColumnMeta>> {
+    // A cached statement can describe the columns from before an external
+    // ALTER TABLE or USE. Refresh the entry before using its metadata.
+    if connection.cached_statements_size() > 0
+        && connection.clear_cached_statements().await.is_err()
+    {
+        return None;
+    }
+    connection
+        .prepare(AssertSqlSafe(statement).into_sql_str())
+        .await
+        .ok()
+        .map(|description| {
+            description
+                .columns()
+                .iter()
+                .map(|column| ColumnMeta {
+                    name: column.name().to_owned(),
+                    type_name: column.type_info().name().to_owned(),
+                })
+                .collect()
+        })
+}
+
 fn decode_row(row: &MySqlRow) -> Vec<CellValue> {
     (0..row.len())
         .map(|index| decode_cell(row, index))
@@ -4937,8 +5057,8 @@ mod tests {
     use super::MySqlAdapter;
     use super::{
         MySqlConstraintPart, MySqlIndexPart, PROBE_SQL, assemble_relation_ddl,
-        connect_options_routed, group_constraint_parts, group_index_parts, relation_kind,
-        relation_path, search_catalog_kind,
+        connect_options_routed, group_constraint_parts, group_index_parts,
+        ranges_have_simple_kinds, relation_kind, relation_path, search_catalog_kind,
     };
     use crate::db::ErrorCategory;
     use crate::db::catalog::{CatalogId, CatalogKind, DdlProvenance};
@@ -4955,6 +5075,25 @@ mod tests {
     use crate::model::relation_edit::EditableRowId;
     use crate::profile::{SshOptions, SslMode, import_connection_url};
     use uuid::Uuid;
+
+    #[test]
+    fn compound_mysql_batches_are_not_split_for_metadata() {
+        let dialect = crate::sql::SqlDialect::MySql;
+        for (sql, expected) in [
+            ("SELECT 1 AS first; SELECT 2 AS second", true),
+            ("CREATE TABLE t (id INT); SELECT * FROM t WHERE FALSE", true),
+            ("CREATE PROCEDURE p() BEGIN SELECT 1; END", false),
+            ("SET @x = 1; SELECT @x WHERE FALSE", false),
+        ] {
+            let ranges = crate::sql::scan_mysql_statements(sql, false, false);
+            assert!(!ranges.is_empty(), "{sql}");
+            assert_eq!(
+                ranges_have_simple_kinds(sql, &ranges, dialect),
+                expected,
+                "{sql}"
+            );
+        }
+    }
 
     #[tokio::test]
     async fn direct_connect_rejects_ssh_profiles_before_network_io() {

@@ -34,9 +34,11 @@ async fn mariadb_smoke_covers_probe_results_and_multi_result_execution() {
     assert_eq!(result.rows[0][3], CellValue::Null);
 
     let multiple = database
-        .execute("SELECT 1 AS first; SELECT 2 AS second")
+        .execute("SELECT 1 AS first; SELECT CAST(2 AS SIGNED) AS second WHERE FALSE")
         .await
         .unwrap();
     assert_eq!(multiple.result_sets.len(), 2);
+    assert!(multiple.result_sets[1].rows.is_empty());
+    assert_eq!(multiple.result_sets[1].columns[0].name, "second");
     database.close().await;
 }

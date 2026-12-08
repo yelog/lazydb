@@ -282,11 +282,22 @@ async fn connects_and_decodes_common_mysql_values_when_configured() {
     ));
     assert_eq!(row[2], CellValue::Text("Ada".into()));
     assert_eq!(row[3], CellValue::Null);
+    let empty = database
+        .execute("SELECT CAST(1 AS SIGNED) AS empty_number WHERE FALSE")
+        .await
+        .unwrap();
+    let empty = empty.result_sets.last().unwrap();
+    assert!(empty.rows.is_empty());
+    assert_eq!(empty.columns.len(), 1);
+    assert_eq!(empty.columns[0].name, "empty_number");
+    assert!(!empty.columns[0].type_name.is_empty());
     let multiple = database
-        .execute("SELECT 1 AS first; SELECT 2 AS second")
+        .execute("SELECT 1 AS first; SELECT CAST(2 AS SIGNED) AS second WHERE FALSE")
         .await
         .unwrap();
     assert_eq!(multiple.result_sets.len(), 2);
+    assert!(multiple.result_sets[1].rows.is_empty());
+    assert_eq!(multiple.result_sets[1].columns[0].name, "second");
     assert!(multiple.stats.total() >= multiple.stats.execution);
     let affected = database
         .execute(

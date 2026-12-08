@@ -3,14 +3,15 @@ pub(crate) mod decode;
 
 use super::{
     DatabaseError, ErrorCategory,
-    query::{QueryBudget, QueryOutcome, QueryOutcomeAccumulator},
+    query::{ColumnMeta, QueryBudget, QueryOutcome, QueryOutcomeAccumulator},
     transport::{ConnectionRoute, TransportEndpoint},
 };
 use crate::profile::{ConnectionProfile, SslMode};
 use futures_util::TryStreamExt;
 use secrecy::{ExposeSecret, SecretString};
 use sqlx::{
-    AssertSqlSafe, Connection, Either, PgPool, Postgres,
+    AssertSqlSafe, Column, Connection, Either, Executor, PgPool, Postgres, SqlSafeStr, Statement,
+    TypeInfo,
     pool::PoolConnection,
     postgres::{PgConnectOptions, PgConnection, PgRow, PgSslMode},
 };
@@ -262,8 +263,51 @@ pub(crate) async fn execute_connection(
     sql: &str,
     budget: QueryBudget,
 ) -> Result<QueryOutcome, DatabaseError> {
-    let mut stream = sqlx::raw_sql(AssertSqlSafe(sql)).fetch_many(connection);
-    collect_stream(&mut stream, budget).await
+    let mut stream = sqlx::raw_sql(AssertSqlSafe(sql)).fetch_many(&mut *connection);
+    let mut outcome = collect_stream(&mut stream, budget).await?;
+    drop(stream);
+    backfill_zero_row_columns(connection, sql, &mut outcome).await;
+    Ok(outcome)
+}
+
+/// PostgreSQL's simple-query stream reports zero-row results without their
+/// column descriptions. Describe a single statement on the same connection so
+/// the result grid can keep its headers and render an empty table.
+async fn backfill_zero_row_columns(
+    connection: &mut PgConnection,
+    sql: &str,
+    outcome: &mut QueryOutcome,
+) {
+    let [result] = outcome.result_sets.as_mut_slice() else {
+        return;
+    };
+    if !result.columns.is_empty() || !result.rows.is_empty() || result.affected_rows != 0 {
+        return;
+    }
+    let ranges = crate::sql::scan_statements(sql, crate::sql::SqlDialect::Postgres);
+    let [range] = ranges.as_slice() else {
+        return;
+    };
+    let Some(statement) = sql.get(range.start..range.end) else {
+        return;
+    };
+    let Ok(prepared) = connection
+        .prepare(AssertSqlSafe(statement).into_sql_str())
+        .await
+    else {
+        return;
+    };
+    let columns: Vec<ColumnMeta> = prepared
+        .columns()
+        .iter()
+        .map(|column| ColumnMeta {
+            name: column.name().to_owned(),
+            type_name: column.type_info().name().to_owned(),
+        })
+        .collect();
+    if !columns.is_empty() {
+        result.columns = columns;
+    }
 }
 
 async fn collect_stream<E>(
