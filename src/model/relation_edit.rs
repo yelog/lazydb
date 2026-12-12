@@ -1,5 +1,9 @@
 use std::collections::{BTreeSet, VecDeque};
 use std::mem;
+use std::sync::Arc;
+
+mod row_values;
+pub use row_values::RowValues;
 
 use mongodb::bson::spec::ElementType;
 use mongodb::bson::{Bson, Document};
@@ -730,8 +734,8 @@ pub enum EditableRowState {
 #[derive(Clone, Debug, PartialEq)]
 pub struct EditableRow {
     pub id: EditableRowId,
-    pub original: Vec<CellValue>,
-    pub current: Vec<CellValue>,
+    pub original: RowValues,
+    pub current: RowValues,
     pub state: EditableRowState,
     pub supplied_columns: BTreeSet<usize>,
     pub version: Option<RowVersion>,
@@ -751,6 +755,10 @@ pub enum PendingMutationHistory {
 
 impl EditableRow {
     pub fn new(id: EditableRowId, values: Vec<CellValue>) -> Self {
+        Self::from_values(id, values.into())
+    }
+
+    fn from_values(id: EditableRowId, values: RowValues) -> Self {
         Self {
             id,
             original: values.clone(),
@@ -779,10 +787,9 @@ impl EditableRow {
             return None;
         }
         let provide = value.is_some();
-        let previous = mem::replace(
-            self.current.get_mut(column)?,
-            value.unwrap_or(CellValue::Null),
-        );
+        let previous = self
+            .current
+            .edit(column, value.unwrap_or(CellValue::Null))?;
         let state = if matches!(
             self.state,
             EditableRowState::InsertDraft | EditableRowState::Inserted
@@ -790,14 +797,24 @@ impl EditableRow {
             self.set_supplied(column, provide);
             self.state.clone()
         } else {
-            let changed_columns = self
-                .current
-                .iter()
-                .enumerate()
-                .filter_map(|(index, value)| {
-                    (self.original.get(index) != Some(value)).then_some(index)
-                })
-                .collect::<BTreeSet<_>>();
+            let mut changed_columns = match &self.state {
+                EditableRowState::Updated { changed_columns } => changed_columns.clone(),
+                // A conflict replaces the previous dirty-column set.
+                EditableRowState::Conflict { .. } => self
+                    .current
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(index, value)| {
+                        (self.original.get(index) != Some(value)).then_some(index)
+                    })
+                    .collect(),
+                _ => BTreeSet::new(),
+            };
+            if self.current.get(column) == self.original.get(column) {
+                changed_columns.remove(&column);
+            } else {
+                changed_columns.insert(column);
+            }
             let next = if changed_columns.is_empty() {
                 EditableRowState::Clean
             } else {
@@ -831,8 +848,8 @@ impl EditableRow {
     }
 
     pub fn mark_inserted(&mut self, values: Vec<CellValue>, version: Option<RowVersion>) {
-        self.current = values.clone();
-        self.original = values;
+        self.current = values.into();
+        self.original = self.current.clone();
         self.state = EditableRowState::Inserted;
         self.supplied_columns.clear();
         self.version = version;
@@ -852,7 +869,7 @@ enum LocalEdit {
     Cell {
         id: EditableRowId,
         column: usize,
-        value: CellValue,
+        value: Option<Arc<CellValue>>,
         state: EditableRowState,
         supplied: bool,
     },
@@ -880,7 +897,7 @@ impl LocalEdit {
                     .iter_mut()
                     .find(|row| row.id == *id)
                     .expect("edited row must exist");
-                mem::swap(&mut row.current[*column], value);
+                row.current.swap_override(*column, value);
                 mem::swap(&mut row.state, state);
                 let was_supplied = row.supplied_columns.contains(column);
                 row.set_supplied(*column, *supplied);
@@ -933,7 +950,24 @@ impl RelationEditSession {
         rows: Vec<Vec<CellValue>>,
         versions: Option<Vec<RowVersion>>,
     ) -> Result<Self, String> {
-        if let Some(versions) = &versions
+        Self::from_values(rows.into_iter().map(RowValues::from), versions.as_deref())
+    }
+
+    pub(crate) fn from_preview(
+        preview: &Arc<crate::db::RelationPreview>,
+    ) -> Result<Option<Self>, String> {
+        let Some(result) = preview.result.result_sets.last() else {
+            return Ok(None);
+        };
+        let rows = (0..result.rows.len()).map(|index| RowValues::from_preview(preview, index));
+        Self::from_values(rows, preview.row_versions.as_deref()).map(Some)
+    }
+
+    fn from_values(
+        rows: impl ExactSizeIterator<Item = RowValues>,
+        versions: Option<&[RowVersion]>,
+    ) -> Result<Self, String> {
+        if let Some(versions) = versions
             && versions.len() != rows.len()
         {
             return Err(format!(
@@ -944,14 +978,11 @@ impl RelationEditSession {
         }
         let mut session = Self::default();
         session.rows = rows
-            .into_iter()
             .enumerate()
             .map(|(index, values)| {
                 let id = session.allocate_id();
-                let mut row = EditableRow::new(id, values);
-                row.version = versions
-                    .as_ref()
-                    .and_then(|values| values.get(index).copied());
+                let mut row = EditableRow::from_values(id, values);
+                row.version = versions.map(|values| values[index]);
                 row
             })
             .collect();
@@ -984,7 +1015,7 @@ impl RelationEditSession {
         let Some(row) = self.rows.get(row) else {
             return false;
         };
-        self.yank = Some(row.current.clone());
+        self.yank = Some(row.current.to_vec());
         true
     }
 
@@ -1091,6 +1122,31 @@ impl RelationEditSession {
         self.redo_depth = self.redo.len();
     }
 
+    /// Bind confirmation to the current edit set without formatting cell
+    /// contents, the clipboard, or undo payloads into a second copy of the page.
+    pub(crate) fn review_snapshot(&self) -> String {
+        use sha2::{Digest, Sha256};
+        use std::io::Write;
+
+        let mut hash = Sha256::new();
+        hash.update(self.display_revision.to_le_bytes());
+        write!(hash, "{:?} {:?}", self.mode, self.pending_mutation_history)
+            .expect("writing to a digest cannot fail");
+        hash.update([u8::from(self.has_pending_work())]);
+        for row in &self.rows {
+            hash.update(row.id.0.to_le_bytes());
+            hash.update(row.original.revision.to_le_bytes());
+            hash.update(row.current.revision.to_le_bytes());
+            write!(
+                hash,
+                "{:?} {:?} {:?}",
+                row.version, row.state, row.supplied_columns
+            )
+            .expect("writing to a digest cannot fail");
+        }
+        format!("{:x}", hash.finalize())
+    }
+
     pub fn has_dirty_rows(&self) -> bool {
         self.rows
             .iter()
@@ -1191,6 +1247,26 @@ mod tests {
             EditableRowId(1),
             vec![CellValue::Integer(1), CellValue::Text("old".into())],
         )
+    }
+
+    #[test]
+    fn review_snapshot_tracks_direct_edits_replacements_and_divergent_clones() {
+        let mut session =
+            RelationEditSession::from_rows(vec![vec![CellValue::Bytes(vec![42; 65536])]]);
+        let initial = session.review_snapshot();
+        assert_eq!(initial.len(), 64);
+        let mut other = session.clone();
+        assert_eq!(initial, other.review_snapshot());
+        session.rows[0].update_cell(0, CellValue::Integer(1));
+        other.rows[0].update_cell(0, CellValue::Integer(2));
+        assert_ne!(initial, session.review_snapshot());
+        assert_ne!(other.review_snapshot(), session.review_snapshot());
+        let before = session.review_snapshot();
+        session.rows[0].current = vec![CellValue::Integer(3)].into();
+        assert_ne!(before, session.review_snapshot());
+        let before = session.review_snapshot();
+        session.rows[0].mark_deleted();
+        assert_ne!(before, session.review_snapshot());
     }
 
     #[test]
@@ -1368,7 +1444,10 @@ mod tests {
             let CellValue::Bytes(bytes) = &session.rows[0].current[1] else {
                 unreachable!()
             };
-            (bytes.as_ptr(), session.rows[1].current.as_ptr())
+            (
+                bytes.as_ptr(),
+                std::ptr::from_ref(&session.rows[1].current[0]),
+            )
         };
         let unchanged = buffers(&session);
         let CellValue::Text(text) = &session.rows[0].current[0] else {
@@ -1376,17 +1455,15 @@ mod tests {
         };
         let previous = text.as_ptr();
         assert!(session.update_cell(0, 0, CellValue::Text("new".into())));
-        let [
-            super::LocalEdit::Cell {
-                value: CellValue::Text(text),
-                ..
-            },
-        ] = session.undo.as_slice()
-        else {
-            panic!("single edit must record only its previous cell");
+        assert!(matches!(
+            session.undo.as_slice(),
+            [super::LocalEdit::Cell { value: None, .. }]
+        ));
+        assert!(session.undo());
+        let CellValue::Text(text) = &session.rows[0].current[0] else {
+            unreachable!()
         };
         assert_eq!(text.as_ptr(), previous);
-        assert!(session.undo());
         assert_eq!(buffers(&session), unchanged);
         assert!(session.redo());
         assert_eq!(buffers(&session), unchanged);

@@ -93,14 +93,14 @@ pub struct SnapshotAttribution {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct OwnedSnapshot<T> {
-    pub value: T,
+    pub value: std::sync::Arc<T>,
     pub attribution: SnapshotAttribution,
 }
 
 impl<T> OwnedSnapshot<T> {
     pub fn new(value: T, connection: ConnectionIdentity, scope: CatalogScope) -> Self {
         Self {
-            value,
+            value: std::sync::Arc::new(value),
             attribution: SnapshotAttribution {
                 connection,
                 profile_id: connection.profile_id,

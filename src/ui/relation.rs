@@ -1410,8 +1410,14 @@ fn render_relation_result_table(
         state,
         edit,
         icons,
-        sort_interactive.then_some(sort_projection.as_slice()),
-        sort_interactive,
+        if sort_interactive {
+            super::data_grid::Header::Sort {
+                projection: &sort_projection,
+                interactive: true,
+            }
+        } else {
+            super::data_grid::Header::Plain
+        },
     );
 }
 

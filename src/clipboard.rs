@@ -70,6 +70,14 @@ pub fn copy_row_tsv(
     row: &[CellValue],
     include_headers: bool,
 ) -> Option<ClipboardPayload> {
+    copy_row_tsv_by(columns, |index| row.get(index), include_headers)
+}
+
+pub(crate) fn copy_row_tsv_by<'a>(
+    columns: &[ColumnMeta],
+    value_at: impl Fn(usize) -> Option<&'a CellValue>,
+    include_headers: bool,
+) -> Option<ClipboardPayload> {
     if columns.is_empty() {
         return None;
     }
@@ -89,7 +97,7 @@ pub fn copy_row_tsv(
             .iter()
             .enumerate()
             .map(|(index, _)| {
-                row.get(index)
+                value_at(index)
                     .map_or_else(String::new, CellValue::clipboard_text)
                     .pipe(escape_tsv)
             })

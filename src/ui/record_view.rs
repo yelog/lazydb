@@ -81,7 +81,7 @@ pub(crate) fn render(
         .take(chunks[1].height as usize)
         .map(|(index, column)| {
             let value = values.get(index).unwrap_or(&CellValue::Null);
-            let preview = value.preview(value_width);
+            let preview = value.display_text(value_width);
             let value_style = match value {
                 CellValue::Null => Style::new().fg(theme.muted).add_modifier(Modifier::ITALIC),
                 CellValue::Unsupported { .. } => Style::new().fg(theme.warning),
@@ -91,7 +91,7 @@ pub(crate) fn render(
                 Span::styled(format!("{:<field_width$}  ", column.name), theme.action),
                 Span::styled(format!("{:<type_width$}  ", column.type_name), theme.muted),
                 Span::styled(
-                    crate::security::sanitize_terminal_text(&preview.text),
+                    crate::security::sanitize_terminal_text(&preview),
                     value_style,
                 ),
             ]))

@@ -255,7 +255,7 @@ impl AgentMcpServer {
             }
         }
         Self {
-            service: Arc::new(service),
+            service: Arc::new(service.with_mcp_query_pool()),
             policy,
             data_dirs,
             data_tasks: Arc::new(McpDataTasks::default()),

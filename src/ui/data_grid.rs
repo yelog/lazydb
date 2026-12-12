@@ -32,6 +32,15 @@ impl VisibleColumn {
     }
 }
 
+pub(crate) enum Header<'a> {
+    Plain,
+    Sort {
+        projection: &'a [Option<crate::sql::RelationColumnSort>],
+        interactive: bool,
+    },
+    Plan,
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn render(
     frame: &mut Frame<'_>,
@@ -46,9 +55,16 @@ pub(crate) fn render(
     state: &mut UiState,
     edit: Option<&crate::model::relation_edit::RelationEditSession>,
     icons: IconSet,
-    sort_projection: Option<&[Option<crate::sql::RelationColumnSort>]>,
-    sort_interactive: bool,
+    header: Header<'_>,
 ) {
+    let (sort_projection, sort_interactive) = match header {
+        Header::Sort {
+            projection,
+            interactive,
+        } => (Some(projection), interactive),
+        _ => (None, false),
+    };
+    let plan_icons = matches!(header, Header::Plan).then_some(icons);
     if result.columns.is_empty() {
         frame.render_widget(
             ratatui::widgets::Paragraph::new(format!(
@@ -97,7 +113,7 @@ pub(crate) fn render(
             });
             widths
         });
-    let widths = natural_widths
+    let mut widths = natural_widths
         .into_iter()
         .enumerate()
         .map(|(index, width)| {
@@ -114,6 +130,11 @@ pub(crate) fn render(
         .saturating_sub(2)
         .saturating_sub(fixed_width)
         .max(1);
+    if plan_icons.is_some() && overrides.first().is_none_or(Option::is_none) {
+        let gutter =
+            row_count > table_area.height.saturating_sub(1) as usize && table_area.height >= 4;
+        widths[0] = base_available.saturating_sub(u16::from(gutter)).max(1);
+    }
     let mut vertical_gutter = false;
     let (available, overflow) = (0..2).fold((base_available, false), |_, _| {
         let available = base_available
@@ -226,9 +247,6 @@ pub(crate) fn render(
     ));
     let rows = (0..visible_rows.min(row_count.saturating_sub(row_offset))).map(|screen_row| {
         let row_index = row_offset.saturating_add(screen_row);
-        let row = edit
-            .map(|session| session.rows[row_index].current.as_slice())
-            .unwrap_or_else(|| result.rows[row_index].as_slice());
         let editable = edit.and_then(|session| session.rows.get(row_index));
         let row_style = editable.and_then(|row| match row.state {
             crate::model::relation_edit::EditableRowState::Deleted => Some(
@@ -257,9 +275,10 @@ pub(crate) fn render(
             &visible,
             row_index,
             number_width,
-            row,
+            |column| grid_cell(result, edit, row_index, column),
             row_style,
             changed_columns,
+            plan_icons,
             theme,
         ))
     });
@@ -278,10 +297,6 @@ pub(crate) fn render(
         && grid.selected_row >= row_offset
         && grid.selected_row < row_offset.saturating_add(visible_rows)
     {
-        let row = edit
-            .and_then(|session| session.rows.get(grid.selected_row))
-            .map(|row| row.current.as_slice())
-            .unwrap_or_else(|| result.rows[grid.selected_row].as_slice());
         let y = row_y.saturating_add((grid.selected_row - row_offset) as u16);
         let selected_row_background = if edit
             .and_then(|session| session.rows.get(grid.selected_row))
@@ -299,7 +314,8 @@ pub(crate) fn render(
         let mut x = data_start_x(table_area, number_width);
         let buffer = frame.buffer_mut();
         for column in visible.iter() {
-            let value = row.get(column.index).unwrap_or(&CellValue::Null);
+            let value = grid_cell(result, edit, grid.selected_row, column.index)
+                .unwrap_or(&CellValue::Null);
             let foreground = if matches!(value, CellValue::Null) {
                 theme.muted
             } else if matches!(value, CellValue::Unsupported { .. }) {
@@ -362,22 +378,25 @@ pub(crate) fn render(
     }
 }
 
+fn grid_cell<'a>(
+    result: &'a ResultSet,
+    edit: Option<&'a crate::model::relation_edit::RelationEditSession>,
+    row: usize,
+    column: usize,
+) -> Option<&'a CellValue> {
+    match edit {
+        Some(session) => session.rows.get(row)?.current.get(column),
+        None => result.rows.get(row)?.get(column),
+    }
+}
+
 fn automatic_widths(
     result: &ResultSet,
     edit: Option<&crate::model::relation_edit::RelationEditSession>,
     icons: IconSet,
     sort_projection: Option<&[Option<crate::sql::RelationColumnSort>]>,
 ) -> Vec<u16> {
-    let rows = edit
-        .map(|session| session.rows.iter().map(|row| row.current.as_slice()))
-        .into_iter()
-        .flatten()
-        .chain(
-            edit.is_none()
-                .then(|| result.rows.iter().map(Vec::as_slice))
-                .into_iter()
-                .flatten(),
-        );
+    let row_count = edit.map_or(result.rows.len(), |session| session.rows.len());
     result
         .columns
         .iter()
@@ -385,13 +404,17 @@ fn automatic_widths(
         .map(|(column_index, column)| {
             let header = column_header_text(column, icons);
             let sort_width = sort_indicator_slot_width(column_index, icons, sort_projection);
-            let content = rows
-                .clone()
-                .filter_map(|row| row.get(column_index))
-                .map(|value| value.display_text(40))
-                .map(|text| UnicodeWidthStr::width(text.as_str()))
-                .max()
-                .unwrap_or(0);
+            let mut content = 0;
+            for row in 0..row_count {
+                if let Some(value) = grid_cell(result, edit, row, column_index) {
+                    let text = value.display_text(40);
+                    content = content.max(UnicodeWidthStr::width(text.as_str()));
+                    // Two cells are reserved for padding, and the total is capped at 40.
+                    if content >= 38 {
+                        break;
+                    }
+                }
+            }
             (UnicodeWidthStr::width(header.as_str())
                 .saturating_add(sort_width)
                 .saturating_add(1)
@@ -565,13 +588,15 @@ fn header_cell_line(
     ])
 }
 
-fn body_cells(
+#[allow(clippy::too_many_arguments)]
+fn body_cells<'a>(
     visible: &[VisibleColumn],
     row_index: usize,
     number_width: u16,
-    row: &[CellValue],
+    value_at: impl Fn(usize) -> Option<&'a CellValue>,
     row_style: Option<Style>,
     changed_columns: Option<&std::collections::BTreeSet<usize>>,
+    plan_icons: Option<IconSet>,
     theme: Theme,
 ) -> Vec<Cell<'static>> {
     let separator_style = Style::new().fg(theme.grid_border).bg(theme.surface);
@@ -590,8 +615,18 @@ fn body_cells(
         if position > 0 {
             cells.push(Cell::from("│").style(separator_style));
         }
-        let value = row.get(column.index).unwrap_or(&CellValue::Null);
+        let value = value_at(column.index).unwrap_or(&CellValue::Null);
         let preview = value.display_text(column.rendered_width.saturating_sub(2) as usize);
+        if let Some(icons) = plan_icons
+            && matches!(value, CellValue::Text(_))
+        {
+            cells.push(Cell::from(super::query_plan::line(
+                &sanitize_terminal_text(&preview),
+                icons,
+                theme,
+            )));
+            continue;
+        }
         let style = match value {
             CellValue::Null => Style::new().fg(theme.muted).add_modifier(Modifier::ITALIC),
             CellValue::Unsupported { .. } => Style::new().fg(theme.warning),
@@ -966,8 +1001,12 @@ mod tests {
                     &mut state,
                     None,
                     IconSet::new(IconMode::Ascii),
-                    sort_projection,
-                    sort_projection.is_some(),
+                    sort_projection.map_or(super::Header::Plain, |projection| {
+                        super::Header::Sort {
+                            projection,
+                            interactive: true,
+                        }
+                    }),
                 );
             })
             .unwrap();
@@ -1002,8 +1041,7 @@ mod tests {
                     &mut state,
                     None,
                     IconSet::new(IconMode::Ascii),
-                    None,
-                    false,
+                    super::Header::Plain,
                 );
             })
             .unwrap();
@@ -1054,8 +1092,7 @@ mod tests {
                     &mut crate::ui::UiState::new(),
                     None,
                     IconSet::new(IconMode::Ascii),
-                    None,
-                    false,
+                    super::Header::Plain,
                 );
             })
             .unwrap();
@@ -1111,8 +1148,7 @@ mod tests {
                         &mut crate::ui::UiState::new(),
                         Some(&edit),
                         IconSet::new(IconMode::Ascii),
-                        None,
-                        false,
+                        super::Header::Plain,
                     );
                 })
                 .unwrap();
@@ -1165,8 +1201,7 @@ mod tests {
                     &mut crate::ui::UiState::new(),
                     Some(&edit),
                     IconSet::new(IconMode::Ascii),
-                    None,
-                    false,
+                    super::Header::Plain,
                 );
             })
             .unwrap();

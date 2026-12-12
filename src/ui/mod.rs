@@ -23,6 +23,7 @@ pub(crate) mod principal_mutation_confirm;
 pub(crate) mod principal_mutation_form;
 pub mod profiles;
 pub mod query_bar;
+mod query_plan;
 pub(crate) mod read_only_sql;
 pub mod record_view;
 pub mod redis_browser;
@@ -4616,25 +4617,7 @@ fn render_data(frame: &mut Frame<'_>, area: Rect, app: &App, theme: Theme, state
                 },
                 body[0],
             );
-            render_result_table(
-                frame,
-                body[1],
-                tab.id,
-                result,
-                tab.derived
-                    .as_ref()
-                    .map_or(tab.generation, |derived| derived.generation),
-                tab.grid.clone(),
-                theme,
-                Block::default().style(Style::new().bg(theme.surface)),
-                state,
-                tab.query.submitted.order_by_clause.as_deref().unwrap_or(""),
-                tab.last_execution
-                    .as_ref()
-                    .map_or(crate::sql::SqlDialect::Sqlite, |last| last.draft.dialect),
-                tab.query_status != QueryStatus::Running
-                    && !tab.derived.as_ref().is_some_and(|derived| derived.running),
-            );
+            render_result_table(frame, body[1], tab, result, theme, state);
         } else {
             frame.render_widget(
                 loading::LoadingViewport {
@@ -4667,25 +4650,7 @@ fn render_data(frame: &mut Frame<'_>, area: Rect, app: &App, theme: Theme, state
                 body[0],
             );
         }
-        render_result_table(
-            frame,
-            body[1],
-            tab.id,
-            result,
-            tab.derived
-                .as_ref()
-                .map_or(tab.generation, |derived| derived.generation),
-            tab.grid.clone(),
-            theme,
-            Block::default().style(Style::new().bg(theme.surface)),
-            state,
-            tab.query.submitted.order_by_clause.as_deref().unwrap_or(""),
-            tab.last_execution
-                .as_ref()
-                .map_or(crate::sql::SqlDialect::Sqlite, |last| last.draft.dialect),
-            tab.query_status != QueryStatus::Running
-                && !tab.derived.as_ref().is_some_and(|derived| derived.running),
-        );
+        render_result_table(frame, body[1], tab, result, theme, state);
     } else {
         frame.render_widget(
             Paragraph::new("Run a query to populate the data viewport")
@@ -4720,24 +4685,20 @@ fn render_data(frame: &mut Frame<'_>, area: Rect, app: &App, theme: Theme, state
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn render_result_table(
+fn render_result_table(
     frame: &mut Frame<'_>,
     area: Rect,
-    tab_id: Uuid,
+    tab: &crate::model::tab::ConsoleTab,
     result: &ResultSet,
-    data_revision: u64,
-    grid: crate::model::tab::GridState,
     theme: Theme,
-    block: Block<'_>,
     state: &mut UiState,
-    order_by_clause: &str,
-    dialect: crate::sql::SqlDialect,
-    sort_interactive: bool,
 ) {
     state.result_area = Some(area);
-    let overrides = grid.column_widths.clone();
-    let icons = state.activity_icons;
+    let dialect = tab
+        .last_execution
+        .as_ref()
+        .map_or(crate::sql::SqlDialect::Sqlite, |last| last.draft.dialect);
+    let order_by_clause = tab.query.submitted.order_by_clause.as_deref().unwrap_or("");
     let column_names = result
         .columns
         .iter()
@@ -4746,22 +4707,32 @@ pub(crate) fn render_result_table(
     let sort_projection =
         crate::sql::relation_column_sort_projection(order_by_clause, &column_names, dialect)
             .unwrap_or_else(|_| vec![None; column_names.len()]);
-    let sort_interactive = sort_interactive && !tabular_column_names_ambiguous(&column_names);
+    let header = if query_plan::is_text_plan(tab, result) {
+        data_grid::Header::Plan
+    } else {
+        data_grid::Header::Sort {
+            projection: &sort_projection,
+            interactive: tab.query_status != crate::model::workspace::QueryStatus::Running
+                && !tab.derived.as_ref().is_some_and(|derived| derived.running)
+                && !tabular_column_names_ambiguous(&column_names),
+        }
+    };
     data_grid::render(
         frame,
         area,
-        tab_id,
+        tab.id,
         result,
-        data_revision,
-        grid,
-        &overrides,
+        tab.derived
+            .as_ref()
+            .map_or(tab.generation, |derived| derived.generation),
+        tab.grid.clone(),
+        &tab.grid.column_widths,
         theme,
-        block,
+        Block::default().style(Style::new().bg(theme.surface)),
         state,
         None,
-        icons,
-        Some(sort_projection.as_slice()),
-        sort_interactive,
+        state.activity_icons,
+        header,
     );
 }
 

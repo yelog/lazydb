@@ -42,6 +42,7 @@ use super::{
     },
     ddl::{DdlSection, assemble_ddl},
     mutation::{InputValue, MutationResult, RelationMutation, RelationMutationRequest},
+    preview_seek::{Boundary, Key},
     principal::{
         PrincipalDdl, PrincipalEntry, PrincipalId, PrincipalKind, PrincipalPage, PrincipalScope,
     },
@@ -405,9 +406,8 @@ impl MySqlAdapter {
         options: &crate::model::relation::RelationPreviewOptions,
         page: crate::model::pagination::PageRequest,
     ) -> Result<crate::db::RelationPreview, DatabaseError> {
-        let mut adapter = self.clone();
-        adapter.catalog_scope = scope.clone();
-        adapter.preview_relation(relation, options, page).await
+        self.preview_page(relation, scope, options, page, None)
+            .await
     }
 
     pub async fn relation_ddl_with_scope(
@@ -2289,12 +2289,13 @@ impl MySqlAdapter {
         lower_case_table_names: i64,
         index_sql: &'static str,
     ) -> Result<CatalogPage, DatabaseError> {
-        let (database, relation_name, _) = self
+        let (database, relation_name, _, _) = self
             .verify_relation(
                 connection,
                 relation,
                 &request.key.target,
                 lower_case_table_names,
+                false,
             )
             .await?;
         let mut entries = self
@@ -2674,7 +2675,8 @@ impl MySqlAdapter {
         relation: &CatalogId,
         target: &CatalogTarget,
         lower_case_table_names: i64,
-    ) -> Result<(String, String, &'static str), DatabaseError> {
+        check_seek_column: bool,
+    ) -> Result<(String, String, &'static str, Option<String>), DatabaseError> {
         if relation.profile_id() != self.connection_id
             || !relation.kind.is_relation()
             || (self.kind == DatabaseKind::TiDb && !tidb::supported_relation(relation.kind))
@@ -2688,8 +2690,25 @@ impl MySqlAdapter {
         }
         let schema_comparison = canonical_name_comparison(lower_case_table_names, "table_schema")?;
         let name_comparison = canonical_name_comparison(lower_case_table_names, "table_name")?;
+        // Count every index part before checking the type. Filtering on
+        // integer columns first would misclassify a composite (int, text) key.
+        let seek_column = if check_seek_column && self.kind == DatabaseKind::MySql {
+            "(SELECT MIN(s.column_name) FROM information_schema.statistics s
+              LEFT JOIN information_schema.columns c
+                ON c.table_schema=s.table_schema AND c.table_name=s.table_name
+               AND BINARY c.table_schema=BINARY s.table_schema
+               AND BINARY c.table_name=BINARY s.table_name
+               AND BINARY c.column_name=BINARY s.column_name
+              WHERE s.table_schema=t.table_schema AND s.table_name=t.table_name
+                AND BINARY s.table_schema=BINARY t.table_schema
+                AND BINARY s.table_name=BINARY t.table_name AND s.index_name='PRIMARY'
+              HAVING COUNT(*)=1 AND MIN(s.non_unique)=0 AND MIN(s.index_type)='BTREE'
+                 AND MIN(c.data_type) IN ('tinyint','smallint','mediumint','int','bigint'))"
+        } else {
+            "NULL"
+        };
         let statement = format!(
-            "SELECT table_name, table_type FROM information_schema.tables \
+            "SELECT table_name, table_type, {seek_column} FROM information_schema.tables t \
              WHERE {schema_comparison} AND {name_comparison} \
              AND table_type IN ('BASE TABLE','VIEW')"
         );
@@ -2713,16 +2732,38 @@ impl MySqlAdapter {
         if relation.kind != expected_kind {
             return Err(catalog_target_not_found(target));
         }
-        Ok((database.to_owned(), actual_name, verified_native_kind))
+        let seek_column = if check_seek_column && self.kind == DatabaseKind::MySql {
+            row.try_get(2).map_err(decode_error)?
+        } else {
+            None
+        };
+        Ok((
+            database.to_owned(),
+            actual_name,
+            verified_native_kind,
+            seek_column,
+        ))
     }
 
     pub async fn preview_relation(
         &self,
         relation: &CatalogId,
         options: &crate::model::relation::RelationPreviewOptions,
-        mut page: crate::model::pagination::PageRequest,
+        page: crate::model::pagination::PageRequest,
     ) -> Result<crate::db::RelationPreview, DatabaseError> {
-        validate_catalog_scope(&self.catalog_scope)?;
+        self.preview_page(relation, &self.catalog_scope, options, page, None)
+            .await
+    }
+
+    pub(super) async fn preview_page(
+        &self,
+        relation: &CatalogId,
+        scope: &CatalogScope,
+        options: &crate::model::relation::RelationPreviewOptions,
+        mut page: crate::model::pagination::PageRequest,
+        boundary: Option<&Boundary>,
+    ) -> Result<crate::db::RelationPreview, DatabaseError> {
+        validate_catalog_scope(scope)?;
         let mut connection = self.pool.acquire().await.map_err(sql_error)?;
         self.check_tidb_catalog_version(&mut connection).await?;
         let target = CatalogTarget::RelationChildren {
@@ -2737,10 +2778,16 @@ impl MySqlAdapter {
                 .map_err(|_| {
                     catalog_internal("MySQL returned an invalid lower_case_table_names value")
                 })?;
-        let (database, name, _) = self
-            .verify_relation(&mut connection, relation, &target, lower_case)
+        let (database, name, _, seek_column) = self
+            .verify_relation(
+                &mut connection,
+                relation,
+                &target,
+                lower_case,
+                boundary.is_some(),
+            )
             .await?;
-        if !self.catalog_scope.allows_schema(&database, &database) {
+        if !scope.allows_schema(&database, &database) {
             return Err(catalog_target_not_found(&target));
         }
         let mut base_sql = format!(
@@ -2748,6 +2795,8 @@ impl MySqlAdapter {
             quote_identifier(&database),
             quote_identifier(&name)
         );
+        let key = boundary
+            .and_then(|value| value.apply(&mut base_sql, seek_column.as_deref(), self.kind));
         append_preview_options(&mut base_sql, options);
         if self.kind == DatabaseKind::TiDb && self.read_only {
             tidb::validate_read_only_sql(&base_sql)?;
@@ -2765,11 +2814,10 @@ impl MySqlAdapter {
         } else {
             None
         };
-        let sql = format!(
-            "{base_sql} LIMIT {} OFFSET {}",
-            page.size.lookahead_limit(),
-            page.offset
-        );
+        let mut sql = format!("{base_sql} LIMIT {}", page.size.lookahead_limit());
+        if key.is_none() {
+            sql.push_str(&format!(" OFFSET {}", page.offset));
+        }
         let mut preview = QueryOutcomeAccumulator::for_preview(page);
         let statement = connection
             .prepare(AssertSqlSafe(sql.clone()).into_sql_str())
@@ -2784,7 +2832,12 @@ impl MySqlAdapter {
             })
             .collect();
         preview.prepared_metadata(columns);
-        let mut rows = statement.query().fetch(&mut *connection);
+        let query = match key {
+            Some(Key::Signed(n)) => statement.query().bind(n),
+            Some(Key::Unsigned(n)) => statement.query().bind(n),
+            None => statement.query(),
+        };
+        let mut rows = query.fetch(&mut *connection);
         while let Some(row) = rows.try_next().await.map_err(sql_error)? {
             if !preview.push_preview_row(|| decode_row(&row)) {
                 // Do not drain the rest of a potentially huge page on pool return.
@@ -2834,8 +2887,8 @@ impl MySqlAdapter {
                 .map_err(|_| {
                     catalog_internal("MySQL returned an invalid lower_case_table_names value")
                 })?;
-        let (database, name, native_kind) = self
-            .verify_relation(connection, relation, &target, lower_case)
+        let (database, name, native_kind, _) = self
+            .verify_relation(connection, relation, &target, lower_case, false)
             .await?;
         if self.kind == DatabaseKind::TiDb
             && !self.catalog_scope.allows_schema(&database, &database)

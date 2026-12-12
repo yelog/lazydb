@@ -25,6 +25,7 @@ pub mod oracle;
 pub mod oracle_client;
 pub(crate) mod pgwire;
 pub mod postgres;
+pub mod preview_seek;
 pub mod principal;
 pub mod principal_drop;
 pub mod query;

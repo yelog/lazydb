@@ -127,12 +127,12 @@ fn unchanged_relation_response_is_the_only_accepted_identity() {
     request.tab_id = tab_id;
     request.tab_generation = tab.generation;
     let previous = OwnedSnapshot {
-        value: lazydb::db::RelationPreview {
+        value: std::sync::Arc::new(lazydb::db::RelationPreview {
             sql: "previous".into(),
             result: empty_outcome(),
             pagination: default_pagination(),
             row_versions: None,
-        },
+        }),
         attribution: lazydb::model::relation::SnapshotAttribution {
             connection: request.connection,
             profile_id: request.connection.profile_id,
@@ -515,12 +515,12 @@ fn relation_app(request: &RelationRequest) -> App {
     tab.data = RelationLoad::Loading {
         request: request.clone(),
         previous: Some(OwnedSnapshot {
-            value: lazydb::db::RelationPreview {
+            value: std::sync::Arc::new(lazydb::db::RelationPreview {
                 sql: "previous".into(),
                 result: empty_outcome(),
                 pagination: default_pagination(),
                 row_versions: None,
-            },
+            }),
             attribution: lazydb::model::relation::SnapshotAttribution {
                 connection: request.connection,
                 profile_id: request.connection.profile_id,

@@ -1,0 +1,1103 @@
+use super::*;
+
+impl App {
+    pub(super) fn run_active_sql(&mut self, full_buffer: bool) -> Vec<Command> {
+        let Some(tab_id) = self.active_console_opt().map(|tab| tab.id) else {
+            self.notify_warning("Query", "No active SQL console");
+            return Vec::new();
+        };
+        self.normalize_tidb_console_mode(tab_id);
+        let target = self
+            .active_console_opt()
+            .and_then(|tab| tab.execution_target.clone());
+        let sql = self.editor_text(tab_id).unwrap_or_default();
+        let dialect = target
+            .as_ref()
+            .and_then(|target| {
+                self.profiles
+                    .iter()
+                    .find(|profile| profile.id == target.profile_id)
+            })
+            .map(|profile| SqlDialect::for_database_kind(profile.kind))
+            .unwrap_or(SqlDialect::Generic);
+        let native_rest = target.as_ref().is_some_and(|target| {
+            self.profiles
+                .iter()
+                .any(|profile| profile.id == target.profile_id && profile.kind.is_search_rest())
+        });
+        let scope = if full_buffer || native_rest {
+            (!sql.trim().is_empty()).then(|| sql::ResolvedScope {
+                kind: sql::ScopeKind::FullBuffer,
+                source: ScopeSource::Contiguous(sql::TextRange::new(0, sql.len())),
+                sql: sql.clone(),
+            })
+        } else {
+            self.editor.current_scope(tab_id, dialect).ok().flatten()
+        };
+        let Some(scope) = scope else {
+            self.notify_warning("Query", "No SQL scope at cursor");
+            return Vec::new();
+        };
+        let Some(target) = target else {
+            self.next_pending_execution_id = self.next_pending_execution_id.saturating_add(1);
+            let pending = PendingExecution {
+                request_id: self.next_pending_execution_id,
+                console_id: tab_id,
+                target: None,
+                document_revision: self.editor.revision(tab_id).unwrap_or_default(),
+                scope: scope.kind,
+                source: scope.source,
+                sql: scope.sql,
+                dialect: SqlDialect::Generic,
+                transaction_generation: self.active_console().transaction_generation,
+                transaction_mode: self.active_console().transaction_mode,
+                transaction_state: self.active_console().transaction_state,
+            };
+            let candidates = std::iter::once(TargetSelectorCandidate::None)
+                .chain(
+                    self.execution_target_candidates_all_profiles()
+                        .into_iter()
+                        .map(TargetSelectorCandidate::Target),
+                )
+                .collect();
+            self.overlay = Some(Overlay::TargetSelector {
+                candidates,
+                selected: 0,
+                console_id: Some(tab_id),
+                execution: Some(pending),
+            });
+            return Vec::new();
+        };
+        let connection = self.database_command_identity();
+        let console_connection = self.active_console_opt().and_then(|tab| {
+            tab.execution_connection.or_else(|| {
+                self.connection.active_identity().filter(|identity| {
+                    tab.execution_target
+                        .as_ref()
+                        .is_some_and(|tab_target| tab_target.profile_id == identity.profile_id)
+                })
+            })
+        });
+        if let Some(session) = self
+            .sessions
+            .get(&target)
+            .filter(|session| session.status == crate::model::session::SessionStatus::Connected)
+        {
+            return self.run_console_sql_on_session(
+                tab_id,
+                target,
+                session.identity,
+                scope,
+                dialect,
+            );
+        }
+        if self
+            .active_console_opt()
+            .is_some_and(|_| console_connection != connection)
+            || self.connection.target.as_ref() != Some(&target)
+        {
+            if self
+                .pending_executions
+                .get(&tab_id)
+                .is_some_and(|pending| pending.target.as_ref() == Some(&target))
+            {
+                return Vec::new();
+            }
+            if self.connection.pending_generation.is_some()
+                && self.connection.pending_target.as_ref() != Some(&target)
+            {
+                self.notify_target_mismatch(&target);
+                return Vec::new();
+            }
+            self.next_pending_execution_id = self.next_pending_execution_id.saturating_add(1);
+            self.pending_executions.insert(
+                tab_id,
+                PendingExecution {
+                    request_id: self.next_pending_execution_id,
+                    console_id: tab_id,
+                    target: Some(target.clone()),
+                    document_revision: self.editor.revision(tab_id).unwrap_or_default(),
+                    scope: scope.kind,
+                    source: scope.source.clone(),
+                    sql: scope.sql.clone(),
+                    dialect,
+                    transaction_generation: self.active_console().transaction_generation,
+                    transaction_mode: self.active_console().transaction_mode,
+                    transaction_state: self.active_console().transaction_state,
+                },
+            );
+            return self.request_connection_target_for_editor_target(target, tab_id);
+        }
+        let Some(connection) = connection else {
+            self.notify_warning("Query", "No active database connection");
+            return Vec::new();
+        };
+        if native_rest {
+            return self.run_console_sql_on_session(tab_id, target, connection, scope, dialect);
+        }
+        match sql::classify_transaction_sql(&scope.sql, dialect) {
+            sql::TransactionSqlClassification::Control(control) => {
+                return self.dispatch_transaction_sql(tab_id, connection, control, scope.sql);
+            }
+            sql::TransactionSqlClassification::Unsupported(_) => {}
+            sql::TransactionSqlClassification::Data { .. } => {}
+        }
+        let tab = self.active_console();
+        if tab.query_running() {
+            return Vec::new();
+        }
+        let draft = sql::ExecutionDraft::new(
+            tab_id,
+            tab.generation,
+            connection,
+            target,
+            tab.transaction_generation,
+            self.active_editor_revision(),
+            scope.kind,
+            scope.source,
+            scope.sql,
+            dialect,
+            tab.transaction_mode,
+            tab.transaction_state,
+        );
+        if draft.has_mixed_transaction_control() {
+            self.notify_warning(
+                "Query",
+                "Mixed transaction-control and data SQL is rejected",
+            );
+            return Vec::new();
+        }
+        if draft.requires_confirmation(self.confirmation_policy == ConfirmationPolicy::Always) {
+            self.overlay = Some(Overlay::ExecutionConfirm {
+                draft,
+                focus: ExecutionConfirmFocus::Cancel,
+                preview_offset: 0,
+            });
+            return Vec::new();
+        }
+        self.dispatch_draft(draft)
+    }
+
+    pub(super) fn run_console_sql_on_session(
+        &mut self,
+        tab_id: Uuid,
+        target: ExecutionTarget,
+        connection: ConnectionIdentity,
+        scope: sql::ResolvedScope,
+        dialect: SqlDialect,
+    ) -> Vec<Command> {
+        if self
+            .profiles
+            .iter()
+            .any(|profile| profile.id == target.profile_id && profile.kind.is_search_rest())
+        {
+            return self.run_search_rest_request(tab_id, target, connection, scope);
+        }
+        if let Some(profile) = self.profiles.iter().find(|profile| {
+            profile.id == target.profile_id && profile.kind == DatabaseKind::BigQuery
+        }) && let Err(error) =
+            crate::db::bigquery::authorize_statement(&scope.sql, profile.read_only)
+        {
+            self.notify_warning("BigQuery", error.message);
+            return Vec::new();
+        }
+        self.normalize_tidb_console_mode(tab_id);
+        match sql::classify_transaction_sql(&scope.sql, dialect) {
+            sql::TransactionSqlClassification::Control(control) => {
+                return self.dispatch_transaction_sql(tab_id, connection, control, scope.sql);
+            }
+            sql::TransactionSqlClassification::Unsupported(_)
+            | sql::TransactionSqlClassification::Data { .. } => {}
+        }
+        let Some(tab) = self
+            .tabs
+            .iter()
+            .find(|tab| tab.id() == tab_id)
+            .and_then(WorkspaceTab::as_console)
+        else {
+            return Vec::new();
+        };
+        if tab.query_running() {
+            return Vec::new();
+        }
+        let draft = sql::ExecutionDraft::new(
+            tab_id,
+            tab.generation,
+            connection,
+            target,
+            tab.transaction_generation,
+            self.editor.revision(tab_id).unwrap_or_default(),
+            scope.kind,
+            scope.source,
+            scope.sql,
+            dialect,
+            tab.transaction_mode,
+            tab.transaction_state,
+        );
+        if draft.has_mixed_transaction_control() {
+            self.notify_warning(
+                "Query",
+                "Mixed transaction-control and data SQL is rejected",
+            );
+            return Vec::new();
+        }
+        if draft.requires_confirmation(self.confirmation_policy == ConfirmationPolicy::Always) {
+            self.overlay = Some(Overlay::ExecutionConfirm {
+                draft,
+                focus: ExecutionConfirmFocus::Cancel,
+                preview_offset: 0,
+            });
+            return Vec::new();
+        }
+        self.dispatch_draft(draft)
+    }
+
+    fn run_search_rest_request(
+        &mut self,
+        tab_id: Uuid,
+        target: ExecutionTarget,
+        connection: ConnectionIdentity,
+        scope: sql::ResolvedScope,
+    ) -> Vec<Command> {
+        let product = self.search_rest_product(target.profile_id);
+        let request = match crate::db::elasticsearch::ElasticsearchRequest::parse(&scope.sql) {
+            Ok(request) => request,
+            Err(error) => {
+                self.notify_error(product, error.message);
+                return Vec::new();
+            }
+        };
+        let read_only = request.is_read_only();
+        if !read_only
+            && self
+                .profiles
+                .iter()
+                .any(|profile| profile.id == target.profile_id && profile.read_only)
+        {
+            self.notify_warning(
+                product,
+                "This connection is read-only; the REST request was not sent",
+            );
+            return Vec::new();
+        }
+        let Some(tab) = self
+            .tabs
+            .iter()
+            .find(|tab| tab.id() == tab_id)
+            .and_then(WorkspaceTab::as_console)
+        else {
+            return Vec::new();
+        };
+        if tab.query_running() {
+            return Vec::new();
+        }
+        if tab.transaction_mode != TransactionMode::Auto {
+            self.notify_warning(
+                product,
+                format!("{product} requires auto-commit mode and does not support transactions"),
+            );
+            return Vec::new();
+        }
+        let draft = sql::ExecutionDraft {
+            console_id: tab_id,
+            query_generation: tab.generation,
+            connection,
+            target,
+            transaction_generation: tab.transaction_generation,
+            document_revision: self.editor.revision(tab_id).unwrap_or_default(),
+            scope: scope.kind,
+            source: scope.source,
+            sql: scope.sql,
+            dialect: SqlDialect::Generic,
+            statement_count: 1,
+            risks: vec![if read_only {
+                sql::SqlRisk::ReadOnly
+            } else {
+                sql::SqlRisk::Unknown
+            }],
+            transaction_mode: tab.transaction_mode,
+            transaction_state: tab.transaction_state,
+            catalog_change_impact: sql::CatalogChangeImpact::None,
+        };
+        if !read_only || self.confirmation_policy == ConfirmationPolicy::Always {
+            self.overlay = Some(Overlay::ExecutionConfirm {
+                draft,
+                focus: ExecutionConfirmFocus::Cancel,
+                preview_offset: 0,
+            });
+            return Vec::new();
+        }
+        self.dispatch_draft(draft)
+    }
+
+    fn dispatch_transaction_sql(
+        &mut self,
+        tab_id: Uuid,
+        connection: ConnectionIdentity,
+        control: sql::TransactionControl,
+        sql: String,
+    ) -> Vec<Command> {
+        use sql::TransactionControl;
+        if self.profiles.iter().any(|profile| {
+            profile.id == connection.profile_id && profile.kind == DatabaseKind::TiDb
+        }) {
+            self.normalize_tidb_console_mode(tab_id);
+            self.notify_warning(
+                "Transaction",
+                "TiDB manual transactions are not implemented",
+            );
+            return Vec::new();
+        }
+        let tab = self.active_console();
+        let console_id = tab.id;
+        let Some(target) = tab.execution_target.clone() else {
+            self.notify_warning("Query", "Select an execution target before running SQL");
+            return Vec::new();
+        };
+        match control {
+            TransactionControl::Begin(_)
+                if tab.transaction_mode == TransactionMode::Auto
+                    && tab.transaction_state == TransactionState::Idle =>
+            {
+                let next =
+                    transaction::transition(tab_snapshot(tab), TransactionEvent::EnterManual)
+                        .and_then(|s| transaction::transition(s, TransactionEvent::Start));
+                let Ok(next) = next else { return Vec::new() };
+                let query_generation = tab.generation.saturating_add(1);
+                let transaction_generation = next.generation;
+                let target_label = tab.execution_target.as_ref().map(console_target_label);
+                if let Some(tab) = self
+                    .tabs
+                    .iter_mut()
+                    .find(|tab| tab.id() == tab_id)
+                    .and_then(WorkspaceTab::as_console_mut)
+                {
+                    tab.generation = query_generation;
+                    apply_transaction_snapshot(tab, next);
+                    append_transaction_mode_notice(&mut self.editor, tab, TransactionMode::Manual);
+                    tab.result_view = ResultView::Output;
+                    if let Some(label) = target_label {
+                        let timestamp = now_timestamp();
+                        append_console_output_to_editor(
+                            &mut self.editor,
+                            tab,
+                            format_sql_output_entry(
+                                OutputKind::Success,
+                                &timestamp,
+                                &label,
+                                "begin;",
+                            ),
+                        );
+                    }
+                }
+                self.transaction_op_started_at = Some((tab_id, Instant::now()));
+                vec![Command::ManualBegin {
+                    connection,
+                    target,
+                    tab_id,
+                    console_id,
+                    query_generation,
+                    transaction_generation,
+                }]
+            }
+            TransactionControl::Commit => self.transaction_control_for_tab(tab_id, true),
+            TransactionControl::Rollback => self.transaction_control_for_tab(tab_id, false),
+            TransactionControl::Savepoint(_)
+            | TransactionControl::ReleaseSavepoint(_)
+            | TransactionControl::RollbackToSavepoint(_)
+                if tab.transaction_mode == TransactionMode::Manual
+                    && tab.transaction_state == TransactionState::Active =>
+            {
+                self.dispatch_manual_sql(tab_id, connection, sql)
+            }
+            _ => {
+                self.notify_warning(
+                    "Query",
+                    "Transaction control is unavailable in the current transaction state",
+                );
+                Vec::new()
+            }
+        }
+    }
+
+    fn dispatch_manual_sql(
+        &mut self,
+        tab_id: Uuid,
+        connection: ConnectionIdentity,
+        sql: String,
+    ) -> Vec<Command> {
+        let tab = self.active_console();
+        let console_id = tab.id;
+        let Some(target) = tab.execution_target.clone() else {
+            self.notify_warning("Query", "Select an execution target before running SQL");
+            return Vec::new();
+        };
+        if tab.transaction_state != TransactionState::Idle
+            && tab.transaction_state != TransactionState::Active
+        {
+            return Vec::new();
+        }
+        let mut next = tab_snapshot(tab);
+        let starting = next.state == TransactionState::Idle;
+        if starting {
+            next = match transaction::transition(next, TransactionEvent::Start) {
+                Ok(next) => next,
+                Err(_) => return Vec::new(),
+            };
+        }
+        let query_generation = tab.generation.saturating_add(1);
+        let transaction_generation = next.generation;
+        let tab = self.active_console_mut();
+        tab.generation = query_generation;
+        apply_transaction_snapshot(tab, next);
+        vec![Command::ManualExecute {
+            connection,
+            target,
+            tab_id,
+            console_id,
+            query_generation,
+            transaction_generation,
+            sql,
+        }]
+    }
+
+    pub(super) fn confirm_execution(&mut self) -> Vec<Command> {
+        let Some(Overlay::ExecutionConfirm { draft, focus, .. }) = self.overlay.take() else {
+            return Vec::new();
+        };
+        if focus == ExecutionConfirmFocus::Cancel {
+            self.record_confirmation_outcome(
+                &draft,
+                ExecutionResult::Cancelled,
+                OutputKind::Cancelled,
+                "Query execution cancelled; SQL was not sent to the database",
+            );
+            return Vec::new();
+        }
+        if let Err(message) = self.validate_draft(&draft) {
+            self.append_console_output(
+                draft.console_id,
+                OutputEntry::plain(OutputKind::Error, format!("Execution rejected: {message}")),
+            );
+            self.notify_error("Query", &message);
+            self.retain_execution(draft, ExecutionResult::Cancelled);
+            return Vec::new();
+        }
+        if draft.has_transaction_control() {
+            self.append_console_output(
+                draft.console_id,
+                OutputEntry::plain(
+                    OutputKind::Error,
+                    "Execution rejected: transaction-control SQL is unavailable",
+                ),
+            );
+            self.notify_warning(
+                "Query",
+                "Transaction-control execution is unavailable until Task 16",
+            );
+            self.retain_execution(draft, ExecutionResult::Cancelled);
+            return Vec::new();
+        }
+        self.dispatch_draft(draft)
+    }
+
+    pub(super) fn cancel_execution(&mut self) -> Vec<Command> {
+        let Some(Overlay::ExecutionConfirm { draft, .. }) = self.overlay.take() else {
+            return Vec::new();
+        };
+        self.record_confirmation_outcome(
+            &draft,
+            ExecutionResult::Cancelled,
+            OutputKind::Cancelled,
+            "Query execution cancelled; SQL was not sent to the database",
+        );
+        Vec::new()
+    }
+
+    pub(super) fn record_confirmation_outcome(
+        &mut self,
+        draft: &sql::ExecutionDraft,
+        result: ExecutionResult,
+        kind: OutputKind,
+        message: &str,
+    ) {
+        self.append_console_output(draft.console_id, OutputEntry::plain(kind, message));
+        self.retain_execution(draft.clone(), result);
+    }
+
+    fn validate_draft(&self, draft: &sql::ExecutionDraft) -> Result<(), String> {
+        let Some(tab) = self
+            .tabs
+            .iter()
+            .find(|tab| tab.id() == draft.console_id)
+            .and_then(WorkspaceTab::as_console)
+        else {
+            return Err("Console no longer exists".to_owned());
+        };
+        if tab.generation != draft.query_generation {
+            return Err("Execution draft is stale: query generation changed".to_owned());
+        }
+        if self.active_editor_revision_for(draft.console_id) != draft.document_revision {
+            return Err("Execution draft is stale: document changed".to_owned());
+        }
+        let connection_matches = self.connection.active_identity() == Some(draft.connection)
+            || self.sessions.get(&draft.target).is_some_and(|session| {
+                session.identity == draft.connection
+                    && session.status == crate::model::session::SessionStatus::Connected
+            });
+        if !connection_matches {
+            return Err("Execution draft is stale: connection changed".to_owned());
+        }
+        if self.connection.active_identity() == Some(draft.connection)
+            && self.connection.target.as_ref() != Some(&draft.target)
+        {
+            return Err("Execution draft is stale: active target changed".to_owned());
+        }
+        if tab.execution_target.as_ref() != Some(&draft.target) {
+            return Err("Execution draft is stale: console target changed".to_owned());
+        }
+        if tab.transaction_generation != draft.transaction_generation
+            || tab.transaction_mode != draft.transaction_mode
+            || tab.transaction_state != draft.transaction_state
+        {
+            return Err("Execution draft is stale: transaction state changed".to_owned());
+        }
+        if tab.query_running() {
+            return Err("A query is already running in this console".to_owned());
+        }
+        Ok(())
+    }
+
+    fn notify_target_mismatch(&mut self, target: &ExecutionTarget) {
+        let active = self
+            .connection
+            .target
+            .as_ref()
+            .map(format_execution_target)
+            .unwrap_or_else(|| "none".to_owned());
+        self.notify_warning(
+            "Query",
+            format!(
+                "SQL was not executed: console target {} does not match active connection {}. Use Space d to reconnect the console target, then run SQL again.",
+                format_execution_target(target),
+                active
+            ),
+        );
+    }
+
+    fn dispatch_draft(&mut self, draft: sql::ExecutionDraft) -> Vec<Command> {
+        if let Err(message) = self.validate_draft(&draft) {
+            self.notify_error("Query", &message);
+            return Vec::new();
+        }
+        if let Some(profile) = self.profiles.iter().find(|profile| {
+            profile.id == draft.target.profile_id && profile.kind == DatabaseKind::BigQuery
+        }) && let Err(error) =
+            crate::db::bigquery::authorize_statement(&draft.sql, profile.read_only)
+        {
+            self.notify_warning("BigQuery", error.message);
+            return Vec::new();
+        }
+        let native_rest = self
+            .profiles
+            .iter()
+            .any(|profile| profile.id == draft.target.profile_id && profile.kind.is_search_rest());
+        if native_rest {
+            let product = self.search_rest_product(draft.target.profile_id);
+            let request = match crate::db::elasticsearch::ElasticsearchRequest::parse(&draft.sql) {
+                Ok(request) => request,
+                Err(error) => {
+                    self.notify_error(product, error.message);
+                    return Vec::new();
+                }
+            };
+            if !request.is_read_only()
+                && self
+                    .profiles
+                    .iter()
+                    .any(|profile| profile.id == draft.target.profile_id && profile.read_only)
+            {
+                self.notify_warning(
+                    product,
+                    "This connection is read-only; the REST request was not sent",
+                );
+                return Vec::new();
+            }
+        }
+        let tab = self
+            .tabs
+            .iter_mut()
+            .find(|tab| tab.id() == draft.console_id);
+        let Some(tab) = tab.and_then(WorkspaceTab::as_console_mut) else {
+            return Vec::new();
+        };
+        let console_id = tab.id;
+        tab.execution_connection = Some(draft.connection);
+        if draft.transaction_mode == TransactionMode::Manual {
+            let connection = draft.connection;
+            let target = draft.target.clone();
+            let tab_id = draft.console_id;
+            let page = crate::model::pagination::PageRequest::first(tab.pagination.page_size);
+            let sql = sql::build_paginated_query(&draft.sql, draft.dialect, page)
+                .map(|query| query.page_sql)
+                .unwrap_or_else(|_| draft.sql.clone());
+            let mode_state = tab.transaction_state;
+            if mode_state == TransactionState::Idle || mode_state == TransactionState::Active {
+                let mut snapshot = tab_snapshot(tab);
+                if mode_state == TransactionState::Idle {
+                    snapshot = match transaction::transition(snapshot, TransactionEvent::Start) {
+                        Ok(snapshot) => snapshot,
+                        Err(_) => return Vec::new(),
+                    };
+                }
+                tab.generation += 1;
+                let query_generation = tab.generation;
+                apply_transaction_snapshot(tab, snapshot);
+                Self::reset_sql_filter_for_base_execution(tab);
+                tab.query_status = QueryStatus::Running;
+                tab.last_execution = Some(LastExecution {
+                    draft,
+                    result: ExecutionResult::Dispatched,
+                });
+                return vec![Command::ManualExecute {
+                    connection,
+                    target,
+                    tab_id,
+                    console_id,
+                    query_generation,
+                    transaction_generation: tab.transaction_generation,
+                    sql,
+                }];
+            }
+            return Vec::new();
+        }
+        tab.generation += 1;
+        let generation = tab.generation;
+        Self::reset_sql_filter_for_base_execution(tab);
+        tab.query_status = QueryStatus::Running;
+        tab.last_execution = Some(LastExecution {
+            draft: draft.clone(),
+            result: ExecutionResult::Dispatched,
+        });
+        if !native_rest && sql::derived_query_capable(&draft.sql, draft.dialect) {
+            vec![Command::RunQueryPage {
+                connection: draft.connection,
+                target: draft.target,
+                tab_id: draft.console_id,
+                generation,
+                console_id: draft.console_id,
+                source_sql: draft.sql,
+                dialect: draft.dialect,
+                page: crate::model::pagination::PageRequest::first(
+                    crate::model::pagination::PageSize::default(),
+                ),
+            }]
+        } else {
+            vec![Command::RunQuery {
+                connection: draft.connection,
+                target: draft.target,
+                tab_id: draft.console_id,
+                generation,
+                console_id: draft.console_id,
+                sql: draft.sql,
+            }]
+        }
+    }
+
+    pub(super) fn result_page(&mut self, action: Action) -> Vec<Command> {
+        let Some(WorkspaceTab::Sql(tab)) = self.tabs.get(self.active_tab) else {
+            return Vec::new();
+        };
+        if tab.query_status == QueryStatus::Running {
+            return Vec::new();
+        }
+        if let Some(derived) = tab.derived.as_ref() {
+            if derived.running || derived.outcome.is_none() {
+                return Vec::new();
+            }
+            let page = match action {
+                Action::ResultFirstPage => derived.pagination.first_request(),
+                Action::ResultPreviousPage => {
+                    derived.short_page_offsets.previous(derived.pagination)
+                }
+                Action::ResultNextPage => derived.pagination.next_request(),
+                Action::ResultLastPage => derived.pagination.last_request(),
+                Action::SetResultPageSize(size) => {
+                    Some(crate::model::pagination::PageRequest::first(size))
+                }
+                _ => None,
+            };
+            let Some(page) = page else {
+                return Vec::new();
+            };
+            let Some(target) = tab.execution_target.clone() else {
+                return Vec::new();
+            };
+            let Some(connection) = self.database_command_identity() else {
+                return Vec::new();
+            };
+            let tab_id = tab.id;
+            let source_generation = tab.generation;
+            let source_sql = derived.source.draft.sql.clone();
+            let dialect = derived.source.draft.dialect;
+            let where_clause = derived.query.where_clause.clone().unwrap_or_default();
+            let order_by_clause = derived.query.order_by_clause.clone().unwrap_or_default();
+            let tab = self.active_console_mut();
+            let derived_generation = tab.next_derived_generation();
+            let derived = tab.derived.as_mut().unwrap();
+            derived.generation = derived_generation;
+            derived.running = true;
+            return vec![Command::RunDerivedQueryPage {
+                connection,
+                target,
+                tab_id,
+                console_id: tab_id,
+                source_generation,
+                derived_generation,
+                source_sql,
+                where_clause,
+                order_by_clause,
+                dialect,
+                page,
+            }];
+        }
+        let Some(last) = tab.last_execution.as_ref() else {
+            return Vec::new();
+        };
+        if tab.transaction_mode == TransactionMode::Manual
+            && tab.transaction_state == TransactionState::Active
+        {
+            let page = match action {
+                Action::ResultFirstPage => tab.pagination.first_request(),
+                Action::ResultPreviousPage => tab.short_page_offsets.previous(tab.pagination),
+                Action::ResultNextPage => tab.pagination.next_request(),
+                Action::ResultLastPage => tab.pagination.last_request(),
+                Action::SetResultPageSize(size) => {
+                    Some(crate::model::pagination::PageRequest::first(size))
+                }
+                _ => None,
+            };
+            let Some(page) = page else {
+                return Vec::new();
+            };
+            let Ok(query) = sql::build_paginated_query(&last.draft.sql, last.draft.dialect, page)
+            else {
+                return Vec::new();
+            };
+            let Some(target) = tab.execution_target.clone() else {
+                return Vec::new();
+            };
+            let Some(connection) = self.database_command_identity() else {
+                return Vec::new();
+            };
+            let tab_id = tab.id;
+            let query_generation = tab.generation.saturating_add(1);
+            let transaction_generation = tab.transaction_generation;
+            let source_sql = last.draft.sql.clone();
+            let dialect = last.draft.dialect;
+            let tab = self.active_console_mut();
+            tab.generation = query_generation;
+            tab.query_status = QueryStatus::Running;
+            return vec![Command::ManualExecutePage {
+                connection,
+                target,
+                tab_id,
+                console_id: tab.id,
+                query_generation,
+                transaction_generation,
+                source_sql,
+                dialect,
+                count_sql: query.count_sql,
+                page,
+            }];
+        }
+        if last.result != ExecutionResult::Succeeded || tab.query_status == QueryStatus::Running {
+            return Vec::new();
+        }
+        let page = match action {
+            Action::ResultFirstPage => tab.pagination.first_request(),
+            Action::ResultPreviousPage => tab.short_page_offsets.previous(tab.pagination),
+            Action::ResultNextPage => tab.pagination.next_request(),
+            Action::ResultLastPage => tab.pagination.last_request(),
+            Action::SetResultPageSize(size) => {
+                Some(crate::model::pagination::PageRequest::first(size))
+            }
+            _ => None,
+        };
+        let Some(page) = page else {
+            return Vec::new();
+        };
+        let Some(target) = tab.execution_target.clone() else {
+            return Vec::new();
+        };
+        let Some(connection) = self.database_command_identity() else {
+            return Vec::new();
+        };
+        let tab_id = tab.id;
+        let generation = tab.generation.saturating_add(1);
+        let source_sql = last.draft.sql.clone();
+        let dialect = last.draft.dialect;
+        let Some(tab) = self
+            .tabs
+            .get_mut(self.active_tab)
+            .and_then(WorkspaceTab::as_console_mut)
+        else {
+            return Vec::new();
+        };
+        tab.generation = generation;
+        tab.query_status = QueryStatus::Running;
+        vec![Command::RunQueryPage {
+            connection,
+            target,
+            tab_id,
+            generation,
+            console_id: tab_id,
+            source_sql,
+            dialect,
+            page,
+        }]
+    }
+
+    fn reset_sql_filter_for_base_execution(tab: &mut ConsoleTab) {
+        tab.query.where_input.set("");
+        tab.query.order_by_input.set("");
+        tab.query.submitted = DataQueryOptions::default();
+        tab.query.focus = None;
+        tab.query.error = None;
+        tab.query.capability = DataQueryCapability::AwaitingResult;
+        tab.query.completion = None;
+        tab.derived = None;
+        tab.pagination = crate::model::pagination::ResultPagination::from_page(
+            crate::model::pagination::PageRequest::first(tab.pagination.page_size),
+            0,
+        );
+        tab.pagination.total = crate::model::pagination::TotalRows::LowerBound(0);
+        tab.grid.selected_row = 0;
+        tab.grid.row_offset = 0;
+    }
+
+    fn retain_execution(&mut self, draft: sql::ExecutionDraft, result: ExecutionResult) {
+        if let Some(tab) = self
+            .tabs
+            .iter_mut()
+            .find(|tab| tab.id() == draft.console_id)
+            .and_then(WorkspaceTab::as_console_mut)
+        {
+            tab.last_execution = Some(LastExecution { draft, result });
+        }
+    }
+
+    fn active_editor_revision_for(&self, id: Uuid) -> u64 {
+        self.editor.revision(id).unwrap_or_default()
+    }
+
+    pub(super) fn finish_query(
+        &mut self,
+        tab_id: Uuid,
+        generation: u64,
+        outcome: crate::db::query::QueryOutcome,
+        _manual: bool,
+    ) {
+        let Some(tab) = self
+            .tabs
+            .iter_mut()
+            .find(|tab| tab.id() == tab_id)
+            .and_then(WorkspaceTab::as_console_mut)
+        else {
+            return;
+        };
+        let rows = outcome.stats.row_count;
+        let total_ms = outcome.stats.total().as_millis();
+        let response_failed = outcome.stats.response_error.is_some();
+        let (is_query, execution_log) = tab
+            .last_execution
+            .as_ref()
+            .filter(|last| last.draft.query_generation + 1 == generation)
+            .map(|last| {
+                (
+                    last.draft.statement_count == 1
+                        && last.draft.risks.len() == 1
+                        && last.draft.risks[0] == sql::SqlRisk::ReadOnly,
+                    format_execution_log(last, &outcome),
+                )
+            })
+            .unwrap_or((true, None));
+        if let Some(last) = tab.last_execution.as_mut()
+            && last.draft.query_generation + 1 == generation
+        {
+            last.result = if response_failed {
+                ExecutionResult::Failed
+            } else {
+                ExecutionResult::Succeeded
+            };
+        }
+        tab.query_status = if response_failed {
+            QueryStatus::Failed
+        } else {
+            QueryStatus::Idle
+        };
+        if let Some((context, summary)) = execution_log {
+            append_console_output_to_editor(&mut self.editor, tab, context);
+            append_console_output_to_editor(&mut self.editor, tab, summary);
+        } else {
+            append_console_output_to_editor(
+                &mut self.editor,
+                tab,
+                OutputEntry::plain(
+                    if response_failed {
+                        OutputKind::Error
+                    } else {
+                        OutputKind::Success
+                    },
+                    outcome
+                        .stats
+                        .response_error
+                        .clone()
+                        .unwrap_or_else(|| format!("{rows} row(s) retrieved in {total_ms} ms")),
+                ),
+            );
+        }
+        tab.outcome = Some(outcome);
+        tab.result_view = if is_query && !response_failed {
+            ResultView::Data
+        } else {
+            ResultView::Output
+        };
+        tab.query.capability = match tab.last_execution.as_ref() {
+            Some(last)
+                if last.result == ExecutionResult::Succeeded
+                    && sql::derived_query_capable(&last.draft.sql, last.draft.dialect) =>
+            {
+                DataQueryCapability::Sql
+            }
+            Some(last) if last.result == ExecutionResult::Succeeded => {
+                DataQueryCapability::Unavailable(
+                    "Filtering requires one read-only SELECT query".into(),
+                )
+            }
+            _ => unavailable_sql_filter_after_unsuccessful_execution(),
+        };
+    }
+
+    pub(super) fn cancel_active_query(&mut self) -> Vec<Command> {
+        let Some(tab) = self.active_console_opt() else {
+            return Vec::new();
+        };
+        let tab_id = tab.id;
+        if tab.query_status != QueryStatus::Running {
+            let Some(derived) = tab.derived.as_ref().filter(|query| query.running) else {
+                return Vec::new();
+            };
+            let generation = derived.generation;
+            let has_page = derived.outcome.is_some();
+            let tab = self.active_console_mut();
+            if has_page {
+                tab.derived.as_mut().unwrap().running = false;
+            } else {
+                tab.derived = None;
+                tab.query.submitted = DataQueryOptions::default();
+            }
+            self.append_console_output(
+                tab_id,
+                OutputEntry::plain(OutputKind::Cancelled, "Result query cancellation requested"),
+            );
+            return vec![Command::CancelQuery { tab_id, generation }];
+        }
+        let active_connection = self.connection.active_identity();
+        if tab.transaction_mode == TransactionMode::Manual
+            && tab.transaction_state == TransactionState::Active
+        {
+            let intent = transaction::CancellationIntent {
+                console_id: tab.id,
+                query_generation: tab.generation,
+                transaction_generation: tab.transaction_generation,
+                connection: active_connection.unwrap_or(ConnectionIdentity {
+                    profile_id: Uuid::nil(),
+                    generation: 0,
+                }),
+            };
+            self.overlay = Some(Overlay::ManualCancelConfirm {
+                intent,
+                focus: ManualCancelFocus::KeepRunning,
+            });
+            return Vec::new();
+        }
+        let tab = self.active_console_mut();
+        let generation = tab.generation;
+        tab.query_status = QueryStatus::Cancelled;
+        tab.query.capability = unavailable_sql_filter_after_unsuccessful_execution();
+        if let Some(last) = tab.last_execution.as_mut() {
+            last.result = ExecutionResult::Cancelled;
+        }
+        self.append_console_output(
+            tab_id,
+            OutputEntry::plain(OutputKind::Cancelled, "Query cancellation requested"),
+        );
+        vec![Command::CancelQuery { tab_id, generation }]
+    }
+
+    pub(super) fn finish_derived_query(
+        &mut self,
+        tab_id: Uuid,
+        source_generation: u64,
+        derived_generation: u64,
+        connection: ConnectionIdentity,
+        target: ExecutionTarget,
+        result: Result<
+            (
+                crate::db::query::QueryOutcome,
+                Option<crate::model::pagination::ResultPagination>,
+            ),
+            String,
+        >,
+    ) -> Vec<Command> {
+        let Some(tab) = self
+            .tabs
+            .iter_mut()
+            .find(|tab| tab.id() == tab_id)
+            .and_then(WorkspaceTab::as_console_mut)
+        else {
+            return Vec::new();
+        };
+        // Success, failure and paged responses share the same ownership check.
+        // Cancellation invalidates running before a late response can arrive.
+        if tab.generation != source_generation
+            || self
+                .sessions
+                .get(&target)
+                .is_none_or(|session| session.identity != connection)
+            || tab.execution_target.as_ref() != Some(&target)
+        {
+            return Vec::new();
+        }
+        let Some(derived) = tab
+            .derived
+            .as_mut()
+            .filter(|derived| derived.running && derived.generation == derived_generation)
+        else {
+            return Vec::new();
+        };
+        derived.running = false;
+        match result {
+            Ok((outcome, pagination)) => {
+                derived.error = None;
+                derived.outcome = Some(outcome);
+                if let Some(mut page) = pagination {
+                    derived.short_page_offsets.record(page);
+                    page.retain_known_total(derived.pagination.total);
+                    derived.pagination = page;
+                    tab.grid.selected_row = 0;
+                    tab.grid.row_offset = 0;
+                }
+                tab.query.error = None;
+                tab.result_view = ResultView::Data;
+            }
+            Err(message) => {
+                let message = crate::security::sanitize_terminal_text(&message);
+                derived.error = Some(message.clone());
+                tab.query.error = Some(message);
+            }
+        }
+        Vec::new()
+    }
+}

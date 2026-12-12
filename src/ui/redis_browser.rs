@@ -342,8 +342,7 @@ pub fn render(
             ui,
             None,
             ui.activity_icons,
-            None,
-            false,
+            super::data_grid::Header::Plain,
         );
         let status_area = Rect::new(
             grid_area.x,

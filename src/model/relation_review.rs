@@ -1,6 +1,6 @@
 use crate::db::catalog::QualifiedName;
 use crate::db::value::CellValue;
-use crate::model::relation_edit::{EditableRowState, RelationEditSession};
+use crate::model::relation_edit::{EditableRowState, RelationEditSession, RowValues};
 use crate::profile::DatabaseKind;
 
 /// Builds a safe, read-only review representation from the local edit session.
@@ -163,11 +163,16 @@ pub fn summary(session: &RelationEditSession) -> (usize, usize, usize, usize) {
 
 #[cfg(test)]
 fn predicate(values: &[CellValue], columns: &[String], primary_key_columns: &[String]) -> String {
-    predicate_for_kind(values, columns, primary_key_columns, None)
+    predicate_for_kind(
+        &RowValues::from(values.to_vec()),
+        columns,
+        primary_key_columns,
+        None,
+    )
 }
 
 fn predicate_for_kind(
-    values: &[CellValue],
+    values: &RowValues,
     columns: &[String],
     primary_key_columns: &[String],
     kind: Option<DatabaseKind>,

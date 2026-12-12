@@ -21,15 +21,28 @@ Run the deterministic tests for rendering, persistence, paging and completion wi
 ```bash
 cargo test --test performance_regression --test explorer_performance --test catalog_reducer
 cargo test --test sqlite_adapter relation_preview_
-cargo test --test relation_tabs byte_limited_read_only_preview
+cargo test --test relation_tabs -- byte_limited_read_only_preview editable_preview forward_preview
 cargo test --test lsp_service --test redis_browser_tabs
-cargo test --lib -- single_cell_history sql_snapshot_reuses base_index_is_reused
+cargo test --lib -- single_cell_history sql_snapshot_reuses base_index_is_reused review_snapshot_tracks record_snapshot_borrows
+cargo test --lib -- runtime::tui ui::query_plan db::preview_seek
 ```
 
-Use the ignored workload to time the render loop in release mode.
+The database CI job also runs the following correctness checks against isolated
+PostgreSQL and MySQL instances. Set `LAZYDB_TEST_POSTGRES_URL` and
+`LAZYDB_TEST_MYSQL_URL` to disposable databases. The paging tests create and
+drop tables. The PostgreSQL test needs a direct password-authenticated connection.
+
+```bash
+cargo test --locked --lib -- --ignored --test-threads=1 consecutive_integer_key_pages mcp_reuses_clean_postgres_sessions
+```
+
+Use the ignored workloads to time the render loop or compare MCP service
+latency with and without pooling. The second command needs the PostgreSQL
+fixture described above.
 
 ```bash
 cargo test --release --test performance_regression performance_baseline -- --ignored --nocapture --test-threads=1
+cargo test --locked --lib mcp_postgres_query_latency -- --ignored --nocapture --test-threads=1
 ```
 
 Record the commit, toolchain, OS, CPU, and build profile beside any result.
@@ -38,10 +51,18 @@ and edit history. Compare elapsed time separately under controlled conditions.
 
 ## Memory and rendering
 
-- A cell edit moves the previous value into its undo entry. Row insertions and
-  deletions retain the affected rows or state changes. Local undo retains all
-  edits until the existing history reset points. Large edited values and
-  transaction snapshots still have their own memory cost.
+- The grid, editor and transaction snapshot share preview cells. Only edited
+  cells need overrides. Undo swaps the prior override back into the row. A
+  commit may change the baseline for dirty tracking while retaining the same
+  immutable preview. Snapshots still allocate row bookkeeping, and copying a
+  row for pasting or retaining many distinct edits can consume memory.
+- Transaction confirmation checks row revisions, row state and session state.
+  The review fingerprint stays fixed in size as text or binary cells grow.
+- SQL and relation record views borrow the selected row. The grid stops
+  measuring a column once its maximum automatic width is reached.
+- The TUI processes at most 32 queued events per batch. It checks a 2 ms
+  budget before fetching the next event. A single slow handler can exceed
+  that time. Successful save acknowledgements alone need no redraw.
 - Workspace persistence borrows tabs when projecting the saved state. Query
   results stay in the workspace. The save coordinator coalesces revisions,
   flushes before quit and serializes cross-process merges under the workspace lock.
@@ -72,6 +93,20 @@ requires an explicit sort on a single rowid alias in an unfiltered main-schema
 table, the same physical connection and unchanged data and schema versions.
 The key is bound as a parameter. Other sorts, filters, jumps and last-page
 counts retain LIMIT/OFFSET semantics. A connection holds one continuation.
+
+PostgreSQL and MySQL can seek after the last visible key on Next. This
+requires an unfiltered table, an explicit order on a single integer primary
+key and an unchanged preview from the same session and scope. Descending
+order reverses the comparison. The adapter rechecks the index, projection
+and source. Edits, jumps, previous-page requests and unsupported sorts keep
+offset paging. Separate requests do not share a database snapshot, so
+concurrent inserts, deletes and key changes can affect navigation.
+
+For a repeatable comparison, populate a disposable table with 200,000
+sequential primary keys. Compare the index scan rows for a 101-row query
+ordered by the key with an offset of 180,000 and with a lower bound at the
+last displayed key. Record server execution separately from metadata,
+transport and UI time.
 
 ## Metadata and completion
 

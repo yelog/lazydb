@@ -5651,13 +5651,23 @@ fn clearing_notification_history_keeps_empty_history_reopenable() {
 fn ctrl_c_cancels_running_sql_before_global_quit() {
     let mut keymap = Keymap::default();
     let mut app = App::new(Vec::new());
-    app.active_console_mut().query_status = lazydb::model::workspace::QueryStatus::Running;
-    for focus in [Focus::Editor, Focus::Results, Focus::Explorer] {
-        app.focus = focus;
-        assert_eq!(keymap.map(ctrl('c'), &app), Some(Action::CancelActiveQuery));
+    use crossterm::event::KeyEventState;
+    for state in [
+        KeyEventState::NONE,
+        KeyEventState::NUM_LOCK,
+        KeyEventState::CAPS_LOCK,
+        KeyEventState::CAPS_LOCK | KeyEventState::NUM_LOCK,
+    ] {
+        let mut event = ctrl('c');
+        event.state = state;
+        app.active_console_mut().query_status = lazydb::model::workspace::QueryStatus::Running;
+        for focus in [Focus::Editor, Focus::Results, Focus::Explorer] {
+            app.focus = focus;
+            assert_eq!(keymap.map(event, &app), Some(Action::CancelActiveQuery));
+        }
+        app.active_console_mut().query_status = lazydb::model::workspace::QueryStatus::Idle;
+        assert_eq!(keymap.map(event, &app), Some(Action::Quit));
     }
-    app.active_console_mut().query_status = lazydb::model::workspace::QueryStatus::Idle;
-    assert_eq!(keymap.map(ctrl('c'), &app), Some(Action::Quit));
 }
 
 #[test]

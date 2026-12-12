@@ -941,7 +941,7 @@ fn row_values(app: &App) -> Vec<Vec<CellValue>> {
         .expect("the document grid session exists")
         .rows
         .iter()
-        .map(|row| row.current.clone())
+        .map(|row| row.current.to_vec())
         .collect()
 }
 
@@ -1350,7 +1350,7 @@ fn the_sql_cell_editor_still_opens_and_applies() {
         _ => panic!("activating a sql table must open a relation tab"),
     };
     table.data = RelationLoad::Ready(lazydb::model::relation::OwnedSnapshot {
-        value: RelationPreview {
+        value: std::sync::Arc::new(RelationPreview {
             sql: "select id, name from app.public.users".into(),
             result: QueryOutcome {
                 result_sets: vec![ResultSet {
@@ -1374,7 +1374,7 @@ fn the_sql_cell_editor_still_opens_and_applies() {
                 1,
             ),
             row_versions: None,
-        },
+        }),
         attribution: lazydb::model::relation::SnapshotAttribution {
             connection: ConnectionIdentity {
                 profile_id: _profile_id,
@@ -1539,7 +1539,7 @@ fn sql_relation_app_with(columns: Vec<(&str, &str)>, values: Vec<CellValue>) -> 
         _ => panic!("activating a sql table must open a relation tab"),
     };
     table.data = RelationLoad::Ready(lazydb::model::relation::OwnedSnapshot {
-        value: RelationPreview {
+        value: std::sync::Arc::new(RelationPreview {
             sql: "select id, payload from app.public.users".into(),
             result: QueryOutcome {
                 result_sets: vec![ResultSet {
@@ -1560,7 +1560,7 @@ fn sql_relation_app_with(columns: Vec<(&str, &str)>, values: Vec<CellValue>) -> 
                 1,
             ),
             row_versions: None,
-        },
+        }),
         attribution: lazydb::model::relation::SnapshotAttribution {
             connection: ConnectionIdentity {
                 profile_id,
@@ -3951,7 +3951,7 @@ fn the_sql_keyless_delete_is_still_refused_without_marking_the_row() {
         CellValue::Text("old".into()),
     ]]));
     table.ddl = RelationLoad::Ready(lazydb::model::relation::OwnedSnapshot {
-        value: keyless_sql_ddl(connection, &table_id, scope.clone()),
+        value: std::sync::Arc::new(keyless_sql_ddl(connection, &table_id, scope.clone())),
         attribution: lazydb::model::relation::SnapshotAttribution {
             connection,
             profile_id,
@@ -3993,7 +3993,7 @@ fn the_sql_delete_key_still_marks_the_row_for_a_save() {
         panic!("activating a sql table must open a relation tab");
     };
     table.data = RelationLoad::Ready(lazydb::model::relation::OwnedSnapshot {
-        value: RelationPreview {
+        value: std::sync::Arc::new(RelationPreview {
             sql: "select id, name from app.public.users".into(),
             result: QueryOutcome {
                 result_sets: vec![ResultSet {
@@ -4017,7 +4017,7 @@ fn the_sql_delete_key_still_marks_the_row_for_a_save() {
                 1,
             ),
             row_versions: None,
-        },
+        }),
         attribution: lazydb::model::relation::SnapshotAttribution {
             connection: ConnectionIdentity {
                 profile_id,
@@ -4136,6 +4136,10 @@ fn a_background_document_delete_reloads_before_editing_a_remaining_row() {
 #[test]
 fn a_document_delete_from_ddl_invalidates_the_data_snapshot() {
     let (mut app, _) = mongo_app_with_page(bike_documents());
+    let RelationLoad::Ready(snapshot) = &active_relation_tab(&app).data else {
+        unreachable!()
+    };
+    let previous = std::sync::Arc::downgrade(&snapshot.value);
     press_delete(&mut app, 0);
     app.update(Action::SetRelationView(RelationView::Ddl));
     let delete = one_documents_delete_command(&app.update(Action::RelationCommit));
@@ -4151,6 +4155,10 @@ fn a_document_delete_from_ddl_invalidates_the_data_snapshot() {
     ));
     assert!(active_relation_tab(&app).mongodb_documents.is_none());
 
+    assert!(
+        previous.upgrade().is_none(),
+        "the old page is still retained"
+    );
     let commands = app.update(Action::SetRelationView(RelationView::Data));
     let reload = mongo_preview_request(&commands);
     let remaining = bike_documents()[1..].to_vec();

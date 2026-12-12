@@ -517,6 +517,143 @@ fn connected_relation_app() -> lazydb::app::App {
     app
 }
 
+fn sorted_preview() -> lazydb::app::App {
+    use lazydb::model::pagination::{ResultPagination, TotalRows};
+    let mut app = connected_relation_app();
+    app.profiles[0].kind = lazydb::profile::DatabaseKind::Postgres;
+    let WorkspaceTab::Relation(tab) = &mut app.tabs[1] else {
+        unreachable!()
+    };
+    tab.query.submitted.order_by_clause = Some("\"id\" ASC".into());
+    let commands = app.update(Action::RefreshActiveRelation);
+    let [Command::LoadRelationPreview(request)] = commands.as_slice() else {
+        panic!("expected initial preview");
+    };
+    let request = request.clone();
+    let preview = lazydb::db::RelationPreview {
+        sql: format!(
+            "SELECT * FROM users ORDER BY \"id\" ASC LIMIT {} OFFSET 0",
+            request.page.size.lookahead_limit()
+        ),
+        result: QueryOutcome {
+            result_sets: vec![ResultSet {
+                columns: vec![
+                    ColumnMeta {
+                        name: "id".into(),
+                        type_name: "int".into(),
+                    },
+                    ColumnMeta {
+                        name: "data".into(),
+                        type_name: "bytea".into(),
+                    },
+                ],
+                rows: vec![vec![
+                    CellValue::Integer(123),
+                    CellValue::Bytes(vec![0; 65536]),
+                ]],
+                affected_rows: 0,
+            }],
+            stats: QueryStats::new(Default::default(), Default::default(), 1),
+        },
+        pagination: ResultPagination {
+            page_size: request.page.size,
+            offset: 0,
+            visible_rows: 1,
+            has_next: true,
+            total: TotalRows::LowerBound(2),
+        },
+        row_versions: Some(vec![lazydb::db::mutation::RowVersion::PostgresXmin(7)]),
+    };
+    app.update(Action::RelationSucceeded {
+        request,
+        snapshot: Box::new(lazydb::model::relation::RelationSnapshot::Preview(preview)),
+    });
+    app
+}
+
+#[test]
+fn forward_preview_only_seeks_on_the_same_connection_and_sort() {
+    let mut app = sorted_preview();
+    assert!(matches!(app.update(Action::RelationNextPage).as_slice(),
+        [Command::LoadRelationPreviewAfter(request, _)] if request.page.offset == 1));
+
+    let mut app = sorted_preview();
+    let WorkspaceTab::Relation(tab) = &mut app.tabs[1] else {
+        unreachable!()
+    };
+    let edit = tab.edit.as_mut().unwrap();
+    assert!(edit.update_cell(0, 0, CellValue::Integer(456)));
+    edit.commit_changes();
+    assert!(matches!(app.update(Action::RelationNextPage).as_slice(),
+        [Command::LoadRelationPreview(request)] if request.page.offset == 1));
+
+    let mut app = sorted_preview();
+    app.connection.generation += 1;
+    assert!(matches!(app.update(Action::RelationNextPage).as_slice(),
+        [Command::LoadRelationPreview(request)] if request.page.offset == 1));
+
+    let mut app = sorted_preview();
+    let WorkspaceTab::Relation(tab) = &mut app.tabs[1] else {
+        unreachable!()
+    };
+    tab.query.submitted.order_by_clause = Some("\"id\" DESC".into());
+    assert!(matches!(app.update(Action::RelationNextPage).as_slice(),
+        [Command::LoadRelationPreview(request)] if request.page.offset == 1));
+
+    let mut app = sorted_preview();
+    assert!(
+        matches!(app.update(Action::RefreshActiveRelation).as_slice(),
+        [Command::LoadRelationPreview(request)] if request.page.offset == 0)
+    );
+}
+
+#[test]
+fn editable_preview_and_transaction_snapshot_share_unchanged_cells() {
+    let mut app = sorted_preview();
+    let WorkspaceTab::Relation(tab) = &mut app.tabs[1] else {
+        unreachable!()
+    };
+    let lazydb::model::relation::RelationLoad::Ready(snapshot) = &tab.data else {
+        panic!("expected ready preview");
+    };
+    let original = &snapshot.value.result.result_sets[0].rows[0];
+    let edit = tab.edit.as_mut().unwrap();
+    assert_eq!(
+        edit.rows[0].version,
+        Some(lazydb::db::mutation::RowVersion::PostgresXmin(7))
+    );
+    assert!(std::ptr::eq(&original[1], &edit.rows[0].original[1]));
+    assert!(edit.update_cell(0, 0, CellValue::Integer(124)));
+    let saved = edit.clone();
+    assert!(std::ptr::eq(
+        &saved.rows[0].current[0],
+        &edit.rows[0].current[0]
+    ));
+    assert!(edit.update_cell(0, 0, CellValue::Integer(125)));
+    assert_eq!(original[0], CellValue::Integer(123));
+    assert_eq!(saved.rows[0].current[0], CellValue::Integer(124));
+    assert_eq!(edit.rows[0].current[0], CellValue::Integer(125));
+    assert!(std::ptr::eq(&original[1], &saved.rows[0].current[1]));
+    assert!(std::ptr::eq(&original[1], &edit.rows[0].current[1]));
+    edit.insert_row(0, vec![CellValue::Null; 2]);
+    assert!(std::ptr::eq(&original[1], &edit.rows[1].current[1]));
+    assert!(edit.undo());
+    assert!(edit.undo());
+    assert!(std::ptr::eq(
+        &saved.rows[0].current[0],
+        &edit.rows[0].current[0]
+    ));
+    edit.commit_changes();
+    assert!(edit.update_cell(0, 0, CellValue::Integer(123)));
+    assert!(edit.has_dirty_rows());
+    assert!(edit.undo());
+    assert!(!edit.has_dirty_rows());
+    assert!(edit.redo());
+    edit.discard_changes();
+    assert_eq!(edit.rows[0].current[0], CellValue::Integer(124));
+    assert!(std::ptr::eq(&original[1], &edit.rows[0].current[1]));
+}
+
 #[test]
 fn byte_limited_read_only_preview_tracks_short_pages_in_both_directions() {
     use lazydb::model::pagination::{ResultPagination, TotalRows};

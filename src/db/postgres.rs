@@ -64,6 +64,7 @@ use super::{
     },
     ddl::{DdlSection, assemble_ddl},
     mutation::{InputValue, MutationResult, RelationMutation, RelationMutationRequest},
+    preview_seek::{Boundary, Key},
     principal::{
         PrincipalCoverage, PrincipalDdl, PrincipalDetails, PrincipalEntry, PrincipalId,
         PrincipalKind, PrincipalMembership, PrincipalMutation, PrincipalMutationPlan,
@@ -288,6 +289,16 @@ pub struct PostgresAdapter {
     catalog_scope: CatalogScope,
     server_version_num: i32,
     _route: ConnectionRoute,
+}
+
+struct VerifiedRelation {
+    database: String,
+    schema: String,
+    name: String,
+    oid: i64,
+    native_kind: &'static str,
+    supports_xmin: bool,
+    seek_column: Option<String>,
 }
 
 struct PgIndexInfo {
@@ -1037,9 +1048,8 @@ impl PostgresAdapter {
         options: &crate::model::relation::RelationPreviewOptions,
         page: crate::model::pagination::PageRequest,
     ) -> Result<crate::db::RelationPreview, DatabaseError> {
-        let mut adapter = self.clone();
-        adapter.catalog_scope = scope.clone();
-        adapter.preview_relation(relation, options, page).await
+        self.preview_page(relation, scope, options, page, None)
+            .await
     }
 
     pub async fn relation_ddl_with_scope(
@@ -5384,8 +5394,10 @@ LIMIT 2001
         request: &CatalogRequest,
         relation: &CatalogId,
     ) -> Result<CatalogPage, DatabaseError> {
-        let (_, _, _, relation_oid, _, _) = self
-            .verify_relation(connection, relation, &request.key.target)
+        let VerifiedRelation {
+            oid: relation_oid, ..
+        } = self
+            .verify_relation(connection, relation, &request.key.target, false)
             .await?;
         let mut entries = self
             .load_relation_children_entries(connection, relation_oid, relation)
@@ -5673,7 +5685,8 @@ LIMIT 2001
         connection: &mut PgConnection,
         relation: &CatalogId,
         target: &CatalogTarget,
-    ) -> Result<(String, String, String, i64, &'static str, bool), DatabaseError> {
+        check_seek_column: bool,
+    ) -> Result<VerifiedRelation, DatabaseError> {
         if relation.profile_id() != self.connection_id || !relation.kind.is_relation() {
             return Err(catalog_target_not_found(target));
         }
@@ -5694,12 +5707,29 @@ LIMIT 2001
         if current != database {
             return Err(catalog_target_not_found(target));
         }
+        // Validate the live index in the same round trip as the relation.
+        // A deferred primary key can admit duplicates within a transaction.
         let relation_info = sqlx::query(
-            "SELECT c.relkind::text AS relkind, c.relispartition, EXISTS(SELECT 1 FROM pg_inherits i WHERE i.inhrelid=c.oid OR i.inhparent=c.oid) AS has_inheritance FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace WHERE c.oid=$1::oid AND n.nspname=$2 AND c.relname=$3",
+            "SELECT c.relkind::text AS relkind, c.relispartition,
+                    EXISTS(SELECT 1 FROM pg_inherits i WHERE i.inhrelid=c.oid OR i.inhparent=c.oid) AS has_inheritance,
+                    CASE WHEN $4 THEN (
+                        SELECT a.attname
+                        FROM pg_index i
+                        JOIN pg_attribute a ON a.attrelid=i.indrelid AND a.attnum=i.indkey[0]
+                        JOIN pg_class idx ON idx.oid=i.indexrelid
+                        JOIN pg_am am ON am.oid=idx.relam
+                        WHERE i.indrelid=c.oid AND i.indisprimary AND i.indisunique AND i.indisvalid
+                          AND i.indimmediate AND i.indisready AND i.indislive
+                          AND i.indnatts=1 AND am.amname='btree'
+                          AND a.atttypid IN ('int8'::regtype, 'int2'::regtype, 'int4'::regtype)
+                    ) END AS seek_column
+             FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
+             WHERE c.oid=$1::oid AND n.nspname=$2 AND c.relname=$3",
         )
         .bind(oid)
         .bind(schema)
         .bind(name)
+        .bind(check_seek_column)
         .fetch_optional(&mut *connection)
         .await
         .map_err(sql_error)?;
@@ -5722,46 +5752,77 @@ LIMIT 2001
         if relation.kind != expected {
             return Err(catalog_target_not_found(target));
         }
-        Ok((
-            current,
-            schema.to_owned(),
-            name.to_owned(),
+        let supports_xmin = native_kind == "r" && !is_partition && !has_inheritance;
+        let seek_column = if supports_xmin {
+            relation_info.try_get("seek_column").map_err(decode_error)?
+        } else {
+            None
+        };
+        Ok(VerifiedRelation {
+            database: current,
+            schema: schema.to_owned(),
+            name: name.to_owned(),
             oid,
-            verified_native_kind,
-            native_kind == "r" && !is_partition && !has_inheritance,
-        ))
+            native_kind: verified_native_kind,
+            supports_xmin,
+            seek_column,
+        })
     }
 
     pub async fn preview_relation(
         &self,
         relation: &CatalogId,
         options: &crate::model::relation::RelationPreviewOptions,
+        page: crate::model::pagination::PageRequest,
+    ) -> Result<crate::db::RelationPreview, DatabaseError> {
+        self.preview_page(relation, &self.catalog_scope, options, page, None)
+            .await
+    }
+
+    pub(super) async fn preview_page(
+        &self,
+        relation: &CatalogId,
+        scope: &CatalogScope,
+        options: &crate::model::relation::RelationPreviewOptions,
         mut page: crate::model::pagination::PageRequest,
+        boundary: Option<&Boundary>,
     ) -> Result<crate::db::RelationPreview, DatabaseError> {
         let mut connection = self.pool.acquire().await.map_err(sql_error)?;
         let target = CatalogTarget::RelationChildren {
             relation: relation.clone(),
         };
-        let (database, schema, name, _, _, supports_xmin) = self
-            .verify_relation(&mut connection, relation, &target)
+        let VerifiedRelation {
+            database,
+            schema,
+            name,
+            supports_xmin,
+            seek_column,
+            ..
+        } = self
+            .verify_relation(&mut connection, relation, &target, boundary.is_some())
             .await?;
-        if !self.catalog_scope.allows_schema(&database, &schema) {
+        if !scope.allows_schema(&database, &schema) {
             return Err(catalog_target_not_found(&target));
         }
         let qualified = format!("{}.{}", quote_identifier(&schema), quote_identifier(&name));
-        let mut business_sql = format!("SELECT * FROM {qualified}");
-        append_preview_options(&mut business_sql, options);
         let mut base_sql = if supports_xmin {
             format!(
                 "SELECT {qualified}.*, {qualified}.xmin::text AS \"__lazydb_row_version\" FROM {qualified}"
             )
         } else {
-            business_sql.clone()
+            format!("SELECT * FROM {qualified}")
         };
-        if supports_xmin {
-            append_preview_options(&mut base_sql, options);
-        }
+        let key = boundary.and_then(|value| {
+            value.apply(
+                &mut base_sql,
+                seek_column.as_deref(),
+                DatabaseKind::Postgres,
+            )
+        });
+        append_preview_options(&mut base_sql, options);
         let total = if page.resolve_total {
+            let mut business_sql = format!("SELECT * FROM {qualified}");
+            append_preview_options(&mut business_sql, options);
             let count_sql = relation_count_sql(&business_sql);
             let count = sqlx::query_scalar::<_, i64>(AssertSqlSafe(count_sql))
                 .fetch_one(&mut *connection)
@@ -5775,11 +5836,10 @@ LIMIT 2001
         } else {
             None
         };
-        let sql = format!(
-            "{base_sql} LIMIT {} OFFSET {}",
-            page.size.lookahead_limit(),
-            page.offset
-        );
+        let mut sql = format!("{base_sql} LIMIT {}", page.size.lookahead_limit());
+        if key.is_none() {
+            sql.push_str(&format!(" OFFSET {}", page.offset));
+        }
         let mut preview = QueryOutcomeAccumulator::for_preview(page);
         let statement = connection
             .prepare(AssertSqlSafe(sql.clone()).into_sql_str())
@@ -5808,7 +5868,11 @@ LIMIT 2001
         }
         preview.prepared_metadata(columns);
         let mut row_versions = supports_xmin.then(Vec::new);
-        let mut rows = statement.query().fetch(&mut *connection);
+        let mut query = statement.query();
+        if let Some(Key::Signed(n)) = key {
+            query = query.bind(n);
+        }
+        let mut rows = query.fetch(&mut *connection);
         while let Some(row) = rows.try_next().await.map_err(sql_error)? {
             if !preview.push_preview_row(|| {
                 let mut values = decode_row(&row);
@@ -5859,8 +5923,16 @@ LIMIT 2001
         let target = CatalogTarget::RelationChildren {
             relation: relation.clone(),
         };
-        let (database, schema, name, relation_oid, native_kind, _) =
-            self.verify_relation(connection, relation, &target).await?;
+        let VerifiedRelation {
+            database,
+            schema,
+            name,
+            oid: relation_oid,
+            native_kind,
+            ..
+        } = self
+            .verify_relation(connection, relation, &target, false)
+            .await?;
         let relation_entry = CatalogEntry::relation(
             relation.clone(),
             CatalogId::new(

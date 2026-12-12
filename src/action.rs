@@ -2073,6 +2073,10 @@ pub enum Command {
     },
     ExecuteCatalogMutation(CatalogMutationPlan),
     LoadRelationPreview(crate::model::relation::RelationRequest),
+    LoadRelationPreviewAfter(
+        crate::model::relation::RelationRequest,
+        crate::db::preview_seek::Boundary,
+    ),
     LoadRelationDdl(crate::model::relation::RelationRequest),
     LoadPrincipals(crate::model::principal::PrincipalListRequest),
     LoadPrincipalDdl(crate::model::principal::PrincipalDdlRequest),

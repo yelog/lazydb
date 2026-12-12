@@ -474,8 +474,7 @@ fn render_processes(
         state,
         None,
         state.activity_icons,
-        None,
-        false,
+        super::data_grid::Header::Plain,
     );
 }
 

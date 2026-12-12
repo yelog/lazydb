@@ -44,6 +44,16 @@ actions and returns commands. It does not access the terminal, filesystem, Tokio
 or SQLx. This makes tabs, focus, editor behavior, and stale-event rejection
 deterministic unit-test targets.
 
+The reducer delegates connection and target ownership to
+[`connections`](../src/app/connections.rs), editor effects to
+[`editor_effects`](../src/app/editor_effects.rs), and query execution and
+response validation to [`console`](../src/app/console.rs). Relation loading,
+editing and transaction review live in [`relations`](../src/app/relations.rs),
+[`relation_edit`](../src/app/relation_edit.rs) and
+[`transactions`](../src/app/transactions.rs). The
+[`persistence`](../src/app/persistence.rs) module projects and restores workspace
+state. The top-level action match remains exhaustive.
+
 The runtime executes commands and emits actions through a Tokio channel.
 `SessionRegistry` is the App-side authority for connection attempts and connected
 sessions, keyed by the complete `ExecutionTarget`. `ConnectionIdentity` scopes
@@ -323,12 +333,22 @@ supports metadata from native schema tables and loads each page inside a
 transaction that is rolled back afterward. SQLite deliberately uses a single
 physical pool connection, and catalog operations do not write database state.
 
-Relation tabs are workspace tabs distinct from SQL consoles. Their Data and DDL
-loads retain owned snapshots attributed to connection identity, profile UUID,
-and catalog scope. Data previews are adapter-owned `SELECT * ... LIMIT 500`
-requests: identifier quoting, preview filters/order, and the hard limit are all
-owned by the concrete adapter. Column metadata is retained when there are zero
-rows.
+Relation tabs retain immutable Data and DDL snapshots attributed to the
+connection identity, profile UUID and catalog scope. The concrete adapter
+owns identifier quoting, preview filters, sorting and limits. Column metadata
+survives an empty result. For a compatible Next request the reducer passes a
+[forward boundary](../src/db/preview_seek.rs) derived from the prior page.
+The adapter validates it against the live table and index before binding the
+last key. It can always fall back to offset paging.
+
+`OwnedSnapshot<T>::value` is an `Arc<T>`. Use `OwnedSnapshot::new` to wrap a
+value. `EditableRow::original` and `current` use
+[`RowValues`](../src/model/relation_edit/row_values.rs). Each row keeps its
+original preview index even when drafts move. Inserts and server replacements
+own their own shared base. Callers can index, use `get`, `iter`, `first`,
+`last` and `len`, or request an independent copy with `to_vec`. Rust callers
+constructing rows can use `EditableRow::new` or convert a vector with `.into()`.
+Use edit-session methods to change values and record undo history.
 
 DDL has the same ownership boundary. `DatabaseConnection` dispatches relation
 DDL to the concrete adapter, which validates the catalog identity, reads the
@@ -381,6 +401,13 @@ its pointer capture in `UiState`, computes an anchored absolute size, and emits
 `SetPaneSize`. The application reducer stores the preference, while
 `AppLayout` remains the single owner of minimum and maximum layout constraints.
 Inactive effects cause no idle redraw.
+
+The [TUI event loop](../src/runtime/tui.rs) drains a bounded batch of ready
+background events before drawing. Input handling and viewport synchronization
+are separate modules. The [text plan renderer](../src/ui/query_plan.rs) decorates
+visible cells of a successful single PostgreSQL `EXPLAIN` result. It checks the
+execution generation and result shape. It sends no statement and preserves
+grid selection, copy values and the original result.
 
 Interactive overlays use the shared dialog primitives in `src/ui/dialog.rs`,
 `src/ui/dialog_footer.rs`, and `src/ui/shortcut_hints.rs`. Context actions stay
@@ -481,5 +508,5 @@ separate follow-up.
   for the currently gated drivers and complex table shapes.
 - Replace complete result collection with bounded row batches and viewport
   storage for very large arbitrary SQL result sets.
-- Add a first-class query-plan/`EXPLAIN` workflow and import/export surfaces
-  without weakening the existing write-safety boundaries.
+- Extend plan visualization beyond PostgreSQL text results and provide explicit
+  plan requests while preserving the existing execution and confirmation rules.

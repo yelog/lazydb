@@ -257,10 +257,18 @@ covers a profile assigned only to another project. `credential_failure` means
 LazyDB could not resolve a password without interaction; Prompt profiles are
 not usable by headless agents.
 
-The MCP process loads profile metadata at startup. Restart the MCP session after
-changing profiles, credentials, or MCP command arguments. OpenCode also loads
-its configuration at startup, so fully quit and restart OpenCode after changing
-the MCP configuration.
+The MCP process loads profile metadata at startup. Restart the session to
+refresh the connection list, discover new profiles or change MCP command
+arguments. OpenCode also loads its configuration at startup.
+
+For PostgreSQL `query` calls, MCP rechecks the selected saved profile, project
+access, SQL policy and credentials on each request. Eligible direct connections
+with explicit identity and password share one pool per service. The pool holds
+up to two connections, with a 30-second idle timeout and a 120-second maximum
+lifetime. Profile or credential changes replace the pool. Successful sessions
+run `DISCARD ALL` before reuse. Failed cleanup retires the connection.
+SSH, custom PostgreSQL options, implicit credentials, CLI queries and writes
+retain their existing connection paths.
 
 ## Automated Setup
 

@@ -6,7 +6,8 @@ use std::{
 use crate::{
     agent::{
         context::{AgentProfileScope, AgentProjectContext, VisibleAgentProfile},
-        selection::{AgentError, SelectedAgentProfile, select_profile},
+        query_pool::QueryPool,
+        selection::{AgentError, AgentErrorCode, SelectedAgentProfile, select_profile},
         types::{AgentConnection, AgentContext, AgentQueryResult, AgentTarget, QueryOutcomeJson},
     },
     connections::DatabaseConnector,
@@ -16,7 +17,7 @@ use crate::{
         credentials::CredentialResolver, local_credentials::LocalCredentialStore, paths::AppPaths,
         profiles::ProfileStore, secrets::NativeSecretStore,
     },
-    profile::ConnectionProfile,
+    profile::{ConnectionProfile, DatabaseKind},
 };
 
 pub const DEFAULT_MAX_ROWS: usize = 500;
@@ -32,6 +33,7 @@ pub struct AgentService {
     pub(super) max_result_bytes: usize,
     data_job_store: Option<DataJobStore>,
     profile_store: Option<ProfileStore>,
+    query_pool: Option<QueryPool>,
 }
 
 impl AgentService {
@@ -97,7 +99,13 @@ impl AgentService {
             max_result_bytes: DEFAULT_MAX_RESULT_BYTES,
             data_job_store: None,
             profile_store: None,
+            query_pool: None,
         }
+    }
+
+    pub(super) fn with_mcp_query_pool(mut self) -> Self {
+        self.query_pool = Some(QueryPool::new());
+        self
     }
 
     pub fn with_connector(mut self, connector: DatabaseConnector) -> Self {
@@ -154,7 +162,15 @@ impl AgentService {
     }
 
     pub async fn shutdown(&self) {
-        let _ = tokio::time::timeout(CONNECTOR_SHUTDOWN_TIMEOUT, self.connector.shutdown()).await;
+        let shutdown = async {
+            let pool = async {
+                if let Some(pool) = &self.query_pool {
+                    pool.shutdown().await;
+                }
+            };
+            tokio::join!(pool, self.connector.shutdown());
+        };
+        let _ = tokio::time::timeout(CONNECTOR_SHUTDOWN_TIMEOUT, shutdown).await;
     }
 
     pub fn visible_profiles(&self) -> Vec<VisibleAgentProfile<'_>> {
@@ -192,42 +208,76 @@ impl AgentService {
         selector: Option<&str>,
         sql: &str,
     ) -> Result<AgentQueryResult, AgentError> {
-        let selected = self.select(selector)?;
+        let original = self.select(selector)?;
+        let current;
+        let selected = if let (Some(pool), Some(store)) = (&self.query_pool, &self.profile_store)
+            && original.profile.kind == DatabaseKind::Postgres
+        {
+            // A running MCP process may outlive a saved access grant. Recheck
+            // visibility and ambiguity without silently picking a new default.
+            current = store.load().map_err(|_| {
+                pool.invalidate();
+                AgentError {
+                    code: AgentErrorCode::NoVisibleConnections,
+                    message: "Cannot reload saved connections for this query.".into(),
+                }
+            })?;
+            let visible = self.project.visible_profiles(&current.profiles);
+            let latest = select_profile(&visible, selector).inspect_err(|_| pool.invalidate())?;
+            if latest.profile.id != original.profile.id {
+                pool.invalidate();
+                return Err(AgentError {
+                    code: AgentErrorCode::ConnectionNotFound,
+                    message: "The selected connection has changed.".into(),
+                });
+            }
+            latest
+        } else {
+            original
+        };
         super::policy::authorize_query(selected.profile, sql).map_err(|error| AgentError {
-            code: super::selection::AgentErrorCode::PolicyDenied,
+            code: AgentErrorCode::PolicyDenied,
             message: format!("query rejected: {error}"),
         })?;
         let password = self
             .credential_resolver
             .resolve_headless(selected.profile)
             .await
-            .map_err(|error| AgentError {
-                code: super::selection::AgentErrorCode::CredentialFailure,
-                message: error.to_string(),
+            .map_err(|error| {
+                if let Some(pool) = &self.query_pool {
+                    pool.invalidate();
+                }
+                AgentError {
+                    code: AgentErrorCode::CredentialFailure,
+                    message: error.to_string(),
+                }
             })?;
-        let connection = self
-            .connector
-            .connect(selected.profile, password.as_ref())
-            .await
-            .map_err(|error| AgentError {
-                code: super::selection::AgentErrorCode::DatabaseFailure,
-                message: error.to_string(),
-            })?;
-        let outcome = connection
-            .execute_with_budget(
-                sql,
-                QueryBudget {
-                    max_rows: self.max_rows,
-                    max_bytes: self.max_result_bytes,
-                },
-            )
-            .await
-            .map_err(|error| AgentError {
-                code: super::selection::AgentErrorCode::DatabaseFailure,
-                message: error.to_string(),
-            });
-        connection.close().await;
-        let outcome = outcome?;
+        let budget = QueryBudget {
+            max_rows: self.max_rows,
+            max_bytes: self.max_result_bytes,
+        };
+        let db_error = |error: crate::db::DatabaseError| AgentError {
+            code: AgentErrorCode::DatabaseFailure,
+            message: error.to_string(),
+        };
+        let outcome = if let (Some(pool), Some(password)) = (&self.query_pool, password.as_ref())
+            && QueryPool::eligible(selected.profile)
+        {
+            pool.query(selected.profile, password, sql, budget).await
+        } else {
+            if let Some(pool) = &self.query_pool {
+                pool.invalidate();
+            }
+            let connection = self
+                .connector
+                .connect(selected.profile, password.as_ref())
+                .await
+                .map_err(db_error)?;
+            let outcome = connection.execute_with_budget(sql, budget).await;
+            connection.close().await;
+            outcome
+        }
+        .map_err(db_error)?;
         let json = QueryOutcomeJson::from(outcome);
         Ok(AgentQueryResult {
             target: AgentTarget {
@@ -381,3 +431,6 @@ fn project_connection(profile: &ConnectionProfile, scope: AgentProfileScope) -> 
         read_only: profile.read_only,
     }
 }
+
+#[cfg(test)]
+mod tests;
