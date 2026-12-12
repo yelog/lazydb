@@ -6,7 +6,7 @@ TLS verification.
 
 Each run creates a fresh Compose project containing:
 
-- an Alpine 3.22 OpenSSH server (`openssh-server=10.0_p1-r11`) and a separate
+- an Alpine 3.22 OpenSSH server (`openssh-server=10.0_p1-r12`) and a separate
   jump service;
 - PostgreSQL 17.6, MySQL 8.4.6, Valkey 8.1.10, an nginx HTTP endpoint, and a
   three-member MongoDB 7.0 `rs0` replica set with TLS and SCRAM-SHA-256 on
