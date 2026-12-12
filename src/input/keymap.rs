@@ -1,6 +1,6 @@
 use std::time::{Duration, Instant};
 
-use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyEventState, KeyModifiers};
 use uuid::Uuid;
 
 use crate::{
@@ -164,7 +164,7 @@ impl Keymap {
 
     pub fn map(&mut self, event: KeyEvent, app: &App) -> Option<Action> {
         self.observe_state(app);
-        let event = normalize_shift_tab(event);
+        let event = normalize_event(event);
         if matches!(event.kind, KeyEventKind::Release) {
             return None;
         }
@@ -5195,7 +5195,14 @@ fn map_text_input_edit(event: KeyEvent) -> Option<TextInputEdit> {
     }
 }
 
-fn normalize_shift_tab(mut event: KeyEvent) -> KeyEvent {
+/// Normalize a terminal key event before any binding lookup.
+///
+/// Terminals that speak the Kitty keyboard protocol report lock keys in
+/// `KeyEventState`. Configured bindings are compared with `KeyEvent` equality,
+/// which includes the state, so a NumLock or CapsLock bit would silently stop
+/// every configured shortcut sent as a `CSI u` sequence.
+fn normalize_event(mut event: KeyEvent) -> KeyEvent {
+    event.state = KeyEventState::empty();
     if matches!(event.code, KeyCode::Tab | KeyCode::BackTab)
         && event.modifiers.contains(KeyModifiers::SHIFT)
     {
@@ -5908,7 +5915,7 @@ mod tests {
             workspace::Overlay,
         },
     };
-    use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+    use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyEventState, KeyModifiers};
 
     fn relation_app(mode: RelationGridMode) -> App {
         let mut app = App::new(Vec::new());
@@ -6512,6 +6519,45 @@ mod tests {
         );
         assert_eq!(keymap.map(key(KeyCode::Char('x')), &app), None);
         assert!(keymap.sequence_state(&app, Instant::now()).is_some());
+    }
+
+    #[test]
+    fn lock_modifier_state_does_not_hide_configured_bindings() {
+        let mut app = App::new(Vec::new());
+        app.focus = Focus::Results;
+        let mut keymap = Keymap::default();
+
+        let locked = |code: KeyCode, modifiers: KeyModifiers, state: KeyEventState| {
+            KeyEvent::new_with_kind_and_state(code, modifiers, KeyEventKind::Press, state)
+        };
+        let num_lock = KeyEventState::NUM_LOCK;
+
+        assert_eq!(
+            keymap.map(
+                locked(KeyCode::Char('c'), KeyModifiers::CONTROL, num_lock),
+                &app
+            ),
+            Some(Action::Quit)
+        );
+
+        assert_eq!(
+            keymap.map(
+                locked(KeyCode::Char('w'), KeyModifiers::CONTROL, num_lock),
+                &app
+            ),
+            None
+        );
+        assert_eq!(
+            keymap.map(
+                locked(
+                    KeyCode::Char('f'),
+                    KeyModifiers::NONE,
+                    KeyEventState::CAPS_LOCK | KeyEventState::NUM_LOCK,
+                ),
+                &app
+            ),
+            Some(Action::TogglePaneMaximized)
+        );
     }
 
     #[test]
