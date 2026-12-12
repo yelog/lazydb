@@ -1,4 +1,5 @@
 use std::collections::{BTreeSet, VecDeque};
+use std::mem;
 
 use mongodb::bson::spec::ElementType;
 use mongodb::bson::{Bson, Document};
@@ -761,43 +762,64 @@ impl EditableRow {
     }
 
     pub fn update_cell(&mut self, column: usize, value: CellValue) -> bool {
-        if matches!(self.state, EditableRowState::Deleted) {
-            return false;
-        }
-        let Some(current) = self.current.get_mut(column) else {
-            return false;
-        };
-        *current = value;
-        if matches!(
-            self.state,
-            EditableRowState::InsertDraft | EditableRowState::Inserted
-        ) {
-            self.supplied_columns.insert(column);
-            return true;
-        }
-        let changed_columns = self
-            .current
-            .iter()
-            .enumerate()
-            .filter_map(|(index, value)| (self.original.get(index) != Some(value)).then_some(index))
-            .collect::<BTreeSet<_>>();
-        self.state = if changed_columns.is_empty() {
-            EditableRowState::Clean
-        } else {
-            EditableRowState::Updated { changed_columns }
-        };
-        true
+        self.edit_cell(column, Some(value)).is_some()
     }
 
     pub fn restore_unprovided(&mut self, column: usize) -> bool {
-        if !matches!(self.state, EditableRowState::InsertDraft) {
-            return false;
+        self.edit_cell(column, None).is_some()
+    }
+
+    /// None omits a draft column. Some(Null) explicitly supplies SQL NULL.
+    fn edit_cell(&mut self, column: usize, value: Option<CellValue>) -> Option<LocalEdit> {
+        let supplied = self.supplied_columns.contains(&column);
+        if matches!(self.state, EditableRowState::Deleted)
+            || (value.is_none()
+                && (!matches!(self.state, EditableRowState::InsertDraft) || !supplied))
+        {
+            return None;
         }
-        if self.current.get(column).is_none() || !self.supplied_columns.remove(&column) {
-            return false;
+        let provide = value.is_some();
+        let previous = mem::replace(
+            self.current.get_mut(column)?,
+            value.unwrap_or(CellValue::Null),
+        );
+        let state = if matches!(
+            self.state,
+            EditableRowState::InsertDraft | EditableRowState::Inserted
+        ) {
+            self.set_supplied(column, provide);
+            self.state.clone()
+        } else {
+            let changed_columns = self
+                .current
+                .iter()
+                .enumerate()
+                .filter_map(|(index, value)| {
+                    (self.original.get(index) != Some(value)).then_some(index)
+                })
+                .collect::<BTreeSet<_>>();
+            let next = if changed_columns.is_empty() {
+                EditableRowState::Clean
+            } else {
+                EditableRowState::Updated { changed_columns }
+            };
+            mem::replace(&mut self.state, next)
+        };
+        Some(LocalEdit::Cell {
+            id: self.id,
+            column,
+            value: previous,
+            state,
+            supplied,
+        })
+    }
+
+    fn set_supplied(&mut self, column: usize, supplied: bool) {
+        if supplied {
+            self.supplied_columns.insert(column);
+        } else {
+            self.supplied_columns.remove(&column);
         }
-        self.current[column] = CellValue::Null;
-        true
     }
 
     pub fn mark_deleted(&mut self) -> bool {
@@ -823,6 +845,65 @@ impl EditableRow {
     }
 }
 
+/// Local edits are reversible by swapping their payload with the live data.
+/// Transaction undo/redo uses separate, server-confirmed mutation requests.
+#[derive(Clone, Debug, PartialEq)]
+enum LocalEdit {
+    Cell {
+        id: EditableRowId,
+        column: usize,
+        value: CellValue,
+        state: EditableRowState,
+        supplied: bool,
+    },
+    Rows(Vec<(usize, RowEdit)>),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+enum RowEdit {
+    State(EditableRowState),
+    /// The draft is owned either by the grid or by history, never by both.
+    Draft(Option<Box<EditableRow>>),
+}
+
+impl LocalEdit {
+    fn swap(&mut self, rows: &mut Vec<EditableRow>) {
+        match self {
+            Self::Cell {
+                id,
+                column,
+                value,
+                state,
+                supplied,
+            } => {
+                let row = rows
+                    .iter_mut()
+                    .find(|row| row.id == *id)
+                    .expect("edited row must exist");
+                mem::swap(&mut row.current[*column], value);
+                mem::swap(&mut row.state, state);
+                let was_supplied = row.supplied_columns.contains(column);
+                row.set_supplied(*column, *supplied);
+                *supplied = was_supplied;
+            }
+            Self::Rows(changes) => {
+                // Deletions run back to front. Reversing the order on each
+                // replay restores the indices even for interleaved drafts.
+                changes.reverse();
+                for (index, change) in changes {
+                    match change {
+                        RowEdit::State(state) => mem::swap(&mut rows[*index].state, state),
+                        RowEdit::Draft(draft) => match draft.take() {
+                            Some(row) => rows.insert(*index, *row),
+                            None => *draft = Some(Box::new(rows.remove(*index))),
+                        },
+                    }
+                }
+            }
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct RelationEditSession {
     pub mode: RelationGridMode,
@@ -831,8 +912,8 @@ pub struct RelationEditSession {
     pub undo_depth: usize,
     pub redo_depth: usize,
     next_row_id: u64,
-    undo: Vec<Vec<EditableRow>>,
-    redo: Vec<Vec<EditableRow>>,
+    undo: Vec<LocalEdit>,
+    redo: Vec<LocalEdit>,
     pub mutation_undo: Vec<RelationMutationHistory>,
     pub mutation_redo: Vec<RelationMutationHistory>,
     pub pending_mutation_history: Option<PendingMutationHistory>,
@@ -890,12 +971,12 @@ impl RelationEditSession {
     }
 
     pub fn insert_row(&mut self, position: usize, values: Vec<CellValue>) -> EditableRowId {
-        self.record_change();
         let id = self.allocate_id();
         let position = position.min(self.rows.len());
         let mut row = EditableRow::new(id, values);
         row.state = EditableRowState::InsertDraft;
         self.rows.insert(position, row);
+        self.record_change(LocalEdit::Rows(vec![(position, RowEdit::Draft(None))]));
         id
     }
 
@@ -908,44 +989,44 @@ impl RelationEditSession {
     }
 
     pub fn update_cell(&mut self, row: usize, column: usize, value: CellValue) -> bool {
-        if self.rows.get(row).is_none() {
-            return false;
-        }
-        self.record_change();
-        self.rows[row].update_cell(column, value)
+        self.edit_cell(row, column, Some(value))
     }
 
     pub fn restore_unprovided(&mut self, row: usize, column: usize) -> bool {
-        let Some(editable_row) = self.rows.get(row) else {
+        self.edit_cell(row, column, None)
+    }
+
+    fn edit_cell(&mut self, row: usize, column: usize, value: Option<CellValue>) -> bool {
+        let Some(change) = self
+            .rows
+            .get_mut(row)
+            .and_then(|row| row.edit_cell(column, value))
+        else {
             return false;
         };
-        if !matches!(editable_row.state, EditableRowState::InsertDraft)
-            || editable_row.current.get(column).is_none()
-            || !editable_row.supplied_columns.contains(&column)
-        {
-            return false;
-        }
-        self.record_change();
-        self.rows[row].restore_unprovided(column)
+        self.record_change(change);
+        true
     }
 
     pub fn delete_rows(&mut self, range: std::ops::RangeInclusive<usize>) -> bool {
-        let mut changed = false;
-        self.record_change();
+        let mut changes = Vec::new();
         for index in range.rev() {
             if let Some(row) = self.rows.get_mut(index) {
-                if matches!(row.state, EditableRowState::InsertDraft) {
-                    self.rows.remove(index);
-                    changed = true;
-                } else {
-                    changed |= row.mark_deleted();
-                }
+                let change = match row.state {
+                    EditableRowState::Deleted => continue,
+                    EditableRowState::InsertDraft => {
+                        RowEdit::Draft(Some(Box::new(self.rows.remove(index))))
+                    }
+                    _ => RowEdit::State(mem::replace(&mut row.state, EditableRowState::Deleted)),
+                };
+                changes.push((index, change));
             }
         }
-        if !changed {
-            self.undo.pop();
+        if changes.is_empty() {
+            return false;
         }
-        changed
+        self.record_change(LocalEdit::Rows(changes));
+        true
     }
 
     pub fn paste_row(&mut self, position: usize) -> bool {
@@ -960,22 +1041,22 @@ impl RelationEditSession {
     }
 
     pub fn undo(&mut self) -> bool {
-        let Some(previous) = self.undo.pop() else {
+        let Some(mut change) = self.undo.pop() else {
             return false;
         };
-        self.redo.push(self.rows.clone());
-        self.rows = previous;
+        change.swap(&mut self.rows);
+        self.redo.push(change);
         self.touch_display_revision();
         self.sync_history_depth();
         true
     }
 
     pub fn redo(&mut self) -> bool {
-        let Some(next) = self.redo.pop() else {
+        let Some(mut change) = self.redo.pop() else {
             return false;
         };
-        self.undo.push(self.rows.clone());
-        self.rows = next;
+        change.swap(&mut self.rows);
+        self.undo.push(change);
         self.touch_display_revision();
         self.sync_history_depth();
         true
@@ -1071,8 +1152,8 @@ impl RelationEditSession {
         true
     }
 
-    fn record_change(&mut self) {
-        self.undo.push(self.rows.clone());
+    fn record_change(&mut self, change: LocalEdit) {
+        self.undo.push(change);
         self.redo.clear();
         self.touch_display_revision();
         self.sync_history_depth();
@@ -1272,6 +1353,132 @@ mod tests {
         assert!(!session.restore_unprovided(1, 0));
         assert_eq!(session.undo_depth, undo_depth);
         assert!(session.rows[1].supplied_columns.is_empty());
+    }
+
+    #[test]
+    fn single_cell_history_moves_the_edited_value_without_copying_other_cells() {
+        let mut session = RelationEditSession::from_rows(vec![
+            vec![
+                CellValue::Text("old".into()),
+                CellValue::Bytes(vec![0; 4096]),
+            ],
+            vec![CellValue::Text("other".into())],
+        ]);
+        let buffers = |session: &RelationEditSession| {
+            let CellValue::Bytes(bytes) = &session.rows[0].current[1] else {
+                unreachable!()
+            };
+            (bytes.as_ptr(), session.rows[1].current.as_ptr())
+        };
+        let unchanged = buffers(&session);
+        let CellValue::Text(text) = &session.rows[0].current[0] else {
+            unreachable!()
+        };
+        let previous = text.as_ptr();
+        assert!(session.update_cell(0, 0, CellValue::Text("new".into())));
+        let [
+            super::LocalEdit::Cell {
+                value: CellValue::Text(text),
+                ..
+            },
+        ] = session.undo.as_slice()
+        else {
+            panic!("single edit must record only its previous cell");
+        };
+        assert_eq!(text.as_ptr(), previous);
+        assert!(session.undo());
+        assert_eq!(buffers(&session), unchanged);
+        assert!(session.redo());
+        assert_eq!(buffers(&session), unchanged);
+    }
+
+    #[test]
+    fn mixed_range_delete_round_trips_drafts_states_and_row_versions() {
+        let mut session = RelationEditSession::from_rows_with_versions(
+            vec![
+                vec![CellValue::Integer(1)],
+                vec![CellValue::Integer(2)],
+                vec![CellValue::Integer(3)],
+            ],
+            Some(vec![
+                RowVersion::PostgresXmin(11),
+                RowVersion::PostgresXmin(22),
+                RowVersion::PostgresXmin(33),
+            ]),
+        )
+        .unwrap();
+        let baseline = session.rows.clone();
+        assert!(session.update_cell(0, 0, CellValue::Integer(4)));
+        assert!(session.delete_rows(1..=1));
+        session.insert_row(1, vec![CellValue::Null]);
+        assert!(session.update_cell(1, 0, CellValue::Null));
+        assert!(session.yank_row(3));
+        assert!(session.paste_row(3));
+        let before_delete = session.rows.clone();
+        assert!(session.delete_rows(0..=4));
+        assert_eq!(session.rows.len(), 3);
+        assert!(
+            session
+                .rows
+                .iter()
+                .all(|row| row.state == EditableRowState::Deleted)
+        );
+        let after_delete = session.rows.clone();
+        let total = session.undo_depth;
+        assert_eq!(total, 6);
+        for _ in 0..2 {
+            assert!(session.undo());
+            assert_eq!(session.rows, before_delete);
+            for _ in 1..total {
+                assert!(session.undo());
+            }
+            assert_eq!(session.rows, baseline);
+            assert!(!session.undo());
+            for _ in 1..total {
+                assert!(session.redo());
+            }
+            assert_eq!(session.rows, before_delete);
+            assert!(session.redo());
+            assert_eq!(session.rows, after_delete);
+            assert!(!session.redo());
+        }
+    }
+
+    #[test]
+    fn invalid_edits_preserve_redo_and_a_new_edit_replaces_it() {
+        let mut session = RelationEditSession::from_rows(vec![vec![CellValue::Integer(1)]; 2]);
+        assert!(session.delete_rows(0..=0));
+        assert!(session.update_cell(1, 0, CellValue::Integer(2)));
+        assert!(session.undo());
+        let before = session.clone();
+        assert!(!session.update_cell(0, 0, CellValue::Null));
+        assert!(!session.update_cell(1, 5, CellValue::Null));
+        assert!(!session.update_cell(5, 0, CellValue::Null));
+        assert!(!session.delete_rows(0..=0));
+        assert!(!session.delete_rows(5..=6));
+        assert!(!session.restore_unprovided(1, 0));
+        assert_eq!(session, before);
+        assert!(session.update_cell(1, 0, CellValue::Integer(3)));
+        assert_eq!((session.undo_depth, session.redo_depth), (2, 0));
+        assert!(!session.redo());
+        assert!(session.undo());
+        assert!(session.undo());
+        assert!(!session.has_dirty_rows());
+    }
+
+    #[test]
+    fn cell_history_distinguishes_an_omitted_draft_value_from_explicit_null() {
+        let mut session = RelationEditSession::default();
+        session.insert_row(0, vec![CellValue::Null]);
+        assert!(session.update_cell(0, 0, CellValue::Null));
+        assert!(session.undo());
+        assert!(session.rows[0].supplied_columns.is_empty());
+        assert!(session.redo());
+        assert!(session.rows[0].supplied_columns.contains(&0));
+        assert!(session.restore_unprovided(0, 0));
+        assert!(session.rows[0].supplied_columns.is_empty());
+        assert!(session.undo());
+        assert!(session.rows[0].supplied_columns.contains(&0));
     }
 
     #[test]

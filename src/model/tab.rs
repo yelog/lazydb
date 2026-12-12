@@ -259,6 +259,7 @@ pub struct ConsoleTab {
     pub semantic_diagnostics: Vec<crate::sql::SqlDiagnostic>,
     pub query: DataQueryState,
     pub derived: Option<DerivedResultState>,
+    derived_request_id: u64,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -314,6 +315,16 @@ pub struct CompletionRequest {
 }
 
 impl ConsoleTab {
+    pub fn query_running(&self) -> bool {
+        self.query_status == QueryStatus::Running
+            || self.derived.as_ref().is_some_and(|derived| derived.running)
+    }
+
+    pub(crate) fn next_derived_generation(&mut self) -> u64 {
+        self.derived_request_id += 1;
+        self.derived_request_id
+    }
+
     pub fn displayed_result_page(&self) -> Option<(&QueryOutcome, ResultPagination)> {
         if let Some(derived) = self.derived.as_ref()
             && let Some(outcome) = derived.outcome.as_ref()
@@ -351,6 +362,8 @@ impl ConsoleTab {
             semantic_diagnostics: Vec::new(),
             query: DataQueryState::default(),
             derived: None,
+            // Runtime keys use (tab, generation) for both base and derived queries.
+            derived_request_id: 1 << 63,
         }
     }
 }

@@ -15,9 +15,19 @@ Crossterm input / DB events
         Runtime
            |
 DatabaseConnection enum
-    |          |          |          |          |          |          |
-   Postgres   MySQL    MariaDB     Oracle   SQL Server  SQLite     Redis/Valkey   ClickHouse
+    |
+    +-- SQL adapters
+    +-- Redis / Valkey
+    +-- MongoDB
+    +-- Elasticsearch / OpenSearch
 ```
+
+The [driver registry](../src/db/descriptor.rs) defines the picker order,
+machine names, display names, categories and CLI driver list together.
+SQL grid writes first require a backend listed by `supports_grid_mutations`.
+The operation-specific checks in `db::mutation` and the live table metadata
+then determine whether insert, update and delete are available. See the
+[operation matrix](database-capabilities.md#relation-data-mutation-matrix).
 
 The monitoring dashboard is a separate workspace tab. Its native read-only
 queries live in the concrete PostgreSQL/MySQL/MariaDB/Redis-compatible/ClickHouse adapters, while the
@@ -43,6 +53,14 @@ selected connection and is not a liveness check for other sessions. Each console
 has its own query generation so a cancelled or old query cannot overwrite a newer
 run.
 
+[Automatic queries](../src/runtime/query.rs) share a cancellation control
+for a request and its optional count. A filtered result has its own generation,
+so cancelling it preserves the source query and ignores late replies. The
+runtime keeps weak handles to the controls. The executing task completes its
+history record even if the driver future was dropped. A cancellation request
+alone leaves the server outcome unknown. Manual transactions retain their
+dedicated worker and rollback confirmation.
+
 The Explorer is a normalized, UUID-keyed tree. Its top-level roots are ordered
 saved or session profiles, and each root carries provenance and connection
 status. `EmptyProfiles` is a real empty-state node, not a popup; its action
@@ -53,6 +71,11 @@ preserves the previous tree as stale where possible. Relation data, DDL, and
 identity-recovery operations also receive the request's immutable scope
 snapshot; adapter connection state is not authoritative after a profile's
 Visible Objects settings change.
+
+[The catalog reducer](../src/app/catalog.rs) applies validated pages to the
+target profile in place. Background refreshes stage entries until the final
+page. Disjoint additions extend the same profile's SQL completion index.
+Scope changes, replacements and reconciliations rebuild from the live tree.
 
 Explorer search has two projections. `/` is a synchronous find over a snapshot of
 the normal `visible()` projection, so collapsed descendants and unloaded pages are

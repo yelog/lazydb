@@ -17,6 +17,20 @@ pub const fn interaction_model(kind: DatabaseKind) -> InteractionModel {
     }
 }
 
+/// Drivers with SQL grid mutation backends. A supported operation still needs
+/// a writable profile, a live table and the appropriate row metadata.
+pub(crate) const fn supports_grid_mutations(kind: DatabaseKind) -> bool {
+    matches!(
+        kind,
+        DatabaseKind::Postgres
+            | DatabaseKind::MySql
+            | DatabaseKind::MariaDb
+            | DatabaseKind::SqlServer
+            | DatabaseKind::Sqlite
+            | DatabaseKind::DuckDb
+    )
+}
+
 /// Static capabilities describe what an adapter can expose before connecting.
 /// Permission errors and server-version gates remain runtime results.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

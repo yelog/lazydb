@@ -171,18 +171,16 @@ pub fn relation_mutation_capabilities(
     kind: DatabaseKind,
     metadata: &MetadataFingerprint,
 ) -> RelationMutationCapabilities {
-    if kind == DatabaseKind::CockroachDb {
-        return RelationMutationCapabilities {
-            insert: MutationCapability::Unavailable(EditDisabledReason::UnsupportedDriver),
-            update: MutationCapability::Unavailable(EditDisabledReason::UnsupportedDriver),
-            delete: MutationCapability::Unavailable(EditDisabledReason::UnsupportedDriver),
+    if !super::capabilities::supports_grid_mutations(kind) {
+        let reason = if kind == DatabaseKind::TiDb {
+            EditDisabledReason::UnsupportedDatabase
+        } else {
+            EditDisabledReason::UnsupportedDriver
         };
-    }
-    if kind == DatabaseKind::TiDb {
         return RelationMutationCapabilities {
-            insert: MutationCapability::Unavailable(EditDisabledReason::UnsupportedDatabase),
-            update: MutationCapability::Unavailable(EditDisabledReason::UnsupportedDatabase),
-            delete: MutationCapability::Unavailable(EditDisabledReason::UnsupportedDatabase),
+            insert: MutationCapability::Unavailable(reason.clone()),
+            update: MutationCapability::Unavailable(reason.clone()),
+            delete: MutationCapability::Unavailable(reason),
         };
     }
     let primary_key_columns = metadata
@@ -396,6 +394,41 @@ mod tests {
         identity::ConnectionIdentity,
         profile::{CatalogScope, DatabaseKind},
     };
+
+    #[test]
+    fn primary_key_alone_cannot_enable_an_unsupported_grid_backend() {
+        let metadata = MetadataFingerprint {
+            relation: "users".into(),
+            columns: vec![("id".into(), "int".into(), false)],
+            primary_key: vec!["id".into()],
+        };
+        let mut writable = Vec::new();
+        for driver in crate::db::descriptor::DRIVERS {
+            let caps = relation_mutation_capabilities(driver.kind, &metadata);
+            assert_eq!(caps.update, caps.delete, "{}", driver.name);
+            let enabled = matches!(caps.update, MutationCapability::Available(_));
+            assert_eq!(
+                enabled,
+                matches!(caps.insert, MutationCapability::Available(_)),
+                "{}",
+                driver.name
+            );
+            if enabled {
+                writable.push(driver.name);
+            }
+        }
+        assert_eq!(
+            writable,
+            [
+                "postgres",
+                "mysql",
+                "mariadb",
+                "sqlserver",
+                "sqlite",
+                "duckdb"
+            ]
+        );
+    }
 
     #[test]
     fn input_values_keep_literal_and_sql_values_distinct() {

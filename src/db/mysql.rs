@@ -1,7 +1,4 @@
-use std::{
-    collections::HashMap,
-    time::{Duration, Instant},
-};
+use std::{collections::HashMap, time::Duration};
 
 use chrono::{NaiveDate, NaiveDateTime, NaiveTime};
 use futures_util::TryStreamExt;
@@ -32,7 +29,8 @@ use super::{
         CatalogSearchHit, CatalogSearchPage, CatalogSearchRequest, CatalogTarget,
         CatalogValidationError, ColumnMetadata, ColumnMetadataCapabilities, ConstraintMembership,
         ConstraintMetadata, DdlProvenance, DiscoveredDatabase, IndexMetadata, NamespaceModel,
-        ObjectGroup, OptionalMetadata, QualifiedName, RelationDdl, finalize_keyset_page,
+        ObjectGroup, OptionalMetadata, QualifiedName, RelationChildSelection, RelationDdl,
+        finalize_keyset_page,
     },
     catalog_drop::{CatalogDropError, CatalogDropPlan, CatalogDropRequest},
     catalog_mutation::{
@@ -49,7 +47,6 @@ use super::{
     },
     query::{
         ColumnMeta, QueryBudget, QueryOutcome, QueryOutcomeAccumulator, RELATION_PREVIEW_LIMIT,
-        ResultSet,
     },
     sanitize_terminal_text,
     value::CellValue,
@@ -127,18 +124,80 @@ ORDER BY table_name, index_name, seq_in_index
 "#;
 
 pub const CATALOG_PAGE_INDEXES_SQL: &str = r#"
-SELECT index_name, non_unique, seq_in_index, column_name, expression
+SELECT index_name, non_unique, seq_in_index, column_name, expression,
+       table_schema AS owner_schema, table_name AS owner_name
 FROM information_schema.statistics
 WHERE BINARY table_schema=BINARY ? AND BINARY table_name=BINARY ?
 ORDER BY BINARY index_name, seq_in_index
 "#;
 
 const CATALOG_PAGE_INDEXES_MARIADB_SQL: &str = r#"
-SELECT index_name, non_unique, CAST(seq_in_index AS UNSIGNED), column_name, NULL AS expression
+SELECT index_name, non_unique, CAST(seq_in_index AS UNSIGNED), column_name, NULL AS expression,
+       table_schema AS owner_schema, table_name AS owner_name
 FROM information_schema.statistics
 WHERE BINARY table_schema=BINARY ? AND BINARY table_name=BINARY ?
 ORDER BY BINARY index_name, seq_in_index
 "#;
+
+const RELATION_COLUMNS_SQL: &str = "SELECT CAST(ordinal_position AS UNSIGNED), column_name, column_type, data_type, is_nullable, \
+    column_default, extra, \
+    generation_expression, \
+    CAST(numeric_precision AS UNSIGNED), CAST(numeric_scale AS UNSIGNED), \
+     CAST(character_maximum_length AS SIGNED), collation_name, character_set_name, column_comment, \
+    table_schema AS owner_schema, table_name AS owner_name \
+    FROM information_schema.columns WHERE BINARY table_schema=BINARY ? AND BINARY table_name=BINARY ? \
+    ORDER BY ordinal_position";
+
+const RELATION_KEYS_SQL: &str = "SELECT tc.constraint_catalog, tc.constraint_schema AS owner_schema, tc.table_schema, tc.table_name AS owner_name, \
+     tc.constraint_name, tc.constraint_type, CAST(kcu.ordinal_position AS UNSIGNED), \
+    kcu.column_name, \
+    CASE WHEN tc.constraint_type='FOREIGN KEY' THEN kcu.referenced_table_schema END, \
+    CASE WHEN tc.constraint_type='FOREIGN KEY' THEN kcu.referenced_table_name END, \
+    CASE WHEN tc.constraint_type='FOREIGN KEY' THEN kcu.referenced_column_name END, \
+    CAST(CASE WHEN tc.constraint_type='FOREIGN KEY' \
+              THEN kcu.position_in_unique_constraint END AS UNSIGNED) \
+    FROM information_schema.table_constraints tc \
+    JOIN information_schema.key_column_usage kcu \
+      ON BINARY kcu.constraint_catalog=BINARY tc.constraint_catalog \
+     AND BINARY kcu.constraint_schema=BINARY tc.constraint_schema \
+     AND BINARY kcu.table_schema=BINARY tc.table_schema \
+     AND BINARY kcu.table_name=BINARY tc.table_name \
+     AND BINARY kcu.constraint_name=BINARY tc.constraint_name \
+    WHERE BINARY tc.constraint_schema=BINARY ? AND BINARY tc.table_name=BINARY ? \
+      AND tc.constraint_type IN ('PRIMARY KEY','UNIQUE','FOREIGN KEY') \
+      AND kcu.column_name IS NOT NULL \
+    ORDER BY BINARY tc.constraint_catalog, BINARY tc.constraint_schema, \
+             BINARY tc.table_schema, BINARY tc.table_name, \
+             BINARY tc.constraint_name, kcu.ordinal_position";
+
+// Repeat only the fixed SQL predicate. Each database/table pair remains
+// binary-exact and bound, even for same-named tables in different databases.
+fn relation_batch_sql(sql: &'static str, count: usize) -> Result<String, DatabaseError> {
+    const TABLE: &str = "BINARY table_schema=BINARY ? AND BINARY table_name=BINARY ?";
+    const KEY: &str = "BINARY tc.constraint_schema=BINARY ? AND BINARY tc.table_name=BINARY ?";
+    let predicate = if sql == RELATION_KEYS_SQL { KEY } else { TABLE };
+    if count == 0 || !sql.contains(predicate) {
+        return Err(catalog_internal("invalid MySQL relation metadata batch"));
+    }
+    let pairs = std::iter::repeat_n(predicate, count)
+        .collect::<Vec<_>>()
+        .join(" OR ");
+    Ok(sql.replacen(predicate, &format!("({pairs})"), 1))
+}
+
+// A MySQL URL may target a MariaDB server. Use the product reported by
+// this connection, once per catalog request rather than once per hit table.
+fn index_metadata_sql(kind: DatabaseKind, server_version: &str) -> &'static str {
+    if kind == DatabaseKind::TiDb {
+        tidb::INDEXES_SQL
+    } else if kind == DatabaseKind::MariaDb
+        || server_version.to_ascii_lowercase().contains("mariadb")
+    {
+        CATALOG_PAGE_INDEXES_MARIADB_SQL
+    } else {
+        CATALOG_PAGE_INDEXES_SQL
+    }
+}
 
 const PROBE_SQL: &str = "SELECT VERSION() AS version, DATABASE() AS current_database";
 
@@ -284,7 +343,8 @@ struct MySqlSearchCandidate {
 #[derive(Debug)]
 struct MySqlHydratedRelation {
     entry: CatalogEntry,
-    children: Option<Vec<CatalogEntry>>,
+    selection: RelationChildSelection,
+    children: Vec<CatalogEntry>,
 }
 
 impl MySqlSearchCandidate {
@@ -299,6 +359,25 @@ impl MySqlSearchCandidate {
             native_identity: row.try_get("native_identity").map_err(decode_error)?,
             comment: row.try_get("comment").map_err(decode_error)?,
         })
+    }
+
+    /// Match the hydrated catalog IDs without allocating one per candidate.
+    /// Column ordinals and index/constraint names are local to their relation.
+    fn same_identity(&self, other: &Self) -> bool {
+        if self.kind != other.kind || self.database != other.database {
+            return false;
+        }
+        match self.kind {
+            CatalogKind::Trigger => self.name == other.name,
+            kind if kind.is_relation_child() => {
+                self.relation_name == other.relation_name
+                    && self.native_identity == other.native_identity
+            }
+            CatalogKind::Function | CatalogKind::Procedure => {
+                self.name == other.name && self.native_identity == other.native_identity
+            }
+            _ => self.name == other.name,
+        }
     }
 
     fn id(&self, connection_id: Uuid) -> CatalogId {
@@ -1514,6 +1593,7 @@ impl MySqlAdapter {
                     request,
                     relation,
                     lower_case_table_names,
+                    index_metadata_sql(self.kind, &version),
                 )
                 .await
             }
@@ -1574,7 +1654,11 @@ impl MySqlAdapter {
             )));
         }
         let result = self
-            .search_catalog_snapshot(&mut transaction, request)
+            .search_catalog_snapshot(
+                &mut transaction,
+                request,
+                index_metadata_sql(self.kind, &version),
+            )
             .await;
         match result {
             Ok(page) => {
@@ -1592,6 +1676,7 @@ impl MySqlAdapter {
         &self,
         connection: &mut MySqlConnection,
         request: &CatalogSearchRequest,
+        index_sql: &'static str,
     ) -> Result<CatalogSearchPage, DatabaseError> {
         let selected = selected_search_databases(&request.scope);
         let scope_predicate = selected
@@ -1632,14 +1717,18 @@ impl MySqlAdapter {
             query = query.bind(&search_query);
         }
         let rows = query.fetch_all(&mut *connection).await.map_err(sql_error)?;
-        let candidates = rows
+        let mut candidates = rows
             .into_iter()
             .map(MySqlSearchCandidate::try_from_row)
             .collect::<Result<Vec<_>, _>>()?;
+        // Keep the query order, but don't hydrate matches outside the requested page.
+        candidates.dedup_by(|left, right| left.same_identity(right));
+        let truncated = candidates.len() > request.limit;
+        candidates.truncate(request.limit);
 
         let mut relation_cache = HashMap::<(String, String), MySqlHydratedRelation>::new();
         for candidate in &candidates {
-            if !candidate.kind.is_relation_child() && candidate.kind != CatalogKind::Trigger {
+            if !candidate.kind.is_relation_child() {
                 continue;
             }
             let relation_name = candidate
@@ -1647,58 +1736,29 @@ impl MySqlAdapter {
                 .as_ref()
                 .ok_or_else(|| catalog_internal("MySQL search candidate has no owner"))?;
             let key = (candidate.database.clone(), relation_name.clone());
-            if let Some(relation) = relation_cache.get(&key) {
-                if candidate.kind.is_relation_child() && relation.children.is_none() {
-                    let loaded = self
-                        .load_relation_children(
-                            connection,
+            let relation = match relation_cache.entry(key) {
+                std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+                std::collections::hash_map::Entry::Vacant(entry) => {
+                    entry.insert(MySqlHydratedRelation {
+                        entry: self.relation_entry(
                             &candidate.database,
                             relation_name,
-                            &relation.entry.id,
-                        )
-                        .await?;
-                    relation_cache
-                        .get_mut(&key)
-                        .expect("cached relation")
-                        .children = Some(loaded);
+                            candidate.relation_type.as_deref(),
+                            None,
+                        )?,
+                        selection: RelationChildSelection::default(),
+                        children: Vec::new(),
+                    })
                 }
-                continue;
-            }
-            let relation = self.relation_entry(
-                &candidate.database,
-                relation_name,
-                candidate.relation_type.as_deref(),
-                None,
-            )?;
-            let children = if candidate.kind.is_relation_child() {
-                Some(
-                    self.load_relation_children(
-                        connection,
-                        &candidate.database,
-                        relation_name,
-                        &relation.id,
-                    )
-                    .await?,
-                )
-            } else {
-                None
             };
-            relation_cache.insert(
-                key,
-                MySqlHydratedRelation {
-                    entry: relation,
-                    children,
-                },
-            );
+            relation.selection.include(candidate.kind);
         }
+        Self::load_search_children(connection, &mut relation_cache, index_sql).await?;
 
         let mut hits = Vec::with_capacity(candidates.len());
         for candidate in candidates {
             hits.push(self.hydrate_search_candidate(candidate, &relation_cache)?);
         }
-        hits.dedup_by(|left, right| left.entry.id == right.entry.id);
-        let truncated = hits.len() > request.limit;
-        hits.truncate(request.limit);
         CatalogSearchPage::new(request, hits, None, truncated)
             .map_err(DatabaseError::invalid_catalog_request)
     }
@@ -1746,8 +1806,6 @@ impl MySqlAdapter {
                 ancestors.push(relation.entry.clone());
                 relation
                     .children
-                    .as_ref()
-                    .ok_or_else(|| catalog_internal("MySQL search child metadata was not loaded"))?
                     .iter()
                     .find(|entry| {
                         entry.kind == candidate.kind
@@ -2229,6 +2287,7 @@ impl MySqlAdapter {
         request: &CatalogRequest,
         relation: &CatalogId,
         lower_case_table_names: i64,
+        index_sql: &'static str,
     ) -> Result<CatalogPage, DatabaseError> {
         let (database, relation_name, _) = self
             .verify_relation(
@@ -2239,12 +2298,69 @@ impl MySqlAdapter {
             )
             .await?;
         let mut entries = self
-            .load_relation_children(connection, &database, &relation_name, relation)
+            .load_relation_children(connection, &database, &relation_name, relation, index_sql)
             .await?;
         let total_count = exact_count(entries.len())?;
         let next_cursor =
             paginate_in_memory(&mut entries, request, child_sort_key, child_tie_breaker)?;
         CatalogPage::new(request, entries, total_count, next_cursor).map_err(catalog_invariant)
+    }
+
+    async fn load_search_children(
+        connection: &mut MySqlConnection,
+        relations: &mut HashMap<(String, String), MySqlHydratedRelation>,
+        index_sql: &'static str,
+    ) -> Result<(), DatabaseError> {
+        let owners = |include: fn(RelationChildSelection) -> bool| {
+            relations
+                .iter()
+                .filter_map(|(owner, relation)| include(relation.selection).then_some(owner))
+                .collect()
+        };
+        let mut indexes =
+            Self::relation_child_rows(connection, index_sql, owners(|s| s.indexes)).await?;
+        let mut keys =
+            Self::relation_child_rows(connection, RELATION_KEYS_SQL, owners(|s| s.keys)).await?;
+        let mut columns =
+            Self::relation_child_rows(connection, RELATION_COLUMNS_SQL, owners(|s| s.columns))
+                .await?;
+        for (owner, relation) in relations {
+            // CHECK constraints are only exposed by single-table browsing and DDL.
+            relation.children = Self::relation_child_entries(
+                &owner.0,
+                &relation.entry.id,
+                indexes.remove(owner).unwrap_or_default(),
+                keys.remove(owner).unwrap_or_default(),
+                Vec::new(),
+                columns.remove(owner).unwrap_or_default(),
+            )?;
+        }
+        Ok(())
+    }
+
+    async fn relation_child_rows(
+        connection: &mut MySqlConnection,
+        sql: &'static str,
+        owners: Vec<&(String, String)>,
+    ) -> Result<HashMap<(String, String), Vec<MySqlRow>>, DatabaseError> {
+        let mut grouped = HashMap::<(String, String), Vec<MySqlRow>>::new();
+        if owners.is_empty() {
+            return Ok(grouped);
+        }
+        let sql = relation_batch_sql(sql, owners.len())?;
+        let mut query = sqlx::query(AssertSqlSafe(sql)).persistent(false);
+        for (database, table) in owners {
+            query = query.bind(database).bind(table);
+        }
+        let mut rows = query.fetch(&mut *connection);
+        while let Some(row) = rows.try_next().await.map_err(sql_error)? {
+            let owner = (
+                row.try_get("owner_schema").map_err(decode_error)?,
+                row.try_get("owner_name").map_err(decode_error)?,
+            );
+            grouped.entry(owner).or_default().push(row);
+        }
+        Ok(grouped)
     }
 
     async fn load_relation_children(
@@ -2253,16 +2369,37 @@ impl MySqlAdapter {
         database: &str,
         relation_name: &str,
         relation: &CatalogId,
+        index_sql: &'static str,
     ) -> Result<Vec<CatalogEntry>, DatabaseError> {
-        let indexes = self
-            .load_index_metadata(connection, database, relation_name)
-            .await?;
-        let constraints = self
-            .load_constraint_metadata(connection, database, relation_name)
-            .await?;
+        let query = |sql: &'static str| sqlx::query(sql).bind(database).bind(relation_name);
+        let indexes = query(index_sql)
+            .fetch_all(&mut *connection)
+            .await
+            .map_err(sql_error)?;
+        let keys = query(RELATION_KEYS_SQL)
+            .fetch_all(&mut *connection)
+            .await
+            .map_err(sql_error)?;
         let checks = self
             .load_check_metadata(connection, database, relation_name)
             .await?;
+        let columns = query(RELATION_COLUMNS_SQL)
+            .fetch_all(&mut *connection)
+            .await
+            .map_err(sql_error)?;
+        Self::relation_child_entries(database, relation, indexes, keys, checks, columns)
+    }
+
+    fn relation_child_entries(
+        database: &str,
+        relation: &CatalogId,
+        index_rows: Vec<MySqlRow>,
+        key_rows: Vec<MySqlRow>,
+        checks: Vec<MySqlCheckInfo>,
+        rows: Vec<MySqlRow>,
+    ) -> Result<Vec<CatalogEntry>, DatabaseError> {
+        let indexes = Self::decode_index_metadata(index_rows)?;
+        let constraints = Self::decode_constraint_metadata(key_rows)?;
         let mut memberships: HashMap<String, Vec<ConstraintMembership>> = HashMap::new();
         let mut entries = Vec::new();
 
@@ -2342,20 +2479,6 @@ impl MySqlAdapter {
             );
         }
 
-        let rows = sqlx::query(
-            "SELECT CAST(ordinal_position AS UNSIGNED), column_name, column_type, data_type, is_nullable, \
-             column_default, extra, \
-             generation_expression, \
-             CAST(numeric_precision AS UNSIGNED), CAST(numeric_scale AS UNSIGNED), \
-              CAST(character_maximum_length AS SIGNED), collation_name, character_set_name, column_comment \
-             FROM information_schema.columns WHERE BINARY table_schema=BINARY ? AND BINARY table_name=BINARY ? \
-             ORDER BY ordinal_position",
-        )
-        .bind(database)
-        .bind(relation_name)
-        .fetch_all(&mut *connection)
-        .await
-        .map_err(sql_error)?;
         for row in rows {
             let ordinal = checked_u32(
                 row.try_get::<u64, _>(0).map_err(decode_error)?,
@@ -2647,7 +2770,7 @@ impl MySqlAdapter {
             page.size.lookahead_limit(),
             page.offset
         );
-        let started = Instant::now();
+        let mut preview = QueryOutcomeAccumulator::for_preview(page);
         let statement = connection
             .prepare(AssertSqlSafe(sql.clone()).into_sql_str())
             .await
@@ -2660,24 +2783,17 @@ impl MySqlAdapter {
                 type_name: column.type_info().name().to_owned(),
             })
             .collect();
-        let mut rows = statement
-            .query()
-            .fetch_all(&mut *connection)
-            .await
-            .map_err(sql_error)?;
-        let fetched_len = rows.len();
-        rows.truncate(page.size.get());
-        let result_set = ResultSet {
-            columns,
-            rows: rows.iter().map(decode_row).collect(),
-            affected_rows: 0,
-        };
-        Ok(crate::db::RelationPreview {
-            sql,
-            result: QueryOutcome::from_result_set(result_set, started.elapsed(), Duration::ZERO),
-            pagination: relation_pagination(page, fetched_len, total),
-            row_versions: None,
-        })
+        preview.prepared_metadata(columns);
+        let mut rows = statement.query().fetch(&mut *connection);
+        while let Some(row) = rows.try_next().await.map_err(sql_error)? {
+            if !preview.push_preview_row(|| decode_row(&row)) {
+                // Do not drain the rest of a potentially huge page on pool return.
+                drop(rows);
+                connection.close_on_drop();
+                break;
+            }
+        }
+        Ok(preview.finish_preview(sql, page, total, None))
     }
 
     pub async fn relation_ddl(&self, relation: &CatalogId) -> Result<RelationDdl, DatabaseError> {
@@ -2769,8 +2885,18 @@ impl MySqlAdapter {
             scope: relation_scope,
             page_size: RELATION_PREVIEW_LIMIT,
         };
+        let version: String = sqlx::query_scalar("SELECT VERSION()")
+            .fetch_one(&mut *connection)
+            .await
+            .map_err(sql_error)?;
         let mut children_entries = self
-            .load_relation_children(connection, &database, &name, relation)
+            .load_relation_children(
+                connection,
+                &database,
+                &name,
+                relation,
+                index_metadata_sql(self.kind, &version),
+            )
             .await?;
         let _ = paginate_in_memory(
             &mut children_entries,
@@ -2824,34 +2950,7 @@ impl MySqlAdapter {
         })
     }
 
-    async fn load_index_metadata(
-        &self,
-        connection: &mut MySqlConnection,
-        database: &str,
-        relation: &str,
-    ) -> Result<Vec<MySqlIndexInfo>, DatabaseError> {
-        // The MariaDB integration test intentionally uses a MySQL URL so the
-        // adapter remains MySQL-compatible. Detect the server product rather
-        // than relying on the profile kind when selecting metadata columns.
-        let server_version: String = sqlx::query_scalar("SELECT VERSION()")
-            .fetch_one(&mut *connection)
-            .await
-            .map_err(sql_error)?;
-        let index_sql = if self.kind == DatabaseKind::TiDb {
-            tidb::INDEXES_SQL
-        } else if self.kind == DatabaseKind::MariaDb
-            || server_version.to_ascii_lowercase().contains("mariadb")
-        {
-            CATALOG_PAGE_INDEXES_MARIADB_SQL
-        } else {
-            CATALOG_PAGE_INDEXES_SQL
-        };
-        let rows = sqlx::query(index_sql)
-            .bind(database)
-            .bind(relation)
-            .fetch_all(&mut *connection)
-            .await
-            .map_err(sql_error)?;
+    fn decode_index_metadata(rows: Vec<MySqlRow>) -> Result<Vec<MySqlIndexInfo>, DatabaseError> {
         let parts = rows
             .into_iter()
             .map(|row| {
@@ -2870,40 +2969,9 @@ impl MySqlAdapter {
         group_index_parts(parts)
     }
 
-    async fn load_constraint_metadata(
-        &self,
-        connection: &mut MySqlConnection,
-        database: &str,
-        relation: &str,
+    fn decode_constraint_metadata(
+        rows: Vec<MySqlRow>,
     ) -> Result<Vec<MySqlConstraintInfo>, DatabaseError> {
-        let rows = sqlx::query(
-            "SELECT tc.constraint_catalog, tc.constraint_schema, tc.table_schema, tc.table_name, \
-              tc.constraint_name, tc.constraint_type, CAST(kcu.ordinal_position AS UNSIGNED), \
-             kcu.column_name, \
-             CASE WHEN tc.constraint_type='FOREIGN KEY' THEN kcu.referenced_table_schema END, \
-             CASE WHEN tc.constraint_type='FOREIGN KEY' THEN kcu.referenced_table_name END, \
-             CASE WHEN tc.constraint_type='FOREIGN KEY' THEN kcu.referenced_column_name END, \
-             CAST(CASE WHEN tc.constraint_type='FOREIGN KEY' \
-                       THEN kcu.position_in_unique_constraint END AS UNSIGNED) \
-             FROM information_schema.table_constraints tc \
-             JOIN information_schema.key_column_usage kcu \
-               ON BINARY kcu.constraint_catalog=BINARY tc.constraint_catalog \
-              AND BINARY kcu.constraint_schema=BINARY tc.constraint_schema \
-              AND BINARY kcu.table_schema=BINARY tc.table_schema \
-              AND BINARY kcu.table_name=BINARY tc.table_name \
-              AND BINARY kcu.constraint_name=BINARY tc.constraint_name \
-             WHERE BINARY tc.constraint_schema=BINARY ? AND BINARY tc.table_name=BINARY ? \
-               AND tc.constraint_type IN ('PRIMARY KEY','UNIQUE','FOREIGN KEY') \
-               AND kcu.column_name IS NOT NULL \
-             ORDER BY BINARY tc.constraint_catalog, BINARY tc.constraint_schema, \
-                      BINARY tc.table_schema, BINARY tc.table_name, \
-                      BINARY tc.constraint_name, kcu.ordinal_position",
-        )
-        .bind(database)
-        .bind(relation)
-        .fetch_all(&mut *connection)
-        .await
-        .map_err(sql_error)?;
         let mut parts = Vec::with_capacity(rows.len());
         for row in rows {
             let native_kind: String = row.try_get(5).map_err(decode_error)?;
@@ -3464,18 +3532,6 @@ fn append_preview_options(
         sql.push_str(" ORDER BY ");
         sql.push_str(clause);
     }
-}
-
-fn relation_pagination(
-    page: crate::model::pagination::PageRequest,
-    fetched_len: usize,
-    total: Option<u64>,
-) -> crate::model::pagination::ResultPagination {
-    let mut pagination = crate::model::pagination::ResultPagination::from_page(page, fetched_len);
-    if let Some(total) = total {
-        pagination.total = crate::model::pagination::TotalRows::Exact(total);
-    }
-    pagination
 }
 
 fn relation_count_sql(sql: &str) -> String {
@@ -5442,6 +5498,69 @@ mod tests {
             ["app", "app", "users", "forged"],
         );
         assert!(relation_path(&id).is_none());
+    }
+
+    #[test]
+    fn search_batches_preserve_binary_database_table_pairs_for_every_dialect() {
+        use sqlparser::{dialect::MySqlDialect, parser::Parser};
+        for sql in [
+            super::RELATION_COLUMNS_SQL,
+            super::RELATION_KEYS_SQL,
+            super::CATALOG_PAGE_INDEXES_SQL,
+            super::CATALOG_PAGE_INDEXES_MARIADB_SQL,
+            super::tidb::INDEXES_SQL,
+        ] {
+            assert!(super::relation_batch_sql(sql, 0).is_err());
+            let batch = super::relation_batch_sql(sql, 2).unwrap();
+            assert_eq!(
+                Parser::parse_sql(&MySqlDialect {}, &batch).unwrap().len(),
+                1
+            );
+            assert_eq!(batch.matches("BINARY ?").count(), 4);
+            assert!(batch.contains("AS owner_schema") && batch.contains("AS owner_name"));
+            assert!(batch.contains("WHERE (BINARY "));
+            assert!(batch.contains("BINARY ? OR BINARY "));
+            if sql == super::RELATION_KEYS_SQL {
+                assert!(batch.contains("BINARY ?) AND tc.constraint_type IN"));
+            }
+        }
+    }
+
+    #[test]
+    fn search_deduplication_preserves_equal_column_ordinals_on_distinct_relations() {
+        let column = |table: &str| super::MySqlSearchCandidate {
+            kind: CatalogKind::Column,
+            database: "app".into(),
+            name: "id".into(),
+            relation_name: Some(table.into()),
+            relation_type: Some("BASE TABLE".into()),
+            native_identity: "1".into(),
+            comment: None,
+        };
+        let mut candidates = vec![column("orders"), column("orders"), column("users")];
+        candidates.dedup_by(|left, right| left.same_identity(right));
+        assert_eq!(candidates.len(), 2);
+        assert_eq!(candidates[0].relation_name.as_deref(), Some("orders"));
+        assert_eq!(candidates[1].relation_name.as_deref(), Some("users"));
+    }
+
+    #[test]
+    fn index_metadata_dialect_uses_the_current_catalog_connection_version() {
+        use crate::profile::DatabaseKind;
+        assert_eq!(
+            super::index_metadata_sql(DatabaseKind::MySql, "8.0.41"),
+            super::CATALOG_PAGE_INDEXES_SQL
+        );
+        for kind in [DatabaseKind::MySql, DatabaseKind::MariaDb] {
+            assert_eq!(
+                super::index_metadata_sql(kind, "10.6.22-MariaDB"),
+                super::CATALOG_PAGE_INDEXES_MARIADB_SQL
+            );
+        }
+        assert_eq!(
+            super::index_metadata_sql(DatabaseKind::TiDb, "8.0.11-TiDB-v8.5.3"),
+            super::tidb::INDEXES_SQL
+        );
     }
 
     #[test]

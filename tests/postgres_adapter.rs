@@ -1860,6 +1860,18 @@ async fn native_catalog_search_covers_postgres_contract_when_configured() {
             .search_catalog(&catalog_search_request(profile_id, &token, scope.clone(), 100))
             .await
             .unwrap();
+        // The batched search spans multiple tables. Keep the source column
+        // associated with its own key and the index parts in native order.
+        let column = ordered.hits.iter().find(|hit| {
+            hit.entry.kind == CatalogKind::Column && hit.entry.qualified_name.object == "parent_id"
+        }).unwrap();
+        let CatalogMetadata::Column(metadata) = &column.entry.metadata else {
+            panic!("missing column metadata");
+        };
+        let key = ordered.hits.iter().find(|hit| hit.entry.kind == CatalogKind::ForeignKey).unwrap();
+        assert_membership(metadata, &key.entry.id, 1);
+        let batched_index = ordered.hits.iter().find(|hit| hit.entry.id == index.entry.id).unwrap();
+        assert_eq!(batched_index.entry, index.entry);
         let table_names = ordered
             .hits
             .iter()

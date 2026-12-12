@@ -20,8 +20,17 @@ use modalkit::{actions::Editable, keybindings::BindingMachine, prelude::Register
 
 fn full_line_width(text: &str) -> usize {
     text.split('\n')
-        .map(project_editor_line)
-        .map(|line| line.source_to_display_cells.last().copied().unwrap_or(0))
+        .map(|line| {
+            if line.bytes().all(|b| b.is_ascii_graphic() || b == b' ') {
+                line.len()
+            } else {
+                project_editor_line(line)
+                    .source_to_display_cells
+                    .last()
+                    .copied()
+                    .unwrap_or(0)
+            }
+        })
         .max()
         .unwrap_or(0)
 }
@@ -30,9 +39,11 @@ mod indent;
 mod jump_history;
 mod preview;
 mod prompt;
+mod sql_document;
 mod substitute;
 use jump_history::{JumpHistory, remap_text_position};
 use prompt::PromptSession;
+use sql_document::SqlDocument;
 use substitute::{LineRange, SubstitutionPlan};
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -304,7 +315,7 @@ pub(crate) struct EditorWorkspace {
     last_search_backward: bool,
     previous_substitute_pattern: Option<String>,
     substitute: Option<PendingSubstitute>,
-    analysis_cache: RefCell<HashMap<sql::AnalysisKey, Vec<sql::HighlightSpan>>>,
+    analysis_cache: RefCell<HashMap<sql::AnalysisKey, Arc<SqlDocument>>>,
 }
 
 #[derive(Clone, Debug)]
@@ -435,12 +446,11 @@ impl EditorWorkspace {
     }
 
     pub(crate) fn merge_sessions_from(&mut self, mut other: Self) {
+        // Identical IDs and revision counters across workspaces need not mean
+        // identical text. Keep only the receiving workspace's analysis.
         for (id, session) in other.sessions.drain() {
             self.sessions.entry(id).or_insert(session);
         }
-        self.analysis_cache
-            .get_mut()
-            .extend(other.analysis_cache.into_inner());
     }
 
     pub(crate) fn has_session(&self, id: Uuid) -> bool {
@@ -556,12 +566,7 @@ impl EditorWorkspace {
             .sessions
             .get_mut(&id)
             .ok_or(EditorError::MissingSession(id))?;
-        let max_line_width = text
-            .split('\n')
-            .map(project_editor_line)
-            .map(|line| line.source_to_display_cells.last().copied().unwrap_or(0))
-            .max()
-            .unwrap_or(0);
+        let max_line_width = full_line_width(&text);
         let max_row = text
             .split('\n')
             .count()
@@ -1121,14 +1126,7 @@ impl EditorWorkspace {
         viewport: EditorViewport,
         language: crate::model::editor_language::EditorLanguage,
     ) -> Result<EditorRenderSnapshot, EditorError> {
-        let mut snapshot = self.render_snapshot_with_options(
-            id,
-            viewport,
-            SqlDialect::Generic,
-            None,
-            None,
-            false,
-        )?;
+        let mut snapshot = self.render_snapshot_with_options(id, viewport, None, None)?;
         let cached_highlights = self.preview_highlights(id, language)?;
         for line in &mut snapshot.lines {
             line.spans = match language {
@@ -1473,6 +1471,51 @@ impl EditorWorkspace {
         self.render_snapshot_with_sql_ranges(id, viewport, dialect, None, Some(sql_ranges))
     }
 
+    pub(crate) fn sql_text_and_cursor(
+        &self,
+        id: Uuid,
+        dialect: SqlDialect,
+    ) -> Result<(Arc<String>, usize), EditorError> {
+        let document = self.sql_document(id, dialect, None)?;
+        let cursor = document.cursor_offset(self.position(id)?);
+        Ok((Arc::clone(&document.text), cursor))
+    }
+
+    pub(crate) fn render_active_sql_snapshot(
+        &self,
+        id: Uuid,
+        viewport: EditorViewport,
+        dialect: SqlDialect,
+    ) -> Result<EditorRenderSnapshot, EditorError> {
+        let document = self.sql_document(id, dialect, None)?;
+        let statement = document
+            .statements()
+            .at(document.cursor_offset(self.position(id)?));
+        self.render_snapshot_with_options(id, viewport, Some(&document), statement)
+    }
+
+    fn sql_document(
+        &self,
+        id: Uuid,
+        dialect: SqlDialect,
+        sql_ranges: Option<&[sql::TextRange]>,
+    ) -> Result<Arc<SqlDocument>, EditorError> {
+        let key = sql::AnalysisKey {
+            console_id: id,
+            document_revision: self.revision(id)?,
+            dialect,
+            highlight_ranges: sql_ranges.map(<[sql::TextRange]>::to_vec),
+        };
+        if let Some(cached) = self.analysis_cache.borrow().get(&key) {
+            return Ok(Arc::clone(cached));
+        }
+        let document = Arc::new(SqlDocument::new(self.text(id)?, dialect, sql_ranges));
+        let mut cache = self.analysis_cache.borrow_mut();
+        cache.retain(|cached, _| cached.console_id != id);
+        cache.insert(key, Arc::clone(&document));
+        Ok(document)
+    }
+
     fn render_snapshot_with_sql_ranges(
         &self,
         id: Uuid,
@@ -1481,17 +1524,16 @@ impl EditorWorkspace {
         statement: Option<sql::TextRange>,
         sql_ranges: Option<&[sql::TextRange]>,
     ) -> Result<EditorRenderSnapshot, EditorError> {
-        self.render_snapshot_with_options(id, viewport, dialect, statement, sql_ranges, true)
+        let document = self.sql_document(id, dialect, sql_ranges)?;
+        self.render_snapshot_with_options(id, viewport, Some(&document), statement)
     }
 
     fn render_snapshot_with_options(
         &self,
         id: Uuid,
         viewport: EditorViewport,
-        dialect: SqlDialect,
+        sql_document: Option<&SqlDocument>,
         statement: Option<sql::TextRange>,
-        sql_ranges: Option<&[sql::TextRange]>,
-        analyze_sql: bool,
     ) -> Result<EditorRenderSnapshot, EditorError> {
         let session = self
             .sessions
@@ -1502,31 +1544,6 @@ impl EditorWorkspace {
             .write()
             .map_err(|_| EditorError::Operation("buffer lock poisoned".into()))?;
         let total_lines = buffer.get_lines().max(1);
-        let preview_document = if !analyze_sql && statement.is_none() && sql_ranges.is_none() {
-            let encoded = buffer.get_text();
-            let mut cached = session.preview_document.borrow_mut();
-            if cached
-                .as_ref()
-                .is_none_or(|(revision, _)| *revision != session.revision)
-            {
-                let text = decode_editor_text(&encoded)?;
-                *cached = Some((
-                    session.revision,
-                    Arc::new(preview::PreviewDocument::from_text(text)),
-                ));
-            }
-            cached.as_ref().map(|(_, document)| Arc::clone(document))
-        } else {
-            None
-        };
-        let full_text = preview_document.as_ref().map_or_else(
-            || decode_editor_text(&buffer.get_text()),
-            |document| Ok(document.text.clone()),
-        )?;
-        let max_line_width = preview_document.as_ref().map_or_else(
-            || full_line_width(&full_text),
-            |document| document.max_line_width,
-        );
         let tail_requested =
             session.pending_tail_scroll && viewport.width > 0 && viewport.height > 0;
         let max_row = total_lines.saturating_sub(viewport.height.max(1));
@@ -1543,168 +1560,31 @@ impl EditorWorkspace {
             session.viewport.corner.get_x()
         };
         let overscan = 2;
-        let highlights = if analyze_sql {
-            let key = sql::AnalysisKey {
-                console_id: id,
-                document_revision: session.revision,
-                dialect,
-                highlight_ranges: sql_ranges.map(<[sql::TextRange]>::to_vec),
-            };
-            self.analysis_cache
-                .borrow_mut()
-                .retain(|cached, _| cached.console_id != id || *cached == key);
-            self.analysis_cache
-                .borrow_mut()
-                .entry(key)
-                .or_insert_with(|| {
-                    if full_text.chars().any(|character| {
-                        character.is_control() && character != '\n' && character != '\t'
-                    }) {
-                        Vec::new()
-                    } else {
-                        sql_ranges.map_or_else(
-                            || sql::highlight_sql(&full_text, dialect),
-                            |ranges| sql::highlight_sql_ranges(&full_text, ranges, dialect),
-                        )
-                    }
-                })
-                .clone()
-        } else {
-            Vec::new()
-        };
-        let statements = statement.map(|_| sql::scan_statements(&full_text, dialect));
-        let mut line_start = preview_document.as_ref().map_or_else(
-            || {
-                full_text
-                    .split_inclusive('\n')
-                    .take(first_line)
-                    .map(str::len)
-                    .sum::<usize>()
-            },
-            |document| *document.line_starts.get(first_line).unwrap_or(&0),
-        );
-        let mut lines = if let Some(document) = preview_document.as_ref() {
-            document
-                .lines
-                .iter()
-                .skip(first_line)
-                .take(viewport.height.saturating_add(overscan))
-                .enumerate()
-                .map(|(offset, source)| {
-                    let line_index = first_line + offset;
-                    let source = source.clone();
-                    let projection = &document.projections[line_index];
-                    let current_line_start = document.line_starts[line_index];
+        let end_line = first_line
+            .saturating_add(viewport.height)
+            .saturating_add(overscan)
+            .min(total_lines);
+        let (max_line_width, mut lines) = if let Some(document) = sql_document {
+            let statements = statement.map(|_| document.statements());
+            let lines = (first_line..end_line)
+                .map(|line| {
+                    let (current_line_start, source) = document.line(line);
+                    let projection = project_editor_line(source);
                     let line_end = current_line_start + source.len();
                     let current_statement = statement.is_some_and(|range| {
                         range.start < line_end && range.end > current_line_start
                     });
                     let statement_background_cells = statement_background_cells(
-                        &source,
+                        source,
                         current_line_start,
                         line_end,
                         statement,
-                        statements.as_deref().unwrap_or_default(),
+                        statements,
                         &projection.source_to_display_cells,
                     );
                     let mut spans = Vec::new();
                     let mut byte = 0;
-                    for highlight in highlights.iter().filter(|item| {
-                        item.range.start < line_end && item.range.end > current_line_start
-                    }) {
-                        let start =
-                            highlight.range.start.max(current_line_start) - current_line_start;
-                        let end = highlight.range.end.min(line_end) - current_line_start;
-                        if start > byte {
-                            spans.push(render_span(
-                                byte,
-                                start,
-                                EditorHighlightKind::Plain,
-                                statement,
-                                current_line_start,
-                                projection,
-                            ));
-                        }
-                        if end > start {
-                            spans.push(render_span(
-                                start,
-                                end,
-                                map_highlight(highlight.kind),
-                                statement,
-                                current_line_start,
-                                projection,
-                            ));
-                        }
-                        byte = byte.max(end);
-                    }
-                    if byte < source.len() {
-                        spans.push(render_span(
-                            byte,
-                            source.len(),
-                            EditorHighlightKind::Plain,
-                            statement,
-                            current_line_start,
-                            projection,
-                        ));
-                    }
-                    EditorRenderLine {
-                        wrap_offset: 0,
-                        line: first_line + offset,
-                        display_text: projection.text.clone(),
-                        spans: if spans.is_empty() {
-                            vec![EditorRenderSpan {
-                                text: projection.text.clone(),
-                                source_start: current_line_start,
-                                source_end: line_end,
-                                kind: EditorHighlightKind::Plain,
-                                current_statement: statement.is_some_and(|range| {
-                                    range.start < line_end && range.end > current_line_start
-                                }),
-                            }]
-                        } else {
-                            spans
-                        },
-                        source_start: current_line_start,
-                        source_end: line_end,
-                        source_byte_boundaries: projection.source_byte_boundaries.clone(),
-                        source_to_display_bytes: projection.source_to_display_bytes.clone(),
-                        source_to_display_cells: projection.source_to_display_cells.clone(),
-                        current_statement,
-                        statement_background_cells,
-                        selection_newline: false,
-                    }
-                })
-                .collect::<Vec<_>>()
-        } else {
-            buffer
-                .lines(first_line)
-                .take(viewport.height.saturating_add(overscan))
-                .enumerate()
-                .map(|(offset, line)| {
-                    let source = line.to_string();
-                    let projection = project_editor_line(&source);
-                    let current_line_start = full_text
-                        .split_inclusive('\n')
-                        .take(first_line + offset)
-                        .map(str::len)
-                        .sum::<usize>();
-                    let line_end = current_line_start + source.len();
-                    let current_statement = statement.is_some_and(|range| {
-                        range.start < line_end && range.end > current_line_start
-                    });
-                    let statement_background_cells = statement_background_cells(
-                        &source,
-                        current_line_start,
-                        line_end,
-                        statement,
-                        statements.as_deref().unwrap_or_default(),
-                        &projection.source_to_display_cells,
-                    );
-                    let mut spans = Vec::new();
-                    let mut byte = 0;
-                    for highlight in highlights.iter().filter(|item| {
-                        item.range.start < line_end && item.range.end > current_line_start
-                    }) {
+                    for highlight in document.highlights(current_line_start, line_end) {
                         let start =
                             highlight.range.start.max(current_line_start) - current_line_start;
                         let end = highlight.range.end.min(line_end) - current_line_start;
@@ -1740,9 +1620,9 @@ impl EditorWorkspace {
                             &projection,
                         ));
                     }
-                    let rendered = EditorRenderLine {
+                    EditorRenderLine {
                         wrap_offset: 0,
-                        line: first_line + offset,
+                        line,
                         display_text: projection.text.clone(),
                         spans: if spans.is_empty() {
                             vec![EditorRenderSpan {
@@ -1763,11 +1643,51 @@ impl EditorWorkspace {
                         current_statement,
                         statement_background_cells,
                         selection_newline: false,
-                    };
-                    line_start = line_end + usize::from(line_end < full_text.len());
-                    rendered
+                    }
                 })
-                .collect::<Vec<_>>()
+                .collect::<Vec<_>>();
+            (document.max_line_width(), lines)
+        } else {
+            let mut cached = session.preview_document.borrow_mut();
+            if cached
+                .as_ref()
+                .is_none_or(|(revision, _)| *revision != session.revision)
+            {
+                let text = decode_editor_text(&buffer.get_text())?;
+                *cached = Some((
+                    session.revision,
+                    Arc::new(preview::PreviewDocument::from_text(text)),
+                ));
+            }
+            let (_, document) = cached.as_ref().expect("preview document cached above");
+            let lines = (first_line..end_line.min(document.lines.len()))
+                .map(|line| {
+                    let projection = &document.projections[line];
+                    let source_start = document.line_starts[line];
+                    let source_end = source_start + document.lines[line].len();
+                    EditorRenderLine {
+                        wrap_offset: 0,
+                        line,
+                        display_text: projection.text.clone(),
+                        spans: vec![EditorRenderSpan {
+                            text: projection.text.clone(),
+                            source_start,
+                            source_end,
+                            kind: EditorHighlightKind::Plain,
+                            current_statement: false,
+                        }],
+                        source_start,
+                        source_end,
+                        source_byte_boundaries: projection.source_byte_boundaries.clone(),
+                        source_to_display_bytes: projection.source_to_display_bytes.clone(),
+                        source_to_display_cells: projection.source_to_display_cells.clone(),
+                        current_statement: false,
+                        statement_background_cells: None,
+                        selection_newline: false,
+                    }
+                })
+                .collect();
+            (document.max_line_width, lines)
         };
         let selection =
             buffer
@@ -1788,28 +1708,23 @@ impl EditorWorkspace {
                     },
                 });
         let selections = selection.into_iter().collect::<Vec<_>>();
-        let selection_newlines = selections
-            .iter()
-            .filter(|selection| {
-                selection.shape == EditorSelectionShape::Char
-                    && selection.start.line != selection.end.line
-            })
-            .flat_map(|selection| {
-                let first_line = selection.start.line.min(selection.end.line);
-                let last_line = selection.start.line.max(selection.end.line);
-                (first_line..last_line).collect::<Vec<_>>()
-            })
-            .collect::<std::collections::HashSet<_>>();
         for line in &mut lines {
-            line.selection_newline = selection_newlines.contains(&line.line);
+            line.selection_newline = selections.iter().any(|selection| {
+                selection.shape == EditorSelectionShape::Char
+                    && line.line >= selection.start.line.min(selection.end.line)
+                    && line.line < selection.start.line.max(selection.end.line)
+            });
         }
         let selection_cells = selections
             .iter()
             .flat_map(|selection| {
                 let first_line = selection.start.line.min(selection.end.line);
                 let last_line = selection.start.line.max(selection.end.line);
-                (first_line..=last_line).filter_map(|line| {
-                    let line_data = lines.iter().find(|item| item.line == line)?;
+                lines.iter().filter_map(move |line_data| {
+                    let line = line_data.line;
+                    if !(first_line..=last_line).contains(&line) {
+                        return None;
+                    }
                     let (start, end) =
                         match selection.shape {
                             EditorSelectionShape::Line => (
@@ -3775,7 +3690,7 @@ fn statement_background_cells(
     line_start: usize,
     line_end: usize,
     current: Option<sql::TextRange>,
-    statements: &[sql::TextRange],
+    statements: Option<&sql::StatementIndex>,
     source_to_display_cells: &[usize],
 ) -> Option<(usize, usize)> {
     let current = current?;
@@ -3784,10 +3699,7 @@ fn statement_background_cells(
     if current_start >= current_end {
         return None;
     }
-    let has_sibling = statements
-        .iter()
-        .any(|range| *range != current && range.start < line_end && range.end > line_start);
-    if !has_sibling {
+    if !statements?.has_sibling(current, TextRange::new(line_start, line_end)) {
         return None;
     }
 

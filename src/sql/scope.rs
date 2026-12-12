@@ -159,34 +159,65 @@ fn resolve_selection(
     }
 }
 
-fn statement_at(text: &str, cursor: usize, dialect: SqlDialect) -> Option<TextRange> {
-    let cursor = cursor.min(text.len());
-    let at_cursor = |statements: Vec<StatementSpan>| {
-        statements
-            .into_iter()
-            .find(|statement| {
-                statement.activation.start <= cursor && cursor < statement.activation.end
-            })
-            .map(|statement| statement.execution)
-    };
-    let range = at_cursor(scan_statement_spans(text, dialect))?;
-    if matches!(dialect, SqlDialect::MySql | SqlDialect::MariaDb) {
-        // The editor cannot know the session mode. Refuse automatic selection
-        // when another supported quote mode could execute a different range;
-        // an explicit Visual selection still preserves the user's exact SQL.
-        for (ansi_quotes, no_backslash_escapes) in [(true, false), (false, true), (true, true)] {
-            if at_cursor(scan_statement_spans_with_mode(
-                text,
-                dialect,
-                ansi_quotes,
-                no_backslash_escapes,
-            )) != Some(range)
+/// Statement boundaries are stable while the text and dialect are unchanged.
+/// Keep activation ranges separate so a leading comment does not activate its SQL.
+pub(crate) struct StatementIndex {
+    spans: Vec<StatementSpan>,
+    alternatives: Vec<Vec<StatementSpan>>,
+}
+
+impl StatementIndex {
+    pub(crate) fn new(text: &str, dialect: SqlDialect) -> Self {
+        let spans = scan_statement_spans(text, dialect);
+        let mut alternatives = Vec::new();
+        if matches!(dialect, SqlDialect::MySql | SqlDialect::MariaDb) {
+            // The editor cannot know the session mode. A different interpretation
+            // of backslash escapes can change which statement would be executed.
+            for (ansi_quotes, no_backslash_escapes) in [(true, false), (false, true), (true, true)]
             {
-                return None;
+                let other = scan_statement_spans_with_mode(
+                    text,
+                    dialect,
+                    ansi_quotes,
+                    no_backslash_escapes,
+                );
+                if other != spans {
+                    alternatives.push(other);
+                }
             }
         }
+        Self {
+            spans,
+            alternatives,
+        }
     }
-    Some(range)
+
+    pub(crate) fn at(&self, cursor: usize) -> Option<TextRange> {
+        let at_cursor = |spans: &[StatementSpan]| {
+            let index = spans.partition_point(|span| span.activation.end <= cursor);
+            let span = spans.get(index)?;
+            (span.activation.start <= cursor).then_some(span.execution)
+        };
+        let range = at_cursor(&self.spans)?;
+        self.alternatives
+            .iter()
+            .all(|other| at_cursor(other) == Some(range))
+            .then_some(range)
+    }
+
+    pub(crate) fn has_sibling(&self, current: TextRange, line: TextRange) -> bool {
+        let first = self
+            .spans
+            .partition_point(|span| span.execution.end <= line.start);
+        self.spans[first..]
+            .iter()
+            .take_while(|span| span.execution.start < line.end)
+            .any(|span| span.execution != current)
+    }
+}
+
+fn statement_at(text: &str, cursor: usize, dialect: SqlDialect) -> Option<TextRange> {
+    StatementIndex::new(text, dialect).at(cursor.min(text.len()))
 }
 
 fn meaningful_range(text: &str, range: TextRange, dialect: SqlDialect) -> Option<TextRange> {

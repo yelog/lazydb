@@ -499,8 +499,7 @@ fn ddl_viewport_survives_workspace_switches_and_refresh() {
     assert_eq!(ddl_offsets(&app), (4, 5));
 }
 
-#[test]
-fn relation_refresh_returns_to_first_page_and_forgets_exact_total() {
+fn connected_relation_app() -> lazydb::app::App {
     let mut app = app_with_relation(RelationView::Data);
     let mut profile = lazydb::profile::import_connection_url("sqlite::memory:", Some("test"))
         .unwrap()
@@ -515,6 +514,79 @@ fn relation_refresh_returns_to_first_page_and_forgets_exact_total() {
         database: ":memory:".into(),
         schema: None,
     });
+    app
+}
+
+#[test]
+fn byte_limited_read_only_preview_tracks_short_pages_in_both_directions() {
+    use lazydb::model::pagination::{ResultPagination, TotalRows};
+    let mut app = connected_relation_app();
+    app.profiles[0].read_only = true;
+    let mut revision = 0;
+    for (action, offset, visible) in [
+        (Action::RefreshActiveRelation, 0, 2),
+        (Action::RelationNextPage, 2, 3),
+        (Action::RelationNextPage, 5, 0),
+        (Action::RelationNextPage, 6, 1),
+        (Action::RelationPreviousPage, 5, 0),
+        (Action::RelationPreviousPage, 2, 3),
+        (Action::RelationPreviousPage, 0, 2),
+    ] {
+        let request = app
+            .update(action)
+            .into_iter()
+            .find_map(|command| match command {
+                Command::LoadRelationPreview(request) => Some(request),
+                _ => None,
+            })
+            .expect("page request");
+        assert_eq!(request.page.offset, offset);
+        let pagination = ResultPagination {
+            page_size: request.page.size,
+            offset,
+            visible_rows: visible,
+            has_next: true,
+            total: TotalRows::LowerBound(offset + visible as u64 + 1),
+        };
+        let mut stats = QueryStats::new(
+            std::time::Duration::ZERO,
+            std::time::Duration::ZERO,
+            visible,
+        );
+        stats.truncated = true;
+        stats.fetched_row_count = visible + 1;
+        app.update(Action::RelationSucceeded {
+            request,
+            snapshot: Box::new(lazydb::model::relation::RelationSnapshot::Preview(
+                lazydb::db::RelationPreview {
+                    sql: "SELECT id FROM users".into(),
+                    result: QueryOutcome {
+                        result_sets: vec![ResultSet {
+                            columns: vec![ColumnMeta {
+                                name: "id".into(),
+                                type_name: "int".into(),
+                            }],
+                            rows: vec![vec![CellValue::Integer(1)]; visible],
+                            affected_rows: 0,
+                        }],
+                        stats,
+                    },
+                    pagination,
+                    row_versions: None,
+                },
+            )),
+        });
+        let tab = relation_tab(&app);
+        assert_eq!(tab.pagination, pagination);
+        assert!(tab.edit.is_none());
+        assert!(tab.data_revision > revision);
+        revision = tab.data_revision;
+    }
+}
+
+#[test]
+fn relation_refresh_returns_to_first_page_and_forgets_exact_total() {
+    let mut app = connected_relation_app();
     if let WorkspaceTab::Relation(tab) = &mut app.tabs[1] {
         tab.pagination = lazydb::model::pagination::ResultPagination {
             page_size: lazydb::model::pagination::PageSize::Ten,

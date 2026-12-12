@@ -134,6 +134,42 @@ impl CatalogKind {
     }
 }
 
+/// Metadata needed by one relation's search hits. Browsing a relation and
+/// reading its DDL still request all children.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(super) struct RelationChildSelection {
+    pub columns: bool,
+    pub indexes: bool,
+    pub keys: bool,
+    pub checks: bool,
+}
+
+impl RelationChildSelection {
+    pub const ALL: Self = Self {
+        columns: true,
+        indexes: true,
+        keys: true,
+        checks: true,
+    };
+
+    pub fn include(&mut self, kind: CatalogKind) {
+        match kind {
+            CatalogKind::Column => {
+                self.columns = true;
+                // Columns carry primary, unique and foreign key memberships.
+                self.keys = true;
+            }
+            CatalogKind::Index => self.indexes = true,
+            CatalogKind::PrimaryKey | CatalogKind::UniqueConstraint | CatalogKind::ForeignKey => {
+                self.keys = true;
+            }
+            CatalogKind::CheckConstraint => self.checks = true,
+            // MySQL trigger hits get their metadata from the candidate itself.
+            _ => {}
+        }
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
 pub struct CatalogId {
     pub connection_id: Uuid,
@@ -959,7 +995,42 @@ impl CatalogSearchObjectScope {
 
 #[cfg(test)]
 mod search_scope_tests {
-    use super::{CatalogKind, CatalogSearchObjectScope};
+    use super::{CatalogKind, CatalogSearchObjectScope, RelationChildSelection};
+
+    #[test]
+    fn search_loads_only_hit_metadata_and_column_key_memberships() {
+        let mut selection = RelationChildSelection::default();
+        selection.include(CatalogKind::Trigger);
+        assert_eq!(selection, RelationChildSelection::default());
+        selection.include(CatalogKind::Index);
+        assert_eq!(
+            selection,
+            RelationChildSelection {
+                indexes: true,
+                ..Default::default()
+            }
+        );
+        selection.include(CatalogKind::Column);
+        assert!(selection.columns && selection.indexes && selection.keys);
+        assert!(!selection.checks);
+        selection.include(CatalogKind::CheckConstraint);
+        assert_eq!(selection, RelationChildSelection::ALL);
+        for kind in [
+            CatalogKind::PrimaryKey,
+            CatalogKind::UniqueConstraint,
+            CatalogKind::ForeignKey,
+        ] {
+            let mut selection = RelationChildSelection::default();
+            selection.include(kind);
+            assert_eq!(
+                selection,
+                RelationChildSelection {
+                    keys: true,
+                    ..Default::default()
+                }
+            );
+        }
+    }
 
     #[test]
     fn relation_scope_only_includes_openable_relations() {

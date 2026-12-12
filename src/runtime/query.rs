@@ -1,0 +1,683 @@
+//! Automatic console requests. Each task owns its cancellation state, including
+//! both statements of a last-page request. Manual transactions use their worker.
+
+use std::{
+    collections::HashMap,
+    sync::{Arc, Mutex as StdMutex, Weak, atomic::AtomicBool},
+};
+
+use tokio::sync::Mutex;
+
+use tokio_util::sync::CancellationToken;
+use uuid::Uuid;
+
+use super::{
+    ActiveConnection, ConnectionKey, Runtime, active_database_for_target,
+    authorize_profile_execution, count_from_outcome, duckdb::DuckDbSessions, query_error_certainty,
+};
+use crate::{
+    action::Action,
+    db::{
+        DatabaseConnection, DatabaseError, ErrorCategory,
+        duckdb::DuckDbOperationHandle,
+        query::{QueryBudget, QueryOutcome},
+    },
+    history::HistoryRecorder,
+    model::{
+        execution_target::ExecutionTarget,
+        pagination::{PageRequest, ResultPagination},
+        sql_history::{
+            ExecutionHistory, HistoryExecutionStatus as Status, HistoryLanguage,
+            HistoryResultCertainty as Certainty, HistoryTransactionOutcome,
+        },
+        workspace::ConnectionIdentity,
+    },
+    sql::{self, DerivedQueryError, PaginatedSql, SqlDialect},
+};
+
+enum DriverCancellation {
+    Cooperative,
+    DropFuture,
+    DuckDb(DuckDbOperationHandle),
+}
+
+pub(super) struct QueryControl {
+    pub(super) connection: ConnectionIdentity,
+    pub(super) console_id: Uuid,
+    pub(super) token: CancellationToken,
+    driver: StdMutex<DriverCancellation>,
+    operation_id: Uuid,
+}
+
+impl QueryControl {
+    fn new(connection: ConnectionIdentity, console_id: Uuid) -> Arc<Self> {
+        Arc::new(Self {
+            connection,
+            console_id,
+            token: CancellationToken::new(),
+            driver: StdMutex::new(DriverCancellation::Cooperative),
+            operation_id: Uuid::new_v4(),
+        })
+    }
+
+    pub(super) fn cancel(&self) {
+        self.token.cancel();
+        if let DriverCancellation::DuckDb(operation) =
+            &*self.driver.lock().expect("query driver mutex poisoned")
+        {
+            operation.cancel();
+        }
+    }
+
+    pub(super) fn disconnect(&self) {
+        // Ordinary drivers finish in-flight work when closing their pool.
+        // Preserve active writes while interrupting DuckDB and BigQuery.
+        if !matches!(
+            *self.driver.lock().expect("query driver mutex poisoned"),
+            DriverCancellation::DropFuture
+        ) {
+            self.cancel();
+        }
+    }
+
+    pub(super) fn duckdb_operation(&self) -> Option<DuckDbOperationHandle> {
+        match &*self.driver.lock().expect("query driver mutex poisoned") {
+            DriverCancellation::DuckDb(operation) => Some(operation.clone()),
+            _ => None,
+        }
+    }
+
+    async fn execute(
+        self: &Arc<Self>,
+        database: &DatabaseConnection,
+        sql: &str,
+    ) -> Result<QueryOutcome, DatabaseError> {
+        let budget = QueryBudget::INTERACTIVE;
+        match database {
+            DatabaseConnection::BigQuery(adapter) => {
+                adapter
+                    .execute_cancellable_with_budget(sql, budget, self.token.clone())
+                    .await
+            }
+            DatabaseConnection::DuckDb(_) => {
+                let control = Arc::clone(self);
+                let query = database.execute_with_budget_cancellable(
+                    sql,
+                    budget,
+                    self.operation_id,
+                    Arc::new(AtomicBool::new(self.token.is_cancelled())),
+                    move |operation| {
+                        // Cancellation can arrive while waiting for the console
+                        // lease or the operation gate, before a handle exists.
+                        let mut driver =
+                            control.driver.lock().expect("query driver mutex poisoned");
+                        if control.token.is_cancelled() {
+                            operation.cancel();
+                        }
+                        *driver = DriverCancellation::DuckDb(operation);
+                    },
+                );
+                tokio::pin!(query);
+                let result = tokio::select! {
+                    biased;
+                    _ = self.token.cancelled() => {
+                        // A transaction may still hold the operation gate. Drop
+                        // a queued future, but await any running native worker.
+                        if self.duckdb_operation().is_some() {
+                            query.await
+                        } else {
+                            Err(cancelled())
+                        }
+                    },
+                    result = &mut query => result,
+                };
+                *self.driver.lock().expect("query driver mutex poisoned") =
+                    DriverCancellation::Cooperative;
+                result
+            }
+            _ => {
+                *self.driver.lock().expect("query driver mutex poisoned") =
+                    DriverCancellation::DropFuture;
+                // Only drop the driver future. Keep the task alive to finalize
+                // history, even when the history queue is temporarily full.
+                tokio::select! {
+                    biased;
+                    _ = self.token.cancelled() => Err(cancelled()),
+                    result = database.execute_with_budget(sql, budget) => result,
+                }
+            }
+        }
+    }
+
+    async fn start_history<'a>(
+        &self,
+        recorder: Option<&'a HistoryRecorder>,
+        target: &ExecutionTarget,
+        sql: &str,
+        language: HistoryLanguage,
+    ) -> Option<(&'a HistoryRecorder, Uuid)> {
+        let recorder = recorder?;
+        let execution_id = Uuid::new_v4();
+        let _ = recorder
+            .start(ExecutionHistory {
+                execution_id,
+                operation_id: self.operation_id,
+                transaction_id: None,
+                sql: sql.to_owned(),
+                status: Status::Running,
+                certainty: Certainty::Confirmed,
+                transaction_outcome: HistoryTransactionOutcome::NotApplicable,
+                affected_rows: None,
+                returned_rows: None,
+                requested_at: chrono::Utc::now().timestamp_millis(),
+                elapsed_millis: None,
+                profile_id: Some(target.profile_id),
+                database: Some(target.database.clone()),
+                schema: target.schema.clone(),
+                language,
+                mongo_command: None,
+            })
+            .await;
+        Some((recorder, execution_id))
+    }
+
+    async fn finish_history(
+        &self,
+        history: Option<(&HistoryRecorder, Uuid)>,
+        status: Status,
+        certainty: Certainty,
+        affected: Option<u64>,
+        returned: Option<usize>,
+        elapsed: Option<u128>,
+    ) {
+        if let Some((recorder, execution_id)) = history {
+            if self.token.is_cancelled() {
+                let _ = recorder
+                    .finish_with_certainty(
+                        execution_id,
+                        Status::Cancelled,
+                        Certainty::Unknown,
+                        None,
+                        None,
+                        None,
+                    )
+                    .await;
+            } else {
+                let _ = recorder
+                    .finish_with_certainty(
+                        execution_id,
+                        status,
+                        certainty,
+                        affected,
+                        returned,
+                        elapsed,
+                    )
+                    .await;
+            }
+        }
+    }
+
+    async fn page(
+        self: &Arc<Self>,
+        database: &DatabaseConnection,
+        target: &ExecutionTarget,
+        recorder: Option<&HistoryRecorder>,
+        mut page: PageRequest,
+        build: impl Fn(PageRequest) -> Result<PaginatedSql, DerivedQueryError>,
+    ) -> Result<(QueryOutcome, ResultPagination), String> {
+        let mut query = build(page).map_err(|error| error.0)?;
+        let total = if page.resolve_total {
+            let history = self
+                .start_history(recorder, target, &query.count_sql, HistoryLanguage::Sql)
+                .await;
+            let result = self.execute(database, &query.count_sql).await;
+            let count = match &result {
+                Ok(outcome) => count_from_outcome(outcome).map_err(|error| error.0),
+                Err(error) => Err(error.output_message()),
+            };
+            self.finish_history(
+                history,
+                if count.is_ok() {
+                    Status::Succeeded
+                } else {
+                    Status::Failed
+                },
+                Certainty::Confirmed,
+                None,
+                result
+                    .as_ref()
+                    .ok()
+                    .filter(|_| count.is_ok())
+                    .map(|outcome| outcome.stats.row_count),
+                result
+                    .as_ref()
+                    .ok()
+                    .map(|outcome| outcome.stats.total().as_millis()),
+            )
+            .await;
+            let total = count?;
+            if self.token.is_cancelled() {
+                return Err("Query cancelled".into());
+            }
+            page.offset = ResultPagination::last_offset(page.size, total);
+            query = build(page).map_err(|error| error.0)?;
+            Some(total)
+        } else {
+            None
+        };
+        let history = self
+            .start_history(recorder, target, &query.page_sql, HistoryLanguage::Sql)
+            .await;
+        let result = self.execute(database, &query.page_sql).await;
+        self.finish_history(
+            history,
+            if result.is_ok() {
+                Status::Succeeded
+            } else {
+                Status::Failed
+            },
+            Certainty::Confirmed,
+            None,
+            result.as_ref().ok().map(|outcome| outcome.stats.row_count),
+            result
+                .as_ref()
+                .ok()
+                .map(|outcome| outcome.stats.total().as_millis()),
+        )
+        .await;
+        let mut outcome = result.map_err(|error| error.to_string())?;
+        let pagination = ResultPagination::from_query(page, &mut outcome, total);
+        Ok((outcome, pagination))
+    }
+}
+
+impl Runtime {
+    pub(super) fn register_query(
+        &mut self,
+        key: (Uuid, u64),
+        connection: ConnectionIdentity,
+        console_id: Uuid,
+    ) -> Arc<QueryControl> {
+        let control = QueryControl::new(connection, console_id);
+        self.query_controls.insert(key, Arc::downgrade(&control));
+        control
+    }
+
+    pub(super) fn query_control(&self, key: (Uuid, u64)) -> Option<Arc<QueryControl>> {
+        self.query_controls.get(&key).and_then(Weak::upgrade)
+    }
+
+    pub(super) fn run_query(
+        &mut self,
+        expected: ConnectionIdentity,
+        target: ExecutionTarget,
+        tab_id: Uuid,
+        generation: u64,
+        console_id: Uuid,
+        sql: String,
+    ) {
+        let sender = self.event_sender.clone();
+        let connection = Arc::clone(&self.connection);
+        let recorder = self.history_recorder.clone();
+        let duckdb_sessions = Arc::clone(&self.duckdb_sessions);
+        let profiles = Arc::clone(&self.registry);
+        let control = self.register_query((tab_id, generation), expected, console_id);
+        let task = tokio::spawn(async move {
+            let native_rest = profiles
+                .lock()
+                .await
+                .profiles
+                .get(&target.profile_id)
+                .is_some_and(|profile| profile.kind.is_search_rest());
+            let language = if native_rest {
+                HistoryLanguage::Rest
+            } else {
+                HistoryLanguage::Sql
+            };
+            let history = control
+                .start_history(recorder.as_ref(), &target, &sql, language)
+                .await;
+            let database =
+                match console_database(connection, duckdb_sessions, &control, &target).await {
+                    Ok(database) => database,
+                    Err(message) => {
+                        control
+                            .finish_history(
+                                history,
+                                Status::Failed,
+                                Certainty::Confirmed,
+                                None,
+                                None,
+                                None,
+                            )
+                            .await;
+                        drop(control);
+                        let _ = sender.send(Action::QueryFailed {
+                            tab_id,
+                            generation,
+                            connection: expected,
+                            message,
+                        });
+                        return;
+                    }
+                };
+            let is_bigquery = matches!(database, DatabaseConnection::BigQuery(_));
+            let authorization = if database.kind().is_search_rest() || is_bigquery {
+                let current = profiles.lock().await;
+                authorize_profile_execution(
+                    current.profiles.get(&target.profile_id),
+                    database.kind(),
+                    &sql,
+                )
+            } else {
+                Ok(())
+            };
+            let result = match authorization {
+                Err(error) => Err(error),
+                Ok(()) => control.execute(&database, &sql).await,
+            };
+            let cancelled = control.token.is_cancelled();
+            match &result {
+                Ok(outcome) => {
+                    let status = if outcome.stats.response_error.is_some() {
+                        Status::Failed
+                    } else {
+                        Status::Succeeded
+                    };
+                    control
+                        .finish_history(
+                            history,
+                            status,
+                            Certainty::Confirmed,
+                            Some(
+                                outcome
+                                    .result_sets
+                                    .iter()
+                                    .map(|set| set.affected_rows)
+                                    .sum(),
+                            ),
+                            Some(outcome.stats.fetched_row_count),
+                            Some(outcome.stats.total().as_millis()),
+                        )
+                        .await;
+                }
+                Err(error) => {
+                    control
+                        .finish_history(
+                            history,
+                            Status::Failed,
+                            query_error_certainty(database.kind(), &sql, error),
+                            None,
+                            None,
+                            None,
+                        )
+                        .await;
+                }
+            }
+            let action = if is_bigquery && cancelled {
+                let message = match result {
+                    Err(error) => error.output_message(),
+                    Ok(_) => "BigQuery job completed before cancellation was observed; results were not collected".into(),
+                };
+                Action::QueryCancellationCompleted {
+                    tab_id,
+                    generation,
+                    connection: expected,
+                    message,
+                }
+            } else {
+                match result {
+                    Ok(outcome) => Action::QueryFinished {
+                        tab_id,
+                        generation,
+                        connection: expected,
+                        outcome,
+                    },
+                    Err(error) => Action::QueryFailed {
+                        tab_id,
+                        generation,
+                        connection: expected,
+                        message: error.output_message(),
+                    },
+                }
+            };
+            drop(control);
+            let _ = sender.send(action);
+        });
+        self.query_tasks.insert((tab_id, generation), task);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn run_query_page(
+        &mut self,
+        expected: ConnectionIdentity,
+        target: ExecutionTarget,
+        tab_id: Uuid,
+        generation: u64,
+        console_id: Uuid,
+        source_sql: String,
+        dialect: SqlDialect,
+        page: PageRequest,
+    ) {
+        let sender = self.event_sender.clone();
+        let connection = Arc::clone(&self.connection);
+        let duckdb_sessions = Arc::clone(&self.duckdb_sessions);
+        let recorder = self.history_recorder.clone();
+        let control = self.register_query((tab_id, generation), expected, console_id);
+        let task = tokio::spawn(async move {
+            let result =
+                match console_database(connection, duckdb_sessions, &control, &target).await {
+                    Err(message) => Err(message),
+                    Ok(database) => {
+                        control
+                            .page(&database, &target, recorder.as_ref(), page, |page| {
+                                sql::build_paginated_query(&source_sql, dialect, page)
+                            })
+                            .await
+                    }
+                };
+            drop(control);
+            let _ = sender.send(match result {
+                Ok((outcome, pagination)) => Action::QueryPageFinished {
+                    tab_id,
+                    generation,
+                    connection: expected,
+                    outcome,
+                    pagination,
+                },
+                Err(message) => Action::QueryPageFailed {
+                    tab_id,
+                    generation,
+                    connection: expected,
+                    message,
+                },
+            });
+        });
+        self.query_tasks.insert((tab_id, generation), task);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn run_derived_query(
+        &mut self,
+        expected: ConnectionIdentity,
+        target: ExecutionTarget,
+        tab_id: Uuid,
+        console_id: Uuid,
+        source_generation: u64,
+        derived_generation: u64,
+        sql: String,
+    ) {
+        let sender = self.event_sender.clone();
+        let connection = Arc::clone(&self.connection);
+        let duckdb_sessions = Arc::clone(&self.duckdb_sessions);
+        let control = self.register_query((tab_id, derived_generation), expected, console_id);
+        let task = tokio::spawn(async move {
+            let result =
+                match console_database(connection, duckdb_sessions, &control, &target).await {
+                    Err(message) => Err(message),
+                    Ok(database) => control
+                        .execute(&database, &sql)
+                        .await
+                        .map_err(|error| error.to_string()),
+                };
+            drop(control);
+            let _ = sender.send(match result {
+                Ok(outcome) => Action::DerivedQueryFinished {
+                    tab_id,
+                    source_generation,
+                    derived_generation,
+                    connection: expected,
+                    target,
+                    outcome,
+                },
+                Err(message) => Action::DerivedQueryFailed {
+                    tab_id,
+                    source_generation,
+                    derived_generation,
+                    connection: expected,
+                    target,
+                    message,
+                },
+            });
+        });
+        self.query_tasks.insert((tab_id, derived_generation), task);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn run_derived_query_page(
+        &mut self,
+        expected: ConnectionIdentity,
+        target: ExecutionTarget,
+        tab_id: Uuid,
+        console_id: Uuid,
+        source_generation: u64,
+        derived_generation: u64,
+        source_sql: String,
+        where_clause: String,
+        order_by_clause: String,
+        dialect: SqlDialect,
+        page: PageRequest,
+    ) {
+        let sender = self.event_sender.clone();
+        let connection = Arc::clone(&self.connection);
+        let duckdb_sessions = Arc::clone(&self.duckdb_sessions);
+        let control = self.register_query((tab_id, derived_generation), expected, console_id);
+        let task = tokio::spawn(async move {
+            let result =
+                match console_database(connection, duckdb_sessions, &control, &target).await {
+                    Err(message) => Err(message),
+                    Ok(database) => {
+                        control
+                            .page(&database, &target, None, page, |page| {
+                                sql::build_derived_paginated_query(
+                                    &source_sql,
+                                    &where_clause,
+                                    &order_by_clause,
+                                    dialect,
+                                    page,
+                                )
+                            })
+                            .await
+                    }
+                };
+            drop(control);
+            let _ = sender.send(match result {
+                Ok((outcome, pagination)) => Action::DerivedQueryPageFinished {
+                    tab_id,
+                    source_generation,
+                    derived_generation,
+                    connection: expected,
+                    target,
+                    outcome,
+                    pagination,
+                },
+                Err(message) => Action::DerivedQueryPageFailed {
+                    tab_id,
+                    source_generation,
+                    derived_generation,
+                    connection: expected,
+                    target,
+                    message,
+                },
+            });
+        });
+        self.query_tasks.insert((tab_id, derived_generation), task);
+    }
+}
+
+fn cancelled() -> DatabaseError {
+    DatabaseError {
+        category: ErrorCategory::Cancelled,
+        code: Some("cancelled".into()),
+        message: "Query cancelled".into(),
+        diagnostic: None,
+    }
+}
+
+async fn console_database(
+    connection: Arc<Mutex<HashMap<ConnectionKey, ActiveConnection>>>,
+    sessions: Arc<Mutex<DuckDbSessions>>,
+    control: &QueryControl,
+    target: &ExecutionTarget,
+) -> Result<DatabaseConnection, String> {
+    let database = active_database_for_target(connection, control.connection, target)
+        .await
+        .ok_or("Active connection does not match the execution target")?;
+    if !matches!(database, DatabaseConnection::DuckDb(_)) {
+        return Ok(database);
+    }
+    let mut sessions = sessions.lock().await;
+    if control.token.is_cancelled() {
+        return Err("Query cancelled".into());
+    }
+    sessions
+        .console_session(
+            control.connection,
+            target.clone(),
+            control.console_id,
+            database,
+        )
+        .map_err(|error| error.output_message())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn cancellation_does_not_wait_for_a_duckdb_transaction_to_release_its_session() {
+        let profile = crate::profile::import_connection_url("duckdb::memory:", None)
+            .unwrap()
+            .profile;
+        let database = DatabaseConnection::connect(&profile, None).await.unwrap();
+        let DatabaseConnection::DuckDb(adapter) = &database else {
+            unreachable!()
+        };
+        let transaction = adapter.transaction_backend().await.unwrap();
+        let control = QueryControl::new(
+            ConnectionIdentity {
+                profile_id: profile.id,
+                generation: 1,
+            },
+            Uuid::new_v4(),
+        );
+        let query = control.execute(&database, "SELECT 1");
+        tokio::pin!(query);
+        tokio::select! {
+            biased;
+            _ = &mut query => panic!("the transaction must hold the session permit"),
+            _ = tokio::task::yield_now() => {}
+        }
+        assert!(control.duckdb_operation().is_none());
+        control.cancel();
+        let error = tokio::time::timeout(Duration::from_secs(1), query)
+            .await
+            .expect("cancellation must not depend on the transaction ending")
+            .unwrap_err();
+        assert_eq!(error.category, ErrorCategory::Cancelled);
+        drop(transaction);
+        database.execute("SELECT 1").await.unwrap();
+    }
+}

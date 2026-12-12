@@ -442,6 +442,7 @@ pub struct UiState {
     pub(crate) result_area: Option<Rect>,
     pub(crate) activity_icons: icons::IconSet,
     pub(crate) grid_width_cache: Option<GridWidthCache>,
+    redis_table_cache: Option<redis_browser::RedisTableCache>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -616,6 +617,7 @@ impl UiState {
             result_area: None,
             activity_icons: icons::IconSet::default(),
             grid_width_cache: None,
+            redis_table_cache: None,
         }
     }
 
@@ -1211,6 +1213,9 @@ fn render_with_state_at(
     state.omni_viewport_rows = None;
     state.redis_keys_viewport_rows = None;
     state.redis_preview_viewport_rows = None;
+    if !is_redis_browser || layout.relation.is_none() {
+        state.redis_table_cache = None;
+    }
     state.redis_editor_viewport = None;
     state.ddl_editor_viewport = None;
     state.ddl_viewport = None;

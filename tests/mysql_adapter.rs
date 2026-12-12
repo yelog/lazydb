@@ -520,7 +520,9 @@ async fn catalog_page_exposes_scoped_mysql_objects_and_rich_metadata_when_config
             .iter()
             .map(|summary| (summary.group, summary.object_count))
             .collect::<std::collections::HashMap<_, _>>();
-        assert_eq!(groups.total_count, CatalogCount::Exact(5));
+        // MariaDB additionally exposes the sequences group.
+        let expected_groups = if imported.profile.kind == lazydb::profile::DatabaseKind::MariaDb { 6 } else { 5 };
+        assert_eq!(groups.total_count, CatalogCount::Exact(expected_groups));
         assert_count_delta(
             &baseline_counts,
             &counts,
@@ -802,6 +804,12 @@ async fn catalog_page_exposes_scoped_mysql_objects_and_rich_metadata_when_config
         let child_hit = search.hits.iter().find(|hit| hit.entry.kind == CatalogKind::Column).unwrap();
         assert!(!matches!(child_hit.entry.metadata, CatalogMetadata::None));
         assert_eq!(child_hit.ancestors.len(), 3);
+        // The prefix hits both tables, including equal column ordinals and
+        // PRIMARY indexes. Batch hydration must match the single-table page.
+        for expected in &children.entries {
+            let hit = search.hits.iter().find(|hit| hit.entry.id == expected.id).unwrap();
+            assert_eq!(&hit.entry, expected);
+        }
 
         let namespace_request = CatalogSearchRequest {
             query: selected_database.to_ascii_uppercase(),

@@ -7,6 +7,7 @@ use ratatui::{
     widgets::{Paragraph, Wrap},
 };
 
+use crate::db::{query::ResultSet, redis::read::RedisPageValue};
 use crate::model::editor::EditorMode;
 use crate::model::redis_browser::RedisValuePageState;
 use crate::{
@@ -306,15 +307,22 @@ pub fn render(
             wrap_area,
         );
     }
-    let table_view = tab.format.view() == crate::value_preview::ValueView::Table;
+    let previous = ui.redis_table_cache.take();
     if table_view {
         render_table_filter(frame, value_area, tab, ui, theme);
     }
     if table_view && let RedisValuePageState::Ready(page) = &tab.value_page {
-        let table = tab
-            .preview_table()
-            .unwrap_or_else(|| crate::value_preview::table::from_page(&page.value));
-        let result = redis_table_result(&table);
+        let cache = previous
+            .filter(|cached| {
+                cached.value == page.value && cached.filter == tab.value_filter.applied
+            })
+            .unwrap_or_else(|| {
+                // Merging a page or changing the filter can change natural column
+                // widths without changing the key generation or the row count.
+                ui.grid_width_cache = None;
+                RedisTableCache::new(&page.value, &tab.value_filter.applied)
+            });
+        let result = &cache.result;
         let grid_area = Rect::new(
             value_area.x,
             value_area.y.saturating_add(2),
@@ -325,8 +333,8 @@ pub fn render(
             frame,
             grid_area,
             tab.id,
-            &result,
-            0,
+            result,
+            tab.preview_generation,
             tab.preview_grid.clone(),
             &tab.preview_grid.column_widths,
             theme,
@@ -343,9 +351,6 @@ pub fn render(
             grid_area.width,
             1,
         );
-        let loaded_rows = crate::value_preview::table::from_page(&page.value)
-            .rows
-            .len();
         render_value_page_status(
             frame,
             status_area,
@@ -353,13 +358,14 @@ pub fn render(
             ui,
             theme,
             result.rows.len(),
-            loaded_rows,
+            cache.loaded_rows,
         );
         ui.redis_preview_viewport_rows = Some((
             tab.id,
             grid_area.height.saturating_sub(2) as usize,
             result.rows.len() + 1,
         ));
+        ui.redis_table_cache = Some(cache);
         return;
     }
     if table_view {
@@ -549,30 +555,56 @@ fn render_table_filter(
     );
 }
 
-fn redis_table_result(
-    table: &crate::value_preview::table::RedisTable,
-) -> crate::db::query::ResultSet {
-    crate::db::query::ResultSet {
-        columns: table
-            .columns
-            .iter()
-            .map(|name| crate::db::query::ColumnMeta {
-                name: name.clone(),
-                type_name: "REDIS".into(),
-            })
-            .collect(),
-        rows: table
-            .rows
-            .iter()
-            .map(|row| {
-                row.cells
-                    .iter()
-                    .cloned()
-                    .map(crate::db::value::CellValue::Text)
-                    .collect()
-            })
-            .collect(),
-        affected_rows: 0,
+/// One active table only. Compare the actual source bytes so even an in-place
+/// replacement with identical lengths invalidates both display and column widths.
+pub(super) struct RedisTableCache {
+    value: RedisPageValue,
+    filter: String,
+    loaded_rows: usize,
+    result: ResultSet,
+}
+
+impl std::fmt::Debug for RedisTableCache {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("RedisTableCache")
+            .field("loaded_rows", &self.loaded_rows)
+            .finish_non_exhaustive()
+    }
+}
+
+impl RedisTableCache {
+    fn new(value: &RedisPageValue, filter: &str) -> Self {
+        let table = crate::value_preview::table::from_page(value);
+        let loaded_rows = table.rows.len();
+        let table = table.filtered(filter);
+        let result = ResultSet {
+            columns: table
+                .columns
+                .into_iter()
+                .map(|name| crate::db::query::ColumnMeta {
+                    name,
+                    type_name: "REDIS".into(),
+                })
+                .collect(),
+            rows: table
+                .rows
+                .into_iter()
+                .map(|row| {
+                    row.cells
+                        .into_iter()
+                        .map(crate::db::value::CellValue::Text)
+                        .collect()
+                })
+                .collect(),
+            affected_rows: 0,
+        };
+        Self {
+            value: value.clone(),
+            filter: filter.to_owned(),
+            loaded_rows,
+            result,
+        }
     }
 }
 

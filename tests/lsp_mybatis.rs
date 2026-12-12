@@ -150,3 +150,47 @@ fn non_sql_xml_position_returns_no_sql_completion() {
     };
     assert!(list.items.is_empty());
 }
+
+#[test]
+fn xml_completion_with_unicode_maps_every_candidate_to_the_source_edit() {
+    let document =
+        xml("<mapper>\n<select>SELECT '😀', #{id,jdbcType=INTEGER}; D</select></mapper>");
+    let start = document.text.rfind('D').unwrap();
+    let positions = lazydb::lsp::position::PositionIndex::new(document.text.clone());
+    let CompletionResponse::List(list) = complete_document_with_embedded_sql(
+        &document,
+        positions.position(start + 1),
+        SqlDialect::Postgres,
+        &CompletionIndex::default(),
+        false,
+        CompletionContext::default(),
+    ) else {
+        panic!("expected completion list")
+    };
+    assert!(list.items.len() >= 2);
+    for item in list.items {
+        let Some(tower_lsp_server::ls_types::CompletionTextEdit::Edit(edit)) = item.text_edit
+        else {
+            panic!("expected text edit")
+        };
+        assert_eq!(edit.range, positions.range(start, start + 1));
+    }
+}
+
+#[test]
+fn xml_parameter_interior_does_not_expose_a_virtual_sql_edit() {
+    let document = xml("<select>SELECT #{id,jdbcType=INTEGER}, '😀'</select>");
+    let cursor = document.text.find("jdbcType").unwrap();
+    let CompletionResponse::List(list) = complete_document_with_embedded_sql(
+        &document,
+        Position::new(0, cursor as u32),
+        SqlDialect::Postgres,
+        &CompletionIndex::default(),
+        false,
+        CompletionContext::default(),
+    ) else {
+        panic!("expected completion list")
+    };
+    assert!(list.items.is_empty());
+    assert!(list.is_incomplete);
+}

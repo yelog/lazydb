@@ -163,6 +163,36 @@ impl RedisBrowserTab {
         )
     }
 
+    pub(crate) fn selected_preview_row(
+        &self,
+    ) -> Option<crate::value_preview::table::RedisTableRow> {
+        self.preview_table()?
+            .rows
+            .into_iter()
+            .nth(self.preview_grid.selected_row)
+    }
+
+    pub(crate) fn preview_grid_dimensions(&self) -> (usize, usize) {
+        use crate::db::redis::read::RedisPageValue;
+
+        let RedisValuePageState::Ready(page) = &self.value_page else {
+            return (0, 0);
+        };
+        // Navigation normally needs only lengths, not any formatted cell text.
+        if !self.value_filter.applied.is_empty() {
+            let table = crate::value_preview::table::from_page(&page.value)
+                .filtered(&self.value_filter.applied);
+            return (table.rows.len(), table.columns.len());
+        }
+        match &page.value {
+            RedisPageValue::String(_) => (1, 1),
+            RedisPageValue::Hash(rows) | RedisPageValue::SortedSet(rows) => (rows.len(), 2),
+            RedisPageValue::List(rows) => (rows.len(), 2),
+            RedisPageValue::Set(rows) => (rows.len(), 1),
+            RedisPageValue::Stream(rows) => (rows.len(), 2),
+        }
+    }
+
     pub fn begin_value_filter(&mut self) {
         self.value_filter
             .draft
@@ -182,10 +212,8 @@ impl RedisBrowserTab {
         self.value_filter.editing = false;
         self.preview_grid.selected_row = 0;
         self.preview_grid.row_offset = 0;
-        self.clamp_preview_grid(
-            self.preview_table().map_or(0, |table| table.rows.len()),
-            self.preview_table().map_or(0, |table| table.columns.len()),
-        );
+        let (rows, columns) = self.preview_grid_dimensions();
+        self.clamp_preview_grid(rows, columns);
     }
 
     pub fn clamp_preview_grid(&mut self, row_count: usize, column_count: usize) {

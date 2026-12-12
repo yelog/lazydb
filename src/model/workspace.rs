@@ -626,6 +626,9 @@ impl ExplorerState {
             .catalog
             .replace_entry(old, entry)
             .map_err(|error| error.to_string())?;
+        if let Some(index) = self.completion_indexes.get_mut(&profile_id) {
+            index.invalidate_catalog_source();
+        }
         self.normalized.reconcile_after_catalog_change(fallback);
         Ok(removed)
     }
@@ -995,6 +998,9 @@ impl ExplorerState {
             .catalog
             .merge_search_hit(&hit)
             .map_err(|error| error.to_string())?;
+        if let Some(index) = self.completion_indexes.get_mut(&profile_id) {
+            index.invalidate_catalog_source();
+        }
         self.normalized
             .expanded
             .insert(ExplorerNodeId::Profile(profile_id));

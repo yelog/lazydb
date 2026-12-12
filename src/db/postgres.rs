@@ -5,20 +5,16 @@
 #![allow(clippy::obfuscated_if_else)]
 #![allow(clippy::redundant_closure)]
 
-use std::{
-    collections::{HashMap, HashSet},
-    net::IpAddr,
-    str::FromStr,
-    time::{Duration, Instant},
-};
+use std::{collections::HashMap, net::IpAddr, str::FromStr, time::Duration};
 
 use chrono::{DateTime, NaiveDate, NaiveDateTime, NaiveTime, Utc};
+use futures_util::TryStreamExt;
 use secrecy::SecretString;
 use sha2::{Digest, Sha256};
 use sqlx::{
     AssertSqlSafe, Column, Connection, Executor, PgPool, Row, SqlSafeStr, Statement, TypeInfo,
     pool::PoolConnection,
-    postgres::{PgConnection, PgPoolOptions, PgRow, Postgres},
+    postgres::{PgConnection, PgPoolOptions, PgRow, Postgres, types::Oid},
     types::{BigDecimal, Json, ipnet::IpNet},
 };
 use sqlx_core::transaction::TransactionManager;
@@ -49,8 +45,8 @@ use super::{
         CatalogRequestKey, CatalogSearchHit, CatalogSearchPage, CatalogSearchRequest,
         CatalogTarget, CatalogValidationError, ColumnMetadata, ColumnMetadataCapabilities,
         ConstraintMembership, ConstraintMetadata, DdlProvenance, DiscoveredDatabase, IndexMetadata,
-        NamespaceModel, ObjectGroup, OptionalMetadata, QualifiedName, RelationDdl,
-        finalize_keyset_page,
+        NamespaceModel, ObjectGroup, OptionalMetadata, QualifiedName, RelationChildSelection,
+        RelationDdl, finalize_keyset_page,
     },
     catalog_drop::{
         CatalogDropError, CatalogDropExecutionTarget, CatalogDropPlan, CatalogDropRequest,
@@ -74,7 +70,9 @@ use super::{
         PrincipalMutationTarget, PrincipalPage, PrincipalPermission, PrincipalPermissionSource,
         PrincipalReadTarget, PrincipalScope,
     },
-    query::{ColumnMeta, QueryBudget, QueryOutcome, RELATION_PREVIEW_LIMIT, ResultSet},
+    query::{
+        ColumnMeta, QueryBudget, QueryOutcome, QueryOutcomeAccumulator, RELATION_PREVIEW_LIMIT,
+    },
     value::CellValue,
 };
 
@@ -142,7 +140,8 @@ WITH candidates AS (
            shobj_description(d.oid, 'pg_database') AS comment, NULL::text AS relation_comment,
            shobj_description(d.oid, 'pg_database') AS database_comment,
            NULL::text AS schema_comment,
-           current_database() AS qualified_path
+           -- Resolve the UNION as text. PostgreSQL name would truncate the full path.
+           current_database()::text AS qualified_path
     FROM pg_database d
     WHERE d.datname = current_database()
     UNION ALL
@@ -242,7 +241,8 @@ WITH candidates AS (
     FROM candidates
 ), ranked AS (
     SELECT *, CASE
-        WHEN search_name = $1 OR search_path = $1 OR right(search_path, length($1)) = $1 THEN 0
+        WHEN search_name = $1 OR search_path = $1
+          OR (length($1) > length(search_name) AND right(search_path, length($1)) = $1) THEN 0
         WHEN strpos(search_name, $1) = 1 OR strpos(search_path, $1) = 1 THEN 1
         WHEN strpos(search_name, $1) > 0 OR strpos(search_path, $1) > 0 THEN 2
         ELSE 3 END AS relevance
@@ -259,6 +259,27 @@ ORDER BY relevance, lower(qualified_path) COLLATE "C", qualified_path COLLATE "C
          kind COLLATE "C", object_oid
 LIMIT $4
 "#;
+
+const RELATION_INDEXES_SQL: &str = "SELECT idx.indrelid AS relation_oid, idx.indexrelid::bigint AS oid, ic.relname AS name, idx.indisunique AS is_unique, obj_description(idx.indexrelid, 'pg_class') AS comment, \
+    ARRAY(SELECT pg_get_indexdef(idx.indexrelid, key.ordinality::int, true) FROM unnest(idx.indkey) WITH ORDINALITY key(attnum, ordinality) WHERE key.ordinality <= idx.indnkeyatts ORDER BY key.ordinality) AS columns \
+    FROM pg_index idx JOIN pg_class ic ON ic.oid=idx.indexrelid WHERE idx.indrelid=ANY($1::oid[]) ORDER BY ic.relname COLLATE \"C\", idx.indexrelid";
+
+const RELATION_CONSTRAINTS_SQL: &str = "SELECT con.conrelid AS relation_oid, con.oid::bigint AS oid, con.conname AS name, con.contype::text AS constraint_type, obj_description(con.oid, 'pg_constraint') AS comment, \
+    ARRAY(SELECT a.attname FROM unnest(con.conkey) WITH ORDINALITY key(attnum, ordinality) JOIN pg_attribute a ON a.attrelid=con.conrelid AND a.attnum=key.attnum ORDER BY key.ordinality) AS columns, \
+    target_ns.nspname AS referenced_schema, target.relname AS referenced_relation, \
+    ARRAY(SELECT a.attname FROM unnest(con.confkey) WITH ORDINALITY key(attnum, ordinality) JOIN pg_attribute a ON a.attrelid=con.confrelid AND a.attnum=key.attnum ORDER BY key.ordinality) AS referenced_columns, \
+    CASE WHEN con.contype='c' THEN pg_get_constraintdef(con.oid, true) END AS check_expression \
+    FROM pg_constraint con LEFT JOIN pg_class target ON target.oid=con.confrelid LEFT JOIN pg_namespace target_ns ON target_ns.oid=target.relnamespace \
+    WHERE con.conrelid=ANY($1::oid[]) AND con.contype IN ('p','u','f','c') ORDER BY con.conname COLLATE \"C\", con.oid";
+
+const RELATION_COLUMNS_SQL: &str = "SELECT a.attrelid AS relation_oid, a.attnum::int AS ordinal_position, a.attname AS name, format_type(a.atttypid,a.atttypmod) AS native_type, \
+    t.typcategory::text AS type_family, NOT a.attnotnull AS nullable, pg_get_expr(d.adbin,d.adrelid) AS expression, \
+    a.attidentity::text AS identity_kind, a.attgenerated::text AS generated_kind, col_description(a.attrelid,a.attnum) AS comment, \
+    CASE WHEN a.atttypmod >= 4 AND t.typname IN ('varchar','bpchar') THEN (a.atttypmod - 4)::bigint END AS character_length, \
+    CASE WHEN a.attcollation <> 0 THEN coll_ns.nspname || '.' || coll.collname END AS collation \
+    FROM pg_attribute a JOIN pg_type t ON t.oid=a.atttypid LEFT JOIN pg_attrdef d ON d.adrelid=a.attrelid AND d.adnum=a.attnum \
+    LEFT JOIN pg_collation coll ON coll.oid=a.attcollation LEFT JOIN pg_namespace coll_ns ON coll_ns.oid=coll.collnamespace \
+    WHERE a.attrelid=ANY($1::oid[]) AND a.attnum>0 AND NOT a.attisdropped ORDER BY a.attnum";
 
 #[derive(Clone, Debug)]
 pub struct PostgresAdapter {
@@ -4903,33 +4924,24 @@ LIMIT 2001
         let truncated = candidates.len() > request.limit;
         candidates.truncate(request.limit);
 
-        let relation_ids = candidates
-            .iter()
-            .filter_map(|candidate| candidate_relation_id(self.connection_id, candidate))
-            .collect::<HashSet<_>>();
-        let mut children = HashMap::new();
-        for relation in &relation_ids {
-            let [database, schema, _, oid] = relation.native_path.as_slice() else {
-                return Err(catalog_internal(
-                    "invalid PostgreSQL search relation identity",
-                ));
-            };
-            let relation_oid = oid
-                .parse::<i64>()
-                .map_err(|_| catalog_internal("invalid PostgreSQL search relation OID"))?;
-            for child in self
-                .load_relation_children_entries(
-                    connection,
-                    database,
-                    schema,
-                    relation_oid,
-                    relation,
-                )
-                .await?
-            {
-                children.insert(child.id.clone(), child);
+        let mut selections = HashMap::<Oid, (CatalogId, RelationChildSelection)>::new();
+        for candidate in &candidates {
+            if let Some(relation) = candidate_relation_id(self.connection_id, candidate) {
+                let oid = relation_oid(candidate.relation_oid.ok_or_else(|| {
+                    catalog_internal("PostgreSQL search child has no owner OID")
+                })?)?;
+                selections
+                    .entry(oid)
+                    .or_insert_with(|| (relation, RelationChildSelection::default()))
+                    .1
+                    .include(candidate.kind);
             }
         }
+        let children = Self::load_relation_children_batch(connection, selections)
+            .await?
+            .into_iter()
+            .map(|child| (child.id.clone(), child))
+            .collect();
 
         let mut hits = Vec::with_capacity(candidates.len());
         for candidate in candidates {
@@ -5372,11 +5384,11 @@ LIMIT 2001
         request: &CatalogRequest,
         relation: &CatalogId,
     ) -> Result<CatalogPage, DatabaseError> {
-        let (database, schema, _, relation_oid, _, _) = self
+        let (_, _, _, relation_oid, _, _) = self
             .verify_relation(connection, relation, &request.key.target)
             .await?;
         let mut entries = self
-            .load_relation_children_entries(connection, &database, &schema, relation_oid, relation)
+            .load_relation_children_entries(connection, relation_oid, relation)
             .await?;
         let total_count = exact_count(entries.len())?;
         let next_cursor =
@@ -5387,13 +5399,85 @@ LIMIT 2001
     async fn load_relation_children_entries(
         &self,
         connection: &mut PgConnection,
-        database: &str,
-        schema: &str,
-        relation_oid: i64,
+        oid: i64,
         relation: &CatalogId,
     ) -> Result<Vec<CatalogEntry>, DatabaseError> {
-        let indexes = self.load_pg_indexes(connection, relation_oid).await?;
-        let constraints = self.load_pg_constraints(connection, relation_oid).await?;
+        let selection = HashMap::from([(
+            relation_oid(oid)?,
+            (relation.clone(), RelationChildSelection::ALL),
+        )]);
+        Self::load_relation_children_batch(connection, selection).await
+    }
+
+    // OIDs are unique within the database of this read-only snapshot. Run at
+    // most one query per child type, scoped to owners on the requested page.
+    async fn load_relation_children_batch(
+        connection: &mut PgConnection,
+        selections: HashMap<Oid, (CatalogId, RelationChildSelection)>,
+    ) -> Result<Vec<CatalogEntry>, DatabaseError> {
+        let owners = |include: fn(RelationChildSelection) -> bool| {
+            selections
+                .iter()
+                .filter_map(|(oid, (_, selection))| include(*selection).then_some(*oid))
+                .collect()
+        };
+        let mut indexes =
+            Self::relation_child_rows(connection, RELATION_INDEXES_SQL, owners(|s| s.indexes))
+                .await?;
+        let mut constraints = Self::relation_child_rows(
+            connection,
+            RELATION_CONSTRAINTS_SQL,
+            owners(|s| s.keys || s.checks),
+        )
+        .await?;
+        let mut columns =
+            Self::relation_child_rows(connection, RELATION_COLUMNS_SQL, owners(|s| s.columns))
+                .await?;
+        let mut entries = Vec::new();
+        for (oid, (relation, _)) in selections {
+            let [database, schema, _, _] = relation.native_path.as_slice() else {
+                return Err(catalog_internal("invalid PostgreSQL relation identity"));
+            };
+            let indexes = Self::decode_pg_indexes(indexes.remove(&oid).unwrap_or_default())?;
+            let constraints =
+                Self::decode_pg_constraints(constraints.remove(&oid).unwrap_or_default())?;
+            let rows = columns.remove(&oid).unwrap_or_default();
+            entries.extend(Self::relation_child_entries(
+                database,
+                schema,
+                &relation,
+                indexes,
+                constraints,
+                rows,
+            )?);
+        }
+        Ok(entries)
+    }
+
+    async fn relation_child_rows(
+        connection: &mut PgConnection,
+        sql: &'static str,
+        owners: Vec<Oid>,
+    ) -> Result<HashMap<Oid, Vec<PgRow>>, DatabaseError> {
+        let mut grouped = HashMap::<Oid, Vec<PgRow>>::new();
+        if !owners.is_empty() {
+            let mut rows = sqlx::query(sql).bind(owners).fetch(&mut *connection);
+            while let Some(row) = rows.try_next().await.map_err(sql_error)? {
+                let oid = row.try_get("relation_oid").map_err(decode_error)?;
+                grouped.entry(oid).or_default().push(row);
+            }
+        }
+        Ok(grouped)
+    }
+
+    fn relation_child_entries(
+        database: &str,
+        schema: &str,
+        relation: &CatalogId,
+        indexes: Vec<PgIndexInfo>,
+        constraints: Vec<PgConstraintInfo>,
+        rows: Vec<PgRow>,
+    ) -> Result<Vec<CatalogEntry>, DatabaseError> {
         let mut memberships: HashMap<String, Vec<ConstraintMembership>> = HashMap::new();
         let mut entries = Vec::new();
 
@@ -5467,16 +5551,6 @@ LIMIT 2001
             );
         }
 
-        let rows = sqlx::query(
-            "SELECT a.attnum::int AS ordinal_position, a.attname AS name, format_type(a.atttypid,a.atttypmod) AS native_type, \
-             t.typcategory::text AS type_family, NOT a.attnotnull AS nullable, pg_get_expr(d.adbin,d.adrelid) AS expression, \
-             a.attidentity::text AS identity_kind, a.attgenerated::text AS generated_kind, col_description(a.attrelid,a.attnum) AS comment, \
-             CASE WHEN a.atttypmod >= 4 AND t.typname IN ('varchar','bpchar') THEN (a.atttypmod - 4)::bigint END AS character_length, \
-             CASE WHEN a.attcollation <> 0 THEN coll_ns.nspname || '.' || coll.collname END AS collation \
-             FROM pg_attribute a JOIN pg_type t ON t.oid=a.atttypid LEFT JOIN pg_attrdef d ON d.adrelid=a.attrelid AND d.adnum=a.attnum \
-             LEFT JOIN pg_collation coll ON coll.oid=a.attcollation LEFT JOIN pg_namespace coll_ns ON coll_ns.oid=coll.collnamespace \
-             WHERE a.attrelid=$1::oid AND a.attnum>0 AND NOT a.attisdropped ORDER BY a.attnum"
-        ).bind(relation_oid).fetch_all(&mut *connection).await.map_err(sql_error)?;
         for row in rows {
             let ordinal: i32 = row.try_get("ordinal_position").map_err(decode_error)?;
             let name: String = row.try_get("name").map_err(decode_error)?;
@@ -5668,13 +5742,9 @@ LIMIT 2001
         let target = CatalogTarget::RelationChildren {
             relation: relation.clone(),
         };
-        let (_, schema, name, _, _, supports_xmin) = self
+        let (database, schema, name, _, _, supports_xmin) = self
             .verify_relation(&mut connection, relation, &target)
             .await?;
-        let database: String = sqlx::query_scalar("SELECT current_database()")
-            .fetch_one(&mut *connection)
-            .await
-            .map_err(sql_error)?;
         if !self.catalog_scope.allows_schema(&database, &schema) {
             return Err(catalog_target_not_found(&target));
         }
@@ -5710,7 +5780,7 @@ LIMIT 2001
             page.size.lookahead_limit(),
             page.offset
         );
-        let started = Instant::now();
+        let mut preview = QueryOutcomeAccumulator::for_preview(page);
         let statement = connection
             .prepare(AssertSqlSafe(sql.clone()).into_sql_str())
             .await
@@ -5736,47 +5806,34 @@ LIMIT 2001
                 ));
             }
         }
-        let mut rows = statement
-            .query()
-            .fetch_all(&mut *connection)
-            .await
-            .map_err(sql_error)?;
-        let fetched_len = rows.len();
-        rows.truncate(page.size.get());
-        let row_versions = if supports_xmin {
-            let mut versions = Vec::with_capacity(rows.len());
-            for row in &rows {
-                let value: String = row.try_get(row.len() - 1).map_err(decode_error)?;
+        preview.prepared_metadata(columns);
+        let mut row_versions = supports_xmin.then(Vec::new);
+        let mut rows = statement.query().fetch(&mut *connection);
+        while let Some(row) = rows.try_next().await.map_err(sql_error)? {
+            if !preview.push_preview_row(|| {
+                let mut values = decode_row(&row);
+                if supports_xmin {
+                    values.pop();
+                }
+                values
+            }) {
+                // Do not drain the rest of a potentially huge page on pool return.
+                drop(rows);
+                connection.close_on_drop();
+                break;
+            }
+            if !preview.budget_exhausted()
+                && let Some(versions) = &mut row_versions
+            {
+                let value: &str = row.try_get(row.len() - 1).map_err(decode_error)?;
                 versions.push(crate::db::mutation::RowVersion::PostgresXmin(
                     value.parse().map_err(|_| {
                         catalog_internal("PostgreSQL returned an invalid row version")
                     })?,
                 ));
             }
-            Some(versions)
-        } else {
-            None
-        };
-        let result_set = ResultSet {
-            columns,
-            rows: rows
-                .iter()
-                .map(|row| {
-                    let mut values = decode_row(row);
-                    if supports_xmin {
-                        values.pop();
-                    }
-                    values
-                })
-                .collect(),
-            affected_rows: 0,
-        };
-        Ok(crate::db::RelationPreview {
-            sql,
-            result: QueryOutcome::from_result_set(result_set, started.elapsed(), Duration::ZERO),
-            pagination: relation_pagination(page, fetched_len, total),
-            row_versions,
-        })
+        }
+        Ok(preview.finish_preview(sql, page, total, row_versions))
     }
 
     pub async fn relation_ddl(&self, relation: &CatalogId) -> Result<RelationDdl, DatabaseError> {
@@ -5832,7 +5889,7 @@ LIMIT 2001
             page_size: RELATION_PREVIEW_LIMIT,
         };
         let mut children_entries = self
-            .load_relation_children_entries(connection, &database, &schema, relation_oid, relation)
+            .load_relation_children_entries(connection, relation_oid, relation)
             .await?;
         let children_total = exact_count(children_entries.len())?;
         let children_cursor = paginate_in_memory(
@@ -6014,20 +6071,7 @@ LIMIT 2001
         })
     }
 
-    async fn load_pg_indexes(
-        &self,
-        connection: &mut PgConnection,
-        relation_oid: i64,
-    ) -> Result<Vec<PgIndexInfo>, DatabaseError> {
-        let rows = sqlx::query(
-            "SELECT idx.indexrelid::bigint AS oid, ic.relname AS name, idx.indisunique AS is_unique, obj_description(idx.indexrelid, 'pg_class') AS comment, \
-             ARRAY(SELECT pg_get_indexdef(idx.indexrelid, key.ordinality::int, true) FROM unnest(idx.indkey) WITH ORDINALITY key(attnum, ordinality) WHERE key.ordinality <= idx.indnkeyatts ORDER BY key.ordinality) AS columns \
-             FROM pg_index idx JOIN pg_class ic ON ic.oid=idx.indexrelid WHERE idx.indrelid=$1::oid ORDER BY ic.relname COLLATE \"C\", idx.indexrelid",
-        )
-        .bind(relation_oid)
-        .fetch_all(&mut *connection)
-        .await
-        .map_err(sql_error)?;
+    fn decode_pg_indexes(rows: Vec<PgRow>) -> Result<Vec<PgIndexInfo>, DatabaseError> {
         rows.into_iter()
             .map(|row| {
                 Ok(PgIndexInfo {
@@ -6041,24 +6085,7 @@ LIMIT 2001
             .collect()
     }
 
-    async fn load_pg_constraints(
-        &self,
-        connection: &mut PgConnection,
-        relation_oid: i64,
-    ) -> Result<Vec<PgConstraintInfo>, DatabaseError> {
-        let rows = sqlx::query(
-            "SELECT con.oid::bigint AS oid, con.conname AS name, con.contype::text AS constraint_type, obj_description(con.oid, 'pg_constraint') AS comment, \
-             ARRAY(SELECT a.attname FROM unnest(con.conkey) WITH ORDINALITY key(attnum, ordinality) JOIN pg_attribute a ON a.attrelid=con.conrelid AND a.attnum=key.attnum ORDER BY key.ordinality) AS columns, \
-             target_ns.nspname AS referenced_schema, target.relname AS referenced_relation, \
-             ARRAY(SELECT a.attname FROM unnest(con.confkey) WITH ORDINALITY key(attnum, ordinality) JOIN pg_attribute a ON a.attrelid=con.confrelid AND a.attnum=key.attnum ORDER BY key.ordinality) AS referenced_columns, \
-             CASE WHEN con.contype='c' THEN pg_get_constraintdef(con.oid, true) END AS check_expression \
-             FROM pg_constraint con LEFT JOIN pg_class target ON target.oid=con.confrelid LEFT JOIN pg_namespace target_ns ON target_ns.oid=target.relnamespace \
-             WHERE con.conrelid=$1::oid AND con.contype IN ('p','u','f','c') ORDER BY con.conname COLLATE \"C\", con.oid",
-        )
-        .bind(relation_oid)
-        .fetch_all(&mut *connection)
-        .await
-        .map_err(sql_error)?;
+    fn decode_pg_constraints(rows: Vec<PgRow>) -> Result<Vec<PgConstraintInfo>, DatabaseError> {
         rows.into_iter()
             .map(|row| {
                 let native: String = row.try_get("constraint_type").map_err(decode_error)?;
@@ -6369,18 +6396,6 @@ fn append_preview_options(
         sql.push_str(" ORDER BY ");
         sql.push_str(clause);
     }
-}
-
-fn relation_pagination(
-    page: crate::model::pagination::PageRequest,
-    fetched_len: usize,
-    total: Option<u64>,
-) -> crate::model::pagination::ResultPagination {
-    let mut pagination = crate::model::pagination::ResultPagination::from_page(page, fetched_len);
-    if let Some(total) = total {
-        pagination.total = crate::model::pagination::TotalRows::Exact(total);
-    }
-    pagination
 }
 
 fn relation_count_sql(sql: &str) -> String {
@@ -7162,6 +7177,12 @@ fn decode_search_candidate(row: PgRow) -> Result<PgSearchCandidate, DatabaseErro
     })
 }
 
+fn relation_oid(value: i64) -> Result<Oid, DatabaseError> {
+    u32::try_from(value)
+        .map(Oid)
+        .map_err(|_| catalog_internal("invalid PostgreSQL relation OID"))
+}
+
 fn candidate_relation_id(profile_id: Uuid, candidate: &PgSearchCandidate) -> Option<CatalogId> {
     if !candidate.kind.is_relation_child() {
         return None;
@@ -7884,6 +7905,25 @@ mod tests {
     use crate::db::transport::ConnectionRoute;
     use sqlx::postgres::types::PgInterval;
     use uuid::Uuid;
+
+    #[test]
+    fn relation_child_batch_binds_native_oid_arrays_and_returns_each_owner() {
+        use sqlparser::{dialect::PostgreSqlDialect, parser::Parser};
+        for (column, sql) in [
+            ("idx.indrelid", super::RELATION_INDEXES_SQL),
+            ("con.conrelid", super::RELATION_CONSTRAINTS_SQL),
+            ("a.attrelid", super::RELATION_COLUMNS_SQL),
+        ] {
+            assert_eq!(
+                Parser::parse_sql(&PostgreSqlDialect {}, sql).unwrap().len(),
+                1
+            );
+            assert!(sql.contains(&format!("{column} AS relation_oid")));
+            assert!(sql.contains(&format!("{column}=ANY($1::oid[])")));
+        }
+        assert!(super::relation_oid(-1).is_err());
+        assert_eq!(super::relation_oid(u32::MAX.into()).unwrap().0, u32::MAX);
+    }
 
     #[tokio::test]
     async fn direct_connect_rejects_ssh_profiles_before_network_io() {

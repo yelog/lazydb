@@ -1080,6 +1080,25 @@ fn render_data(
             .edit
             .as_ref()
             .map_or(result.rows.len(), |edit| edit.rows.len());
+        let limit_notice = (snapshot.value.result.stats.truncated
+            && snapshot.value.pagination.visible_rows < snapshot.value.pagination.page_size.get())
+        .then(|| {
+            let page = snapshot.value.pagination;
+            if page.visible_rows == 0 {
+                let next = if page.has_next {
+                    " · Next skips this row"
+                } else {
+                    ""
+                };
+                format!(
+                    "Row {} exceeds preview limit{next}",
+                    page.offset.saturating_add(1)
+                )
+            } else {
+                "Preview limit reached · Next continues from the first unseen row".to_owned()
+            }
+        });
+        let status = status.or_else(|| limit_notice.as_deref().map(|text| (text, false, false)));
         let block = panel_block(" RELATION DATA ", app.focus == Focus::Results, theme);
         let inner = block.inner(area);
         frame.render_widget(block, area);
@@ -1127,7 +1146,7 @@ fn render_data(
             body[2],
             tab.id,
             result,
-            tab.generation,
+            tab.data_revision,
             tab.grid.clone(),
             &tab.grid.column_widths,
             theme,

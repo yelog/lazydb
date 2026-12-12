@@ -1,7 +1,11 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use tokio::sync::{Mutex, OnceCell};
+use futures_util::{StreamExt, stream};
+use tokio::{
+    sync::{Mutex, OnceCell, Semaphore},
+    time::{Instant, timeout_at},
+};
 
 use crate::sql::CompletionIndex;
 use crate::{
@@ -130,10 +134,8 @@ type Clock = std::sync::Arc<dyn Fn() -> std::time::Instant + Send + Sync>;
 
 #[derive(Clone, Debug)]
 struct TargetLoad {
-    entries: Arc<Vec<CatalogEntry>>,
-    loaded_at: Option<std::time::Instant>,
-    error: Option<String>,
-    attempted_at: std::time::Instant,
+    outcome: TargetLoadOutcome,
+    expires_at: std::time::Instant,
 }
 
 #[derive(Clone, Debug)]
@@ -142,12 +144,38 @@ pub struct TargetLoadOutcome {
     pub incomplete: bool,
 }
 
+// The target cache replaces the entire Arc on expiry. Keeping the handles
+// prevents pointer reuse and ties the index to the exact visible batches.
+#[derive(Default)]
+struct BaseIndexCache {
+    sources: Vec<Arc<Vec<CatalogEntry>>>,
+    index: Option<CompletionIndex>,
+}
+
+impl BaseIndexCache {
+    fn take_matching(&mut self, sources: &[Arc<Vec<CatalogEntry>>]) -> Option<CompletionIndex> {
+        if self.sources.len() == sources.len()
+            && self
+                .sources
+                .iter()
+                .zip(sources)
+                .all(|(a, b)| Arc::ptr_eq(a, b))
+        {
+            self.index.take()
+        } else {
+            None
+        }
+    }
+}
+
 pub struct CatalogTargetService {
     loader: Arc<dyn CatalogTargetLoader>,
     scope: CatalogScope,
     database: Option<String>,
     schema: Option<String>,
     targets: Mutex<HashMap<CatalogTarget, Arc<OnceCell<TargetLoad>>>>,
+    load_permits: Semaphore,
+    base_index: std::sync::Mutex<BaseIndexCache>,
     clock: Clock,
 }
 
@@ -190,6 +218,8 @@ impl CatalogTargetService {
             database,
             schema,
             targets: Mutex::new(HashMap::new()),
+            load_permits: Semaphore::new(CATALOG_MAX_CONCURRENCY),
+            base_index: Default::default(),
             clock,
         }
     }
@@ -202,38 +232,48 @@ impl CatalogTargetService {
     }
 
     pub async fn ensure(self: &Arc<Self>, target: CatalogTarget) -> TargetLoadOutcome {
-        loop {
-            let cell = {
-                let mut targets = self.targets.lock().await;
-                let cell = targets
-                    .entry(target.clone())
-                    .or_insert_with(|| Arc::new(OnceCell::new()))
-                    .clone();
-                if let Some(state) = cell.get() {
-                    let now = (self.clock)();
-                    let retry_out = state.error.is_some()
-                        && now.duration_since(state.attempted_at) >= CATALOG_RETRY_COOLDOWN;
-                    let expired = state.error.is_none()
-                        && state
-                            .loaded_at
-                            .is_none_or(|loaded_at| now.duration_since(loaded_at) >= CATALOG_TTL);
-                    if retry_out || expired {
-                        targets.remove(&target);
-                        continue;
-                    }
-                    return TargetLoadOutcome {
-                        entries: state.entries.clone(),
-                        incomplete: state.error.is_some(),
-                    };
+        let cell = {
+            let mut targets = self.targets.lock().await;
+            let cell = targets
+                .entry(target.clone())
+                .or_insert_with(|| Arc::new(OnceCell::new()));
+            if let Some(state) = cell.get() {
+                if (self.clock)() < state.expires_at {
+                    return state.outcome.clone();
                 }
-                cell
-            };
-            let state = self.load_cell(&cell, &target).await;
-            let state = state.get().expect("cell loaded");
-            return TargetLoadOutcome {
-                entries: state.entries.clone(),
-                incomplete: state.error.is_some(),
-            };
+                *cell = Arc::new(OnceCell::new());
+            }
+            cell.clone()
+        };
+        cell.get_or_init(|| self.load_target(target))
+            .await
+            .outcome
+            .clone()
+    }
+
+    async fn load_target(&self, target: CatalogTarget) -> TargetLoad {
+        // Share the limit across overlapping requests. Cache hits and waiters
+        // on an in-progress target must not consume a second permit.
+        let _permit = self
+            .load_permits
+            .acquire()
+            .await
+            .expect("catalog semaphore never closed");
+        let attempted_at = (self.clock)();
+        let (entries, incomplete) = match self.loader.load(target, &self.scope).await {
+            Ok(entries) => (entries, false),
+            Err(error) => (Vec::new(), !is_unsupported_catalog_error(&error)),
+        };
+        TargetLoad {
+            outcome: TargetLoadOutcome {
+                entries: Arc::new(entries),
+                incomplete,
+            },
+            expires_at: if incomplete {
+                attempted_at + CATALOG_RETRY_COOLDOWN
+            } else {
+                (self.clock)() + CATALOG_TTL
+            },
         }
     }
 
@@ -242,49 +282,46 @@ impl CatalogTargetService {
         targets: Vec<CatalogTarget>,
         budget: std::time::Duration,
     ) -> (Vec<Arc<Vec<CatalogEntry>>>, bool) {
-        let deadline = (self.clock)() + budget;
-        let semaphore = Arc::new(tokio::sync::Semaphore::new(CATALOG_MAX_CONCURRENCY));
-        let mut results: Vec<Arc<Vec<CatalogEntry>>> = Vec::new();
-        let mut incomplete = false;
-        let mut awaited = targets
-            .into_iter()
-            .filter(|_| {
-                let within = (self.clock)() < deadline;
-                if !within {
-                    incomplete = true;
-                }
-                within
-            })
-            .collect::<Vec<_>>();
-        while !awaited.is_empty() {
-            let batch = std::mem::take(&mut awaited);
-            let mut tasks = tokio::task::JoinSet::new();
-            for target in batch {
-                let service = self.clone();
-                let semaphore = semaphore.clone();
-                tasks.spawn(async move {
-                    let _permit = semaphore.acquire_owned().await.ok();
-                    service.ensure(target).await
-                });
-            }
-            let remaining = deadline.saturating_duration_since((self.clock)());
-            if remaining.is_zero() {
-                tasks.abort_all();
-                incomplete = true;
-                break;
-            }
-            match tokio::time::timeout(
-                remaining,
-                drain_targets(&mut tasks, &mut results, &mut incomplete),
-            )
+        self.ensure_many_until(targets, Instant::now() + budget)
             .await
-            {
-                Ok(()) => {}
-                Err(_) => {
-                    tasks.abort_all();
-                    incomplete = true;
+    }
+
+    async fn ensure_many_until(
+        self: &Arc<Self>,
+        mut targets: Vec<CatalogTarget>,
+        deadline: Instant,
+    ) -> (Vec<Arc<Vec<CatalogEntry>>>, bool) {
+        let mut results = Vec::new();
+        let mut incomplete = false;
+        // A block of slow misses must not hide cached results later in the batch.
+        if !targets.is_empty() {
+            let cache = self.targets.lock().await;
+            let now = (self.clock)();
+            targets.retain(|target| {
+                if let Some(state) = cache.get(target).and_then(|cell| cell.get())
+                    && now < state.expires_at
+                {
+                    incomplete |= state.outcome.incomplete;
+                    results.push(state.outcome.entries.clone());
+                    return false;
                 }
+                true
+            });
+        }
+        if targets.is_empty() || deadline <= Instant::now() {
+            return (results, incomplete || !targets.is_empty());
+        }
+        let mut pending = stream::iter(targets)
+            .map(|target| self.ensure(target))
+            .buffer_unordered(CATALOG_MAX_CONCURRENCY);
+        let collect = async {
+            while let Some(outcome) = pending.next().await {
+                incomplete |= outcome.incomplete;
+                results.push(outcome.entries);
             }
+        };
+        if timeout_at(deadline, collect).await.is_err() {
+            incomplete = true;
         }
         (results, incomplete)
     }
@@ -294,42 +331,100 @@ impl CatalogTargetService {
         context: crate::sql::CompletionContext<'_>,
         qualifiers: &[String],
     ) -> (Vec<CatalogEntry>, bool) {
-        let mut targets = vec![CatalogTarget::Databases];
-        let databases = self.ensure(CatalogTarget::Databases).await;
-        let databases_incomplete = databases.incomplete;
-        let database_names: Vec<CatalogId> = databases
-            .entries
-            .iter()
-            .filter(|entry| entry.kind == CatalogKind::Database)
-            .map(|entry| entry.id.clone())
-            .collect();
-        let mut current: Option<String> = context.database.map(str::to_owned);
-        if current.is_none() {
-            current = databases
+        let (batches, incomplete) = self
+            .warm_until(context, qualifiers, Instant::now() + CATALOG_IO_BUDGET)
+            .await;
+        (
+            batches
+                .iter()
+                .flat_map(|batch| batch.iter().cloned())
+                .collect(),
+            incomplete,
+        )
+    }
+
+    /// The caller owns the working index. Overlapping completions can build
+    /// independently, without holding a cache lock across I/O or SQL parsing.
+    pub(super) fn take_index(&self, batches: &[Arc<Vec<CatalogEntry>>]) -> CompletionIndex {
+        let cached = self.base_index.lock().unwrap().take_matching(batches);
+        cached.unwrap_or_else(|| {
+            CompletionIndex::from_catalog_batches(batches.iter().map(|batch| batch.as_slice()))
+        })
+    }
+
+    pub(super) fn return_index(
+        &self,
+        sources: Vec<Arc<Vec<CatalogEntry>>>,
+        mut index: CompletionIndex,
+        base_len: usize,
+    ) {
+        index.truncate(base_len);
+        let previous = std::mem::replace(
+            &mut *self.base_index.lock().unwrap(),
+            BaseIndexCache {
+                sources,
+                index: Some(index),
+            },
+        );
+        drop(previous);
+    }
+
+    pub(super) async fn warm_until(
+        self: &Arc<Self>,
+        context: crate::sql::CompletionContext<'_>,
+        qualifiers: &[String],
+        deadline: Instant,
+    ) -> (Vec<Arc<Vec<CatalogEntry>>>, bool) {
+        let Ok(databases) = timeout_at(deadline, self.ensure(CatalogTarget::Databases)).await
+        else {
+            return (Vec::new(), true);
+        };
+        let by_name = |name: &str| {
+            databases
+                .entries
+                .iter()
+                .find(|entry| {
+                    entry.kind == CatalogKind::Database
+                        && entry
+                            .id
+                            .native_path
+                            .first()
+                            .is_some_and(|part| part.eq_ignore_ascii_case(name))
+                })
+                .map(|entry| &entry.id)
+        };
+        let current = match context.database {
+            Some(name) => by_name(name),
+            None => databases
                 .entries
                 .iter()
                 .find(|entry| entry.kind == CatalogKind::Database)
-                .map(|entry| entry.qualified_name.object.clone());
-        }
-        if let Some(current_name) = current
-            && let Some(database) = database_names
-                .iter()
-                .find(|id| {
-                    id.native_path
-                        .first()
-                        .is_some_and(|part| part.eq_ignore_ascii_case(&current_name))
-                })
-                .cloned()
-        {
-            targets.push(CatalogTarget::Schemas {
+                .map(|entry| &entry.id),
+        };
+        let qualified = qualifiers.first().and_then(|name| by_name(name));
+        let schema_targets = current
+            .into_iter()
+            .chain(qualified.filter(|id| Some(*id) != current))
+            .map(|database| CatalogTarget::Schemas {
                 database: database.clone(),
-            });
-            let schemas = self.ensure(CatalogTarget::Schemas { database }).await;
-            for schema in schemas
-                .entries
+            })
+            .collect();
+        let (schemas, schemas_incomplete) = self.ensure_many_until(schema_targets, deadline).await;
+
+        let mut merged = vec![Arc::clone(&databases.entries)];
+        let mut targets = Vec::new();
+        for batch in schemas {
+            for schema in batch
                 .iter()
                 .filter(|entry| entry.kind == CatalogKind::Schema)
             {
+                let requested_schema = schema.parent_id.as_ref() == qualified
+                    && qualifiers.get(1).is_some_and(|name| {
+                        schema.qualified_name.object.eq_ignore_ascii_case(name)
+                    });
+                if schema.parent_id.as_ref() != current && !requested_schema {
+                    continue;
+                }
                 for group in [
                     ObjectGroup::Tables,
                     ObjectGroup::Views,
@@ -340,129 +435,40 @@ impl CatalogTargetService {
                     }
                 }
             }
+            merged.push(batch);
         }
-        if !qualifiers.is_empty()
-            && let Some(database) = database_names
-                .iter()
-                .find(|id| {
-                    id.native_path
-                        .first()
-                        .is_some_and(|part| part.eq_ignore_ascii_case(&qualifiers[0]))
-                })
-                .cloned()
-        {
-            targets.push(CatalogTarget::Schemas {
-                database: database.clone(),
-            });
-            if qualifiers.len() >= 2 {
-                let schemas = self.ensure(CatalogTarget::Schemas { database }).await;
-                for schema in schemas
-                    .entries
-                    .iter()
-                    .filter(|entry| entry.kind == CatalogKind::Schema)
-                    .filter(|entry| {
-                        entry
-                            .qualified_name
-                            .object
-                            .eq_ignore_ascii_case(&qualifiers[1])
-                    })
-                {
-                    for group in [
-                        ObjectGroup::Tables,
-                        ObjectGroup::Views,
-                        ObjectGroup::MaterializedViews,
-                    ] {
-                        if let Ok(target) = CatalogTarget::objects(schema.id.clone(), group) {
-                            targets.push(target);
-                        }
-                    }
-                }
-            }
-        }
-        let (entries, incomplete) = self.ensure_many(targets, CATALOG_IO_BUDGET).await;
-        let mut merged = databases.entries.as_ref().clone();
-        for batch in entries {
-            merged.extend(batch.as_ref().iter().cloned());
-        }
-        (merged, incomplete || databases_incomplete)
+        let (entries, incomplete) = self.ensure_many_until(targets, deadline).await;
+        merged.extend(entries);
+        (
+            merged,
+            incomplete || databases.incomplete || schemas_incomplete,
+        )
     }
 
     pub async fn load_children(
         self: &Arc<Self>,
         relations: &[CatalogId],
     ) -> (Vec<CatalogEntry>, bool) {
+        self.load_children_until(relations, Instant::now() + CATALOG_IO_BUDGET)
+            .await
+    }
+
+    pub(super) async fn load_children_until(
+        self: &Arc<Self>,
+        relations: &[CatalogId],
+        deadline: Instant,
+    ) -> (Vec<CatalogEntry>, bool) {
         let targets = relations
             .iter()
             .filter_map(|relation| CatalogTarget::relation_children(relation.clone()).ok())
-            .collect::<Vec<_>>();
-        if targets.is_empty() {
-            return (Vec::new(), false);
-        }
-        let (entries, incomplete) = self.ensure_many(targets, CATALOG_IO_BUDGET).await;
+            .collect();
+        let (entries, incomplete) = self.ensure_many_until(targets, deadline).await;
         let mut merged = Vec::new();
         for batch in entries {
-            merged.extend(batch.as_ref().iter().cloned());
+            merged.extend(batch.iter().cloned());
         }
         (merged, incomplete)
     }
-
-    async fn load_cell(
-        self: &Arc<Self>,
-        cell: &Arc<OnceCell<TargetLoad>>,
-        target: &CatalogTarget,
-    ) -> Arc<OnceCell<TargetLoad>> {
-        load_cell_inner(self, cell, target).await
-    }
-}
-
-async fn drain_targets(
-    tasks: &mut tokio::task::JoinSet<TargetLoadOutcome>,
-    results: &mut Vec<Arc<Vec<CatalogEntry>>>,
-    incomplete: &mut bool,
-) {
-    while let Some(joined) = tasks.join_next().await {
-        match joined {
-            Ok(outcome) => {
-                results.push(outcome.entries.clone());
-                if outcome.incomplete {
-                    *incomplete = true;
-                }
-            }
-            Err(_) => *incomplete = true,
-        }
-    }
-}
-
-async fn load_cell_inner(
-    service: &Arc<CatalogTargetService>,
-    cell: &Arc<OnceCell<TargetLoad>>,
-    target: &CatalogTarget,
-) -> Arc<OnceCell<TargetLoad>> {
-    cell.get_or_init(|| async {
-        let attempted_at = (service.clock)();
-        match service.loader.load(target.clone(), &service.scope).await {
-            Ok(entries) => TargetLoad {
-                entries: Arc::new(entries),
-                loaded_at: Some((service.clock)()),
-                error: None,
-                attempted_at,
-            },
-            Err(error) if is_unsupported_catalog_error(&error) => TargetLoad {
-                entries: Arc::new(Vec::new()),
-                loaded_at: None,
-                error: None,
-                attempted_at,
-            },
-            Err(error) => TargetLoad {
-                entries: Arc::new(Vec::new()),
-                loaded_at: None,
-                error: Some(format!("{error:#}")),
-                attempted_at,
-            },
-        }
-    })
-    .await;
-    cell.clone()
 }
 
 #[derive(Clone, Debug)]
@@ -604,5 +610,22 @@ impl CatalogProvider {
             request_id += 1;
         }
         Ok(entries)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn base_index_is_reused_only_for_the_same_catalog_snapshots() {
+        let source = Arc::new(Vec::new());
+        let mut cache = BaseIndexCache {
+            sources: vec![Arc::clone(&source)],
+            index: Some(CompletionIndex::default()),
+        };
+        assert!(cache.take_matching(&[Arc::new(Vec::new())]).is_none());
+        assert!(cache.take_matching(std::slice::from_ref(&source)).is_some());
+        assert!(cache.take_matching(&[source]).is_none());
     }
 }

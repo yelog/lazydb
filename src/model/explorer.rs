@@ -931,7 +931,7 @@ impl CatalogTree {
                     entry_kind: entry.kind,
                 });
             }
-            if !batch_ids.insert(entry.id.clone())
+            if !batch_ids.insert(&entry.id)
                 || (self.entries.contains_key(&entry.id) && !removable.contains(&entry.id))
             {
                 return Err(CatalogTreeError::DuplicateId {
@@ -1010,9 +1010,7 @@ impl CatalogTree {
     }
 
     fn insert_validated(&mut self, entries: Vec<CatalogEntry>) {
-        for entry in &entries {
-            self.entries.insert(entry.id.clone(), entry.clone());
-        }
+        self.entries.reserve(entries.len());
         for entry in entries {
             let id = entry.id.clone();
             match entry.parent_id.as_ref() {
@@ -1032,6 +1030,7 @@ impl CatalogTree {
                 }
                 None => self.roots.push(id),
             }
+            self.entries.insert(entry.id.clone(), entry);
         }
     }
 
@@ -1051,6 +1050,9 @@ impl CatalogTree {
     }
 
     fn remove_ids(&mut self, removed: &[CatalogId], removed_set: &HashSet<CatalogId>) {
+        if removed.is_empty() {
+            return;
+        }
         self.search_injected.retain(|id| !removed_set.contains(id));
         self.roots.retain(|id| !removed_set.contains(id));
         let mut retained_parents = HashSet::new();
@@ -1310,8 +1312,6 @@ impl ExplorerProfileState {
             .retain(|owner, _| !references_removed(owner));
         self.refresh_staged_groups
             .retain(|owner, _| !references_removed(owner));
-        self.refresh_shallow_owners
-            .retain(|owner| !references_removed(owner));
         self.refresh_shallow_owners
             .retain(|owner| !references_removed(owner));
         self.load_errors

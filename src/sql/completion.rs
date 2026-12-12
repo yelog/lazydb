@@ -83,6 +83,7 @@ pub struct CompletionIndex {
     by_compact_name: BTreeMap<String, Vec<usize>>,
     children: HashMap<CatalogId, Vec<usize>>,
     entries: Vec<CatalogEntry>,
+    catalog_source: Option<(usize, CatalogScope)>,
 }
 
 impl CompletionIndex {
@@ -92,15 +93,57 @@ impl CompletionIndex {
         index
     }
 
+    pub(crate) fn from_catalog_batches<'a>(
+        batches: impl IntoIterator<Item = &'a [CatalogEntry]>,
+    ) -> Self {
+        let mut seen = HashSet::new();
+        let entries = batches
+            .into_iter()
+            .flatten()
+            .filter(|entry| eligible(entry, None) && seen.insert(&entry.id))
+            .cloned()
+            .collect();
+        let mut index = Self {
+            entries,
+            ..Self::default()
+        };
+        index.index_from(0);
+        index
+    }
+
+    /// Remove only the on-demand LSP columns and indexes appended for one
+    /// request. Each posting list is ordered by insertion position.
+    pub(crate) fn truncate(&mut self, len: usize) {
+        while self.entries.len() > len {
+            let entry = self.entries.pop().unwrap();
+            let name = &entry.qualified_name.object;
+            for (map, key) in [
+                (&mut self.by_name, fold_identifier(name)),
+                (&mut self.by_compact_name, compact_identifier(name)),
+            ] {
+                let positions = map.get_mut(&key).unwrap();
+                positions.pop();
+                if positions.is_empty() {
+                    map.remove(&key);
+                }
+            }
+            if let Some(parent) = entry.parent_id {
+                let positions = self.children.get_mut(&parent).unwrap();
+                positions.pop();
+                if positions.is_empty() {
+                    self.children.remove(&parent);
+                }
+            }
+        }
+    }
+
     pub fn replace(&mut self, entries: &[CatalogEntry]) {
         self.entries = accepted_entries(entries, None);
         self.rebuild();
     }
 
     pub fn append(&mut self, entries: &[CatalogEntry]) {
-        self.entries.extend(accepted_entries(entries, None));
-        self.deduplicate();
-        self.rebuild();
+        self.append_unique(entries, None);
     }
 
     pub fn replace_scoped(&mut self, entries: &[CatalogEntry], scope: &CatalogScope) {
@@ -109,15 +152,20 @@ impl CompletionIndex {
     }
 
     pub fn append_scoped(&mut self, entries: &[CatalogEntry], scope: &CatalogScope) {
+        let len = self.entries.len();
         self.entries.retain(|entry| entry_in_scope(entry, scope));
-        self.entries.extend(accepted_entries(entries, Some(scope)));
-        self.deduplicate();
-        self.rebuild();
+        if self.entries.len() != len {
+            self.rebuild();
+        }
+        self.append_unique(entries, Some(scope));
     }
 
     pub fn remove_ids(&mut self, ids: &HashSet<CatalogId>) {
+        let len = self.entries.len();
         self.entries.retain(|entry| !ids.contains(&entry.id));
-        self.rebuild();
+        if self.entries.len() != len {
+            self.rebuild();
+        }
     }
 
     pub fn entries(&self) -> &[CatalogEntry] {
@@ -133,11 +181,68 @@ impl CompletionIndex {
             .filter(|entry| entry.kind == CatalogKind::Column)
     }
 
+    pub(crate) fn invalidate_catalog_source(&mut self) {
+        self.catalog_source = None;
+    }
+
+    /// Only a validated, disjoint page can extend the current profile's index.
+    /// Reconciliation, replacement and scope changes require a fresh view.
+    pub(crate) fn sync_catalog(
+        &mut self,
+        catalog: &HashMap<CatalogId, CatalogEntry>,
+        scope: &CatalogScope,
+        additions: Option<&[CatalogEntry]>,
+    ) {
+        if let Some(page) = additions
+            && let Some((count, previous_scope)) = &self.catalog_source
+            && previous_scope == scope
+            && count + page.len() == catalog.len()
+        {
+            let start = self.entries.len();
+            self.entries.extend(
+                page.iter()
+                    .filter(|entry| eligible(entry, Some(scope)))
+                    .cloned(),
+            );
+            self.index_from(start);
+            self.catalog_source.as_mut().unwrap().0 = catalog.len();
+        } else {
+            self.entries = catalog
+                .values()
+                .filter(|entry| eligible(entry, Some(scope)))
+                .cloned()
+                .collect();
+            self.rebuild();
+            self.catalog_source = Some((catalog.len(), scope.clone()));
+        }
+    }
+
+    fn append_unique(&mut self, entries: &[CatalogEntry], scope: Option<&CatalogScope>) {
+        if entries.is_empty() {
+            return;
+        }
+        let start = self.entries.len();
+        let mut seen: HashSet<_> = self.entries.iter().map(|entry| &entry.id).collect();
+        let new: Vec<_> = entries
+            .iter()
+            .filter(|entry| eligible(entry, scope) && seen.insert(&entry.id))
+            .cloned()
+            .collect();
+        self.invalidate_catalog_source();
+        self.entries.extend(new);
+        self.index_from(start);
+    }
+
     fn rebuild(&mut self) {
+        self.invalidate_catalog_source();
         self.by_name.clear();
         self.by_compact_name.clear();
         self.children.clear();
-        for (position, entry) in self.entries.iter().enumerate() {
+        self.index_from(0);
+    }
+
+    fn index_from(&mut self, start: usize) {
+        for (position, entry) in self.entries.iter().enumerate().skip(start) {
             self.by_name
                 .entry(fold_identifier(&entry.qualified_name.object))
                 .or_default()
@@ -154,20 +259,17 @@ impl CompletionIndex {
             }
         }
     }
+}
 
-    fn deduplicate(&mut self) {
-        let mut seen = std::collections::HashSet::with_capacity(self.entries.len());
-        self.entries.retain(|entry| seen.insert(entry.id.clone()));
-    }
+fn eligible(entry: &CatalogEntry, scope: Option<&CatalogScope>) -> bool {
+    completion_kind(entry.kind).is_some() && scope.is_none_or(|scope| entry_in_scope(entry, scope))
 }
 
 fn accepted_entries(entries: &[CatalogEntry], scope: Option<&CatalogScope>) -> Vec<CatalogEntry> {
     let mut seen = std::collections::HashSet::with_capacity(entries.len());
     entries
         .iter()
-        .filter(|entry| completion_kind(entry.kind).is_some())
-        .filter(|entry| scope.is_none_or(|scope| entry_in_scope(entry, scope)))
-        .filter(|entry| seen.insert(entry.id.clone()))
+        .filter(|entry| eligible(entry, scope) && seen.insert(&entry.id))
         .cloned()
         .collect()
 }

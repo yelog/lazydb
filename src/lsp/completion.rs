@@ -7,8 +7,43 @@ use tower_lsp_server::ls_types::{
     CompletionTextEdit, Position, TextEdit,
 };
 
-use super::catalog::CatalogTargetService;
+use super::catalog::{CATALOG_IO_BUDGET, CatalogTargetService};
 use super::{document::Document, position::PositionIndex};
+use crate::sql::embedded::{EmbeddedSqlUnit, SourceSegmentKind, mybatis};
+
+// Both in-memory and catalog completion operate on SQL byte offsets. Restrict
+// the cursor to real source text, never the inside of a normalized parameter.
+fn embedded_cursor(
+    text: &str,
+    cursor: usize,
+) -> Result<(EmbeddedSqlUnit, usize), CompletionResponse> {
+    let unit = mybatis::extract_units(text)
+        .into_iter()
+        .find(|unit| unit.source.start <= cursor && cursor <= unit.source.end)
+        .ok_or_else(|| empty_completion(false))?;
+    let offset = unit
+        .segments
+        .iter()
+        .find_map(|segment| {
+            if segment.kind == SourceSegmentKind::Original
+                && segment.source.start <= cursor
+                && cursor <= segment.source.end
+            {
+                Some(segment.generated.start + (cursor - segment.source.start))
+            } else {
+                None
+            }
+        })
+        .ok_or_else(|| empty_completion(true))?;
+    Ok((unit, offset))
+}
+
+fn empty_completion(is_incomplete: bool) -> CompletionResponse {
+    CompletionResponse::List(CompletionList {
+        is_incomplete,
+        items: Vec::new(),
+    })
+}
 
 pub fn complete_document_with_embedded_sql(
     document: &Document,
@@ -28,40 +63,25 @@ pub fn complete_document_with_embedded_sql(
             completion_context,
         );
     }
-    let source_positions = PositionIndex::new(document.text.clone());
-    let source_cursor = source_positions.offset(position);
-    for unit in crate::sql::embedded::mybatis::extract_units(&document.text) {
-        if source_cursor < unit.source.start || source_cursor > unit.source.end {
-            continue;
-        }
-        let Some(generated_cursor) = unit
-            .segments
-            .iter()
-            .find(|segment| {
-                segment.source.start <= source_cursor && source_cursor <= segment.source.end
-            })
-            .map(|segment| segment.generated.start + (source_cursor - segment.source.start))
-        else {
-            return CompletionResponse::List(CompletionList {
-                is_incomplete: true,
-                items: Vec::new(),
-            });
-        };
-        let mut virtual_document = document.clone();
-        virtual_document.text = unit.sql.clone();
-        let generated = complete_document_with_context(
-            &virtual_document,
-            PositionIndex::new(virtual_document.text.clone()).position(generated_cursor),
-            dialect,
-            index,
-            is_incomplete,
-            completion_context,
-        );
-        return map_embedded_completion(generated, &source_positions, &unit);
-    }
+    let positions = PositionIndex::new(document.text.clone());
+    let (unit, cursor) = match embedded_cursor(&document.text, positions.offset(position)) {
+        Ok(found) => found,
+        Err(empty) => return empty,
+    };
     CompletionResponse::List(CompletionList {
-        is_incomplete: false,
-        items: Vec::new(),
+        is_incomplete,
+        items: map_candidates(
+            complete_with_mode(
+                &unit.sql,
+                cursor,
+                dialect,
+                index,
+                completion_context,
+                CompletionInsertionMode::CurrentSegment,
+            ),
+            &positions,
+            Some(&unit),
+        ),
     })
 }
 
@@ -72,79 +92,40 @@ pub async fn complete_document_with_catalog(
     service: &std::sync::Arc<CatalogTargetService>,
     completion_context: CompletionContext<'_>,
 ) -> CompletionResponse {
-    if document.language_id != "xml" {
-        let positions = PositionIndex::new(document.text.clone());
-        let cursor = positions.offset(position);
-        return complete_text_with_catalog(
-            &document.text,
-            cursor,
-            dialect,
-            service,
-            completion_context,
-            &positions,
-        )
-        .await;
-    }
-    let source_positions = PositionIndex::new(document.text.clone());
-    let source_cursor = source_positions.offset(position);
-    for unit in crate::sql::embedded::mybatis::extract_units(&document.text) {
-        if source_cursor < unit.source.start || source_cursor > unit.source.end {
-            continue;
+    // All catalog I/O for a completion shares the same deadline, including
+    // database discovery, schema/object requests, and on-demand columns.
+    let deadline = tokio::time::Instant::now() + CATALOG_IO_BUDGET;
+    let positions = PositionIndex::new(document.text.clone());
+    let source_cursor = positions.offset(position);
+    let (unit, cursor) = if document.language_id == "xml" {
+        match embedded_cursor(&document.text, source_cursor) {
+            Ok((unit, offset)) => (Some(unit), offset),
+            Err(empty) => return empty,
         }
-        let Some(generated_cursor) = unit
-            .segments
-            .iter()
-            .find(|segment| {
-                segment.source.start <= source_cursor && source_cursor <= segment.source.end
-            })
-            .map(|segment| segment.generated.start + (source_cursor - segment.source.start))
-        else {
-            return CompletionResponse::List(CompletionList {
-                is_incomplete: true,
-                items: Vec::new(),
-            });
-        };
-        let generated = complete_text_with_catalog(
-            &unit.sql,
-            generated_cursor,
-            dialect,
-            service,
-            completion_context,
-            &PositionIndex::new(unit.sql.clone()),
-        )
-        .await;
-        return map_embedded_completion(generated, &source_positions, &unit);
-    }
-    CompletionResponse::List(CompletionList {
-        is_incomplete: false,
-        items: Vec::new(),
-    })
-}
-
-async fn complete_text_with_catalog(
-    text: &str,
-    cursor: usize,
-    dialect: SqlDialect,
-    service: &std::sync::Arc<CatalogTargetService>,
-    completion_context: CompletionContext<'_>,
-    positions: &PositionIndex,
-) -> CompletionResponse {
-    let qualifiers = qualifier_segments_at(text, cursor, dialect);
-    let (base_entries, base_incomplete) = service.warm(completion_context, &qualifiers).await;
-    let base_index = CompletionIndex::new(&base_entries);
-    let (children_entries, children_incomplete) = if base_incomplete {
-        (Vec::new(), true)
     } else {
-        let relation_children =
-            completion_dependencies(text, cursor, dialect, &base_index, completion_context)
-                .relation_children;
-        service.load_children(&relation_children).await
+        (None, source_cursor)
     };
-    let mut merged = base_entries;
-    merged.extend(children_entries);
-    let index = CompletionIndex::new(&merged);
-    let incomplete = base_incomplete || children_incomplete;
-    CompletionResponse::List(CompletionList {
+    let text = unit
+        .as_ref()
+        .map_or(document.text.as_str(), |unit| unit.sql.as_str());
+    let qualifiers = qualifier_segments_at(text, cursor, dialect);
+    let (entries, mut incomplete) = service
+        .warm_until(completion_context, &qualifiers, deadline)
+        .await;
+    let mut index = service.take_index(&entries);
+    let base_len = index.entries().len();
+    if !incomplete {
+        let dependencies =
+            completion_dependencies(text, cursor, dialect, &index, completion_context);
+        let (children, children_incomplete) = service
+            .load_children_until(&dependencies.relation_children, deadline)
+            .await;
+        if !children.is_empty() {
+            index.append(&children);
+        }
+        incomplete = children_incomplete;
+    }
+    let result = CompletionResponse::List(CompletionList {
         is_incomplete: incomplete,
         items: map_candidates(
             complete_with_mode(
@@ -155,35 +136,14 @@ async fn complete_text_with_catalog(
                 completion_context,
                 CompletionInsertionMode::CurrentSegment,
             ),
-            positions,
+            &positions,
+            unit.as_ref(),
         ),
-    })
-}
-
-fn map_embedded_completion(
-    response: CompletionResponse,
-    positions: &PositionIndex,
-    unit: &crate::sql::embedded::EmbeddedSqlUnit,
-) -> CompletionResponse {
-    let CompletionResponse::List(mut list) = response else {
-        return response;
-    };
-    for item in &mut list.items {
-        let Some(CompletionTextEdit::Edit(edit)) = item.text_edit.as_mut() else {
-            continue;
-        };
-        let generated = PositionIndex::new(unit.sql.clone());
-        let source_range = unit.source_edit(crate::sql::TextRange::new(
-            generated.offset(edit.range.start),
-            generated.offset(edit.range.end),
-        ));
-        let Some(source_range) = source_range else {
-            continue;
-        };
-        edit.range = positions.range(source_range.start, source_range.end);
+    });
+    if !incomplete {
+        service.return_index(entries, index, base_len);
     }
-    list.items.retain(|item| item.text_edit.is_some());
-    CompletionResponse::List(list)
+    result
 }
 
 pub fn complete_document(
@@ -225,6 +185,7 @@ pub fn complete_document_with_context(
                 CompletionInsertionMode::CurrentSegment,
             ),
             &positions,
+            None,
         ),
     })
 }
@@ -232,12 +193,18 @@ pub fn complete_document_with_context(
 fn map_candidates(
     candidates: Vec<crate::sql::CompletionCandidate>,
     positions: &PositionIndex,
+    unit: Option<&EmbeddedSqlUnit>,
 ) -> Vec<CompletionItem> {
     candidates
         .into_iter()
-        .map(|candidate| {
-            let range = positions.range(candidate.replace.start, candidate.replace.end);
-            CompletionItem {
+        .filter_map(|candidate| {
+            // Map SQL byte offsets to source bytes before the sole UTF-16 conversion.
+            let replace = match unit {
+                Some(unit) => unit.source_edit(candidate.replace)?,
+                None => candidate.replace,
+            };
+            let range = positions.range(replace.start, replace.end);
+            Some(CompletionItem {
                 label: candidate.label,
                 kind: Some(lsp_kind(candidate.kind)),
                 detail: candidate.detail,
@@ -252,7 +219,7 @@ fn map_candidates(
                     candidate.insert_text,
                 ))),
                 ..Default::default()
-            }
+            })
         })
         .collect()
 }

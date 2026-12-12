@@ -1046,6 +1046,73 @@ async fn relation_preview_preserves_metadata_limits_quotes_and_rejects_forged_id
 }
 
 #[tokio::test]
+async fn relation_preview_limits_large_values_and_resumes_at_the_first_unshown_row() {
+    use lazydb::db::query::QueryBudget;
+    use lazydb::model::{pagination::TotalRows, relation::RelationPreviewOptions};
+
+    let imported = import_connection_url("sqlite://:memory:", Some("preview-budget")).unwrap();
+    let database = DatabaseConnection::connect(&imported.profile, None)
+        .await
+        .unwrap();
+    // Either text value fits by itself. Including the serialized cell tags,
+    // both together exceed the interactive budget.
+    let width = QueryBudget::INTERACTIVE.max_bytes / 2;
+    database
+        .execute(&format!(
+            "CREATE VIEW large_rows AS SELECT 1 AS id, printf('%0*d', {width}, 1) AS body
+             UNION ALL SELECT 2, printf('%0*d', {width}, 2)
+             UNION ALL SELECT 3, 'small';"
+        ))
+        .await
+        .unwrap();
+    let relation = CatalogId::new(
+        imported.profile.id,
+        CatalogKind::View,
+        [":memory:", "main", "large_rows"],
+    );
+    let options = RelationPreviewOptions {
+        order_by_clause: Some("id".into()),
+        ..Default::default()
+    };
+    let first = database
+        .preview_relation(&relation, &options, PageRequest::last(PageSize::Ten, 0))
+        .await
+        .unwrap();
+    assert!(first.result.stats.truncated);
+    assert_eq!(first.result.stats.fetched_row_count, 2);
+    assert_eq!(first.pagination.total, TotalRows::Exact(3));
+    assert_eq!(first.pagination.range(), Some(1..=1));
+    assert_eq!(
+        first.result.result_sets[0].rows[0][0],
+        CellValue::Integer(1)
+    );
+    assert!(
+        matches!(&first.result.result_sets[0].rows[0][1], CellValue::Text(s) if s.len() == width)
+    );
+    let next = first.pagination.next_request().unwrap();
+    assert_eq!(next.offset, 1);
+    drop(first);
+
+    // Dropping an unfinished SQLite stream must keep the in-memory database.
+    let second = database
+        .preview_relation(&relation, &options, next)
+        .await
+        .unwrap();
+    assert!(!second.result.stats.truncated);
+    assert_eq!(second.pagination.range(), Some(2..=3));
+    assert!(!second.pagination.has_next);
+    assert_eq!(
+        second.result.result_sets[0].rows[0][0],
+        CellValue::Integer(2)
+    );
+    assert_eq!(
+        second.result.result_sets[0].rows[1][0],
+        CellValue::Integer(3)
+    );
+    database.close().await;
+}
+
+#[tokio::test]
 async fn relation_preview_orders_multiple_columns_across_pages() {
     let imported = import_connection_url("sqlite://:memory:", Some("relation-sort-pages")).unwrap();
     let profile_id = imported.profile.id;
@@ -2667,4 +2734,105 @@ async fn preserves_result_sets_counts_timing_empty_values_and_errors() {
         .unwrap_err();
     assert_eq!(error.category, lazydb::db::ErrorCategory::Sql);
     database.close().await;
+}
+
+#[tokio::test]
+async fn relation_preview_seeks_only_for_consecutive_stable_integer_key_pages() {
+    use lazydb::model::relation::RelationPreviewOptions;
+
+    let profile = import_connection_url("sqlite://:memory:", None)
+        .unwrap()
+        .profile;
+    let db = DatabaseConnection::connect(&profile, None).await.unwrap();
+    db.execute(
+        "CREATE TABLE items (label TEXT, id INTEGER PRIMARY KEY);
+         WITH RECURSIVE ids(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM ids WHERE n<25)
+         INSERT INTO items SELECT 'same', 3*n-40 FROM ids;",
+    )
+    .await
+    .unwrap();
+    let relation = CatalogId::new(
+        profile.id,
+        CatalogKind::Table,
+        [":memory:", "main", "items"],
+    );
+    let start = PageRequest::first(PageSize::Ten);
+    for (clause, direction) in [("\"id\" ASC", 1_i64), ("id DESC", -1)] {
+        let options = RelationPreviewOptions {
+            order_by_clause: Some(clause.into()),
+            ..Default::default()
+        };
+        let mut page = start;
+        let mut seen = Vec::new();
+        loop {
+            let result = db
+                .preview_relation(&relation, &options, page)
+                .await
+                .unwrap();
+            assert_eq!(result.sql.contains(" OFFSET "), page.offset == 0);
+            assert_eq!(result.pagination.offset, seen.len() as u64);
+            for row in &result.result.result_sets[0].rows {
+                seen.push(row[1].clone());
+            }
+            let Some(next) = result.pagination.next_request() else {
+                break;
+            };
+            page = next;
+        }
+        let expected = (-12..=12)
+            .map(|v| CellValue::Integer(3 * v * direction - 1))
+            .collect::<Vec<_>>();
+        assert_eq!(seen, expected);
+    }
+    for (clause, filter) in [
+        ("id ASC", Some("id <> 0")),
+        ("label", None),
+        ("id DESC, label", None),
+    ] {
+        let options = RelationPreviewOptions {
+            order_by_clause: Some(clause.into()),
+            where_clause: filter.map(str::to_owned),
+        };
+        let first = db
+            .preview_relation(&relation, &options, start)
+            .await
+            .unwrap();
+        let next = db
+            .preview_relation(
+                &relation,
+                &options,
+                first.pagination.next_request().unwrap(),
+            )
+            .await
+            .unwrap();
+        assert!(next.sql.contains("OFFSET 10"));
+    }
+    let options = RelationPreviewOptions {
+        order_by_clause: Some("id".into()),
+        ..Default::default()
+    };
+    db.preview_relation(&relation, &options, start)
+        .await
+        .unwrap();
+    let jump = db
+        .preview_relation(&relation, &options, PageRequest::at(PageSize::Ten, 20))
+        .await
+        .unwrap();
+    assert!(jump.sql.contains("OFFSET 20"));
+    db.preview_relation(&relation, &options, start)
+        .await
+        .unwrap();
+    db.execute("DELETE FROM items WHERE id = -37")
+        .await
+        .unwrap();
+    let changed = db
+        .preview_relation(&relation, &options, PageRequest::at(PageSize::Ten, 10))
+        .await
+        .unwrap();
+    assert!(changed.sql.contains("OFFSET 10"));
+    assert_eq!(
+        changed.result.result_sets[0].rows[0][1],
+        CellValue::Integer(-4)
+    );
+    db.close().await;
 }

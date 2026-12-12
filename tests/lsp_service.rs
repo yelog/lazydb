@@ -1,11 +1,14 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use lazydb::db::catalog::{
     CatalogEntry, CatalogId, CatalogKind, CatalogMetadata, CatalogTarget, ColumnMetadata,
     ObjectGroup, OptionalMetadata, QualifiedName,
 };
-use lazydb::lsp::catalog::{CatalogTargetLoader, CatalogTargetService};
+use lazydb::lsp::catalog::{
+    CATALOG_IO_BUDGET, CATALOG_MAX_CONCURRENCY, CatalogTargetLoader, CatalogTargetService,
+};
 use lazydb::lsp::completion::complete_document_with_catalog;
 use lazydb::lsp::document::Document;
 use lazydb::profile::{CatalogScope, CatalogSelection};
@@ -28,7 +31,9 @@ struct ServiceFake {
         Result<Vec<CatalogEntry>, lazydb::db::DatabaseError>,
     >,
     calls: Mutex<Vec<String>>,
+    delay: Duration,
     block_children: bool,
+    block_views: bool,
     fail_first_databases: std::sync::atomic::AtomicBool,
 }
 
@@ -53,8 +58,19 @@ impl CatalogTargetLoader for ServiceFake {
                 "database listing denied"
             )));
         }
-        if matches!(target, CatalogTarget::RelationChildren { .. }) && self.block_children {
-            tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+        if (self.block_children && matches!(target, CatalogTarget::RelationChildren { .. }))
+            || (self.block_views
+                && matches!(
+                    target,
+                    CatalogTarget::Objects {
+                        group: ObjectGroup::Views,
+                        ..
+                    }
+                ))
+        {
+            tokio::time::sleep(Duration::from_secs(60)).await;
+        } else if !self.delay.is_zero() {
+            tokio::time::sleep(self.delay).await;
         }
         match self.responses.get(&target) {
             Some(Ok(entries)) => Ok(entries.clone()),
@@ -307,6 +323,39 @@ async fn alias_column_completion_loads_only_that_relation_children() {
 }
 
 #[tokio::test]
+async fn cached_base_index_keeps_request_specific_columns_separate() {
+    let fake = Arc::new(configured_fake());
+    let service = CatalogTargetService::new(fake.clone(), all_scope(), Some("app".into()), None);
+    for (table, expected, excluded) in [
+        ("users", "id", "amount"),
+        ("invoices", "amount", "id"),
+        ("users", "id", "amount"),
+    ] {
+        let response = complete_document_with_catalog(
+            &document(&format!("select a. from {table} a")),
+            Position::new(0, 9),
+            lazydb::sql::SqlDialect::Generic,
+            &service,
+            CompletionContext::default(),
+        )
+        .await;
+        let LspResponse::List(list) = response else {
+            panic!("expected completion list")
+        };
+        assert!(!list.is_incomplete);
+        assert_eq!(
+            list.items
+                .iter()
+                .filter(|item| item.label == expected)
+                .count(),
+            1
+        );
+        assert!(!list.items.iter().any(|item| item.label == excluded));
+    }
+    assert_eq!(child_calls(&fake).len(), 2);
+}
+
+#[tokio::test]
 async fn duplicate_requests_do_not_duplicate_io() {
     let fake = Arc::new(configured_fake());
     let service = CatalogTargetService::new(fake.clone(), all_scope(), Some("app".into()), None);
@@ -350,6 +399,99 @@ async fn blocked_target_marks_incomplete_after_budget() {
         incomplete,
         "a target that never completes within the budget must mark the batch incomplete"
     );
+}
+
+#[tokio::test(start_paused = true)]
+async fn database_discovery_obeys_the_completion_budget() {
+    let mut fake = configured_fake();
+    fake.delay = Duration::from_secs(60);
+    let service = CatalogTargetService::new(Arc::new(fake), all_scope(), Some("app".into()), None);
+    let start = tokio::time::Instant::now();
+    let (entries, incomplete) = service.warm(service.completion_context(), &[]).await;
+    assert!(incomplete);
+    assert!(entries.is_empty());
+    assert!(start.elapsed() <= CATALOG_IO_BUDGET + Duration::from_millis(10));
+}
+
+#[tokio::test(start_paused = true)]
+async fn cold_catalog_and_columns_share_a_single_completion_budget() {
+    let mut fake = configured_fake();
+    fake.delay = Duration::from_millis(420);
+    fake.block_children = true;
+    let fake = Arc::new(fake);
+    let service = CatalogTargetService::new(fake.clone(), all_scope(), Some("app".into()), None);
+    let start = tokio::time::Instant::now();
+    let response = complete_document_with_catalog(
+        &document("select u. from users u"),
+        Position::new(0, 9),
+        lazydb::sql::SqlDialect::Generic,
+        &service,
+        service.completion_context(),
+    )
+    .await;
+    let LspResponse::List(list) = response else {
+        panic!("expected completion list")
+    };
+    assert!(list.is_incomplete);
+    assert_eq!(child_calls(&fake).len(), 1);
+    assert!(start.elapsed() >= CATALOG_IO_BUDGET);
+    assert!(start.elapsed() <= CATALOG_IO_BUDGET + Duration::from_millis(10));
+}
+
+#[tokio::test(start_paused = true)]
+async fn slow_views_keep_completed_table_candidates_available() {
+    let mut fake = configured_fake();
+    fake.block_views = true;
+    let service = CatalogTargetService::new(Arc::new(fake), all_scope(), Some("app".into()), None);
+    let response = complete_document_with_catalog(
+        &document("select * from use"),
+        Position::new(0, 17),
+        lazydb::sql::SqlDialect::Generic,
+        &service,
+        service.completion_context(),
+    )
+    .await;
+    let LspResponse::List(list) = response else {
+        panic!("expected completion list")
+    };
+    assert!(list.is_incomplete);
+    assert!(list.items.iter().any(|item| item.label == "users"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn concurrent_batches_share_the_load_limit_and_in_flight_targets() {
+    let delay = Duration::from_millis(100);
+    let mut fake = ServiceFake {
+        delay,
+        ..Default::default()
+    };
+    let targets: Vec<_> = (0..2 * CATALOG_MAX_CONCURRENCY)
+        .map(|_| CatalogTarget::Schemas {
+            database: CatalogId::new(Uuid::new_v4(), CatalogKind::Database, ["app"]),
+        })
+        .collect();
+    for target in &targets {
+        fake.respond(target.clone(), Vec::new());
+    }
+    let fake = Arc::new(fake);
+    let service = CatalogTargetService::new(fake.clone(), all_scope(), Some("app".into()), None);
+    let start = tokio::time::Instant::now();
+    let (left, right, shared) = tokio::join!(
+        service.ensure_many(
+            targets[..CATALOG_MAX_CONCURRENCY].to_vec(),
+            CATALOG_IO_BUDGET
+        ),
+        service.ensure_many(
+            targets[CATALOG_MAX_CONCURRENCY..].to_vec(),
+            CATALOG_IO_BUDGET
+        ),
+        service.ensure(targets[0].clone()),
+    );
+    assert!(!left.1 && !right.1 && !shared.incomplete);
+    assert_eq!(calls_for(&fake, "Schemas").len(), targets.len());
+    // Two full groups of independent targets should take exactly two waves of I/O.
+    assert!(start.elapsed() >= 2 * delay);
+    assert!(start.elapsed() < 3 * delay);
 }
 
 #[tokio::test]
@@ -494,4 +636,26 @@ async fn explicit_qualified_path_warms_only_matching_schema() {
         list.items.iter().any(|item| item.label == "orders"),
         "qualified path should warm the referenced schema"
     );
+}
+
+#[tokio::test(start_paused = true)]
+async fn slow_first_targets_do_not_hide_later_cache_hits() {
+    let mut fake = configured_fake();
+    fake.block_children = true;
+    let service = CatalogTargetService::new(Arc::new(fake), all_scope(), Some("app".into()), None);
+    let cached = service.ensure(CatalogTarget::Databases).await;
+    let mut targets: Vec<_> = (0..CATALOG_MAX_CONCURRENCY)
+        .map(|_| CatalogTarget::RelationChildren {
+            relation: CatalogId::new(
+                Uuid::new_v4(),
+                CatalogKind::Table,
+                ["app", "public", "users"],
+            ),
+        })
+        .collect();
+    targets.push(CatalogTarget::Databases);
+    let (entries, incomplete) = service.ensure_many(targets, CATALOG_IO_BUDGET).await;
+    assert!(incomplete);
+    assert_eq!(entries.len(), 1);
+    assert!(Arc::ptr_eq(&cached.entries, &entries[0]));
 }

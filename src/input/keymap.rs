@@ -503,9 +503,9 @@ impl Keymap {
                     app.overlay,
                     None | Some(Overlay::TransactionExitConfirm { .. })
                 )
-                && app.active_console_opt().is_some_and(|tab| {
-                    tab.query_status == crate::model::workspace::QueryStatus::Running
-                })
+                && app
+                    .active_console_opt()
+                    .is_some_and(|tab| tab.query_running())
             {
                 return Some(Action::CancelActiveQuery);
             }
@@ -2752,9 +2752,10 @@ impl Keymap {
                         Some(crate::model::tab::WorkspaceTab::Relation(_))
                     ) {
                         Some(Action::CancelActiveRelationRequest)
-                    } else if app.active_console_opt().is_some_and(|tab| {
-                        tab.query_status == crate::model::workspace::QueryStatus::Running
-                    }) {
+                    } else if app
+                        .active_console_opt()
+                        .is_some_and(|tab| tab.query_running())
+                    {
                         Some(Action::CancelActiveQuery)
                     } else if app.focus == Focus::Editor
                         && app.active_editor_mode() == EditorMode::Insert

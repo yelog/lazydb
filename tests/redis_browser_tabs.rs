@@ -816,3 +816,143 @@ fn redis_browser_find_is_tab_local_and_edits_without_reading_a_key() {
     );
     assert_eq!(tab.preview, RedisPreviewState::Empty);
 }
+
+fn redis_hash_table_app() -> App {
+    use lazydb::db::redis::read::{
+        RedisKeyMetadata, RedisPagePosition, RedisPageValue, RedisType, RedisValuePage, TtlState,
+    };
+    use lazydb::model::redis_browser::{RedisBrowserFocus, RedisBrowserTab};
+
+    let profile_id = Uuid::new_v4();
+    let mut app = App::new(Vec::new());
+    app.connection.profile_id = Some(profile_id);
+    app.connection.generation = 1;
+    app.connection.target = Some(ExecutionTarget {
+        profile_id,
+        database: "0".into(),
+        schema: None,
+    });
+    app.connection.status = ConnectionStatus::Connected;
+    let mut tab = RedisBrowserTab::new(
+        Uuid::new_v4(),
+        RedisTarget {
+            profile_id,
+            database: 0,
+        },
+    );
+    let key = RedisKeyId {
+        target: tab.target.clone(),
+        key: b"hash".to_vec(),
+    };
+    tab.open_key(key.clone());
+    tab.focus = RedisBrowserFocus::Preview;
+    tab.format
+        .select(lazydb::value_preview::PreviewFormat::TABLE);
+    tab.append_value_page(RedisValuePage {
+        metadata: RedisKeyMetadata {
+            key,
+            value_type: RedisType::Hash,
+            ttl: TtlState::Persistent,
+            memory_usage_bytes: None,
+            value_size: Some(2),
+        },
+        position: RedisPagePosition::Complete,
+        value: RedisPageValue::Hash(vec![
+            (b"first".to_vec(), b"short".to_vec()),
+            (
+                b"second".to_vec(),
+                b"wide-enough-to-resize-the-column".to_vec(),
+            ),
+        ]),
+        truncated: false,
+        complete: true,
+        raw_bytes: 0,
+        formatted_bytes: 0,
+    });
+    app.tabs.push(WorkspaceTab::RedisBrowser(tab));
+    app.active_tab = app.tabs.len() - 1;
+    app.focus = lazydb::model::workspace::Focus::Results;
+    app
+}
+
+fn apply_hash_filter(app: &mut App, filter: &str) {
+    let WorkspaceTab::RedisBrowser(tab) = &mut app.tabs[app.active_tab] else {
+        panic!()
+    };
+    tab.begin_value_filter();
+    tab.value_filter.draft.set(filter.to_owned());
+    tab.submit_value_filter();
+}
+
+#[test]
+fn filtered_hash_edit_and_delete_target_the_displayed_row() {
+    use lazydb::model::workspace::Overlay;
+    let mut app = redis_hash_table_app();
+    apply_hash_filter(&mut app, "SECOND");
+    app.update(Action::RedisPreviewEdit);
+    let Some(Overlay::RedisTableEditor(editor)) = app.overlay.take() else {
+        panic!("expected editor")
+    };
+    let row = editor.row.unwrap();
+    assert_eq!(row.source_cell(0), Some(b"second".as_slice()));
+    app.update(Action::RedisPreviewDelete);
+    let Some(Overlay::RedisTableDeleteConfirm(confirm)) = app.overlay.take() else {
+        panic!("expected delete confirmation")
+    };
+    assert_eq!(confirm.row, row);
+
+    apply_hash_filter(&mut app, "no-match");
+    app.update(Action::RedisPreviewEdit);
+    assert!(app.overlay.is_none());
+    app.update(Action::RedisPreviewDelete);
+    assert!(app.overlay.is_none());
+}
+
+#[test]
+fn redis_redraw_tracks_filter_and_same_size_replacements_without_stale_widths() {
+    use lazydb::{
+        db::redis::read::RedisPageValue,
+        ui::{self, UiState},
+    };
+    use ratatui::{Terminal, backend::TestBackend};
+    let mut app = redis_hash_table_app();
+    let mut state = UiState::with_motion(lazydb::cli::MotionMode::Off);
+    let mut terminal = Terminal::new(TestBackend::new(165, 32)).unwrap();
+    let mut draw = |app: &App| {
+        terminal
+            .draw(|frame| ui::render_with_state(frame, app, &mut state))
+            .unwrap();
+        terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect::<String>()
+    };
+    apply_hash_filter(&mut app, "first");
+    let output = draw(&app);
+    assert!(output.contains("short"));
+    assert!(output.contains("1 matched / 2 loaded"));
+    assert_eq!(draw(&app), output);
+
+    apply_hash_filter(&mut app, "second");
+    let output = draw(&app);
+    assert!(
+        output.contains("wide-enough-to-resize-the-column"),
+        "{output}"
+    );
+    assert!(!output.contains("short"));
+
+    let WorkspaceTab::RedisBrowser(tab) = &mut app.tabs[app.active_tab] else {
+        panic!()
+    };
+    let RedisValuePageState::Ready(page) = &mut tab.value_page else {
+        panic!()
+    };
+    let RedisPageValue::Hash(values) = &mut page.value else {
+        panic!()
+    };
+    values[1].1[0..4].copy_from_slice(b"long");
+    assert!(draw(&app).contains("long-enough-to-resize-the-column"));
+}

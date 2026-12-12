@@ -1034,6 +1034,13 @@ fn continuation_appends_stable_ids_and_rejects_duplicate_or_malformed_pages_atom
         vec![database(profile.id, "app")],
         Some(cursor.clone()),
     )));
+    let indexed_name = |app: &App| {
+        app.explorer.completion_indexes[&profile.id].entries()[0]
+            .qualified_name
+            .object
+            .as_ptr()
+    };
+    let first_name = indexed_name(&app);
     let continuation = pending_request(&app, profile.id, &CatalogTarget::Databases);
     app.update(Action::CatalogPageLoaded(page(
         &continuation,
@@ -1042,6 +1049,14 @@ fn continuation_appends_stable_ids_and_rejects_duplicate_or_malformed_pages_atom
     )));
     assert_eq!(catalog(&app, profile.id).roots().len(), 2);
 
+    assert_eq!(
+        indexed_name(&app),
+        first_name,
+        "continuation must retain existing allocations"
+    );
+    let entries = app.explorer.completion_indexes[&profile.id].entries();
+    assert_eq!(entries.len(), 2);
+    assert_eq!(entries[1].qualified_name.object, "other");
     let bad = refresh(&mut app, ExplorerNodeId::Profile(profile.id));
     let existing = database(profile.id, "app");
     app.update(Action::CatalogPageLoaded(unchecked_page(
@@ -1050,6 +1065,11 @@ fn continuation_appends_stable_ids_and_rejects_duplicate_or_malformed_pages_atom
         None,
     )));
     assert_eq!(catalog(&app, profile.id).roots().len(), 2);
+    assert_eq!(indexed_name(&app), first_name);
+    assert_eq!(
+        app.explorer.completion_indexes[&profile.id].entries().len(),
+        2
+    );
     assert!(matches!(
         load_state(&app, ExplorerOwnerId::Profile(profile.id)),
         ExplorerLoadState::Stale { .. }

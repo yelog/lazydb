@@ -42,15 +42,16 @@ pub fn automatic_relation_column_widths(result: &crate::db::query::ResultSet) ->
         .enumerate()
         .map(|(column_index, column)| {
             let header = crate::security::sanitize_terminal_text(&column.name);
-            let content = result
-                .rows
-                .iter()
-                .filter_map(|row| row.get(column_index))
-                .map(|value| value.preview(40).text)
-                .map(|text| UnicodeWidthStr::width(text.as_str()))
-                .max()
-                .unwrap_or(0);
-            (UnicodeWidthStr::width(header.as_str()).max(content) + 2).clamp(6, 40) as u16
+            let mut width = UnicodeWidthStr::width(header.as_str());
+            for row in &result.rows {
+                if width >= 38 {
+                    break;
+                }
+                if let Some(value) = row.get(column_index) {
+                    width = width.max(UnicodeWidthStr::width(value.display_text(40).as_str()));
+                }
+            }
+            (width + 2).clamp(6, 40) as u16
         })
         .collect()
 }
@@ -224,6 +225,9 @@ pub struct RelationTab {
     pub ddl: RelationDdlLoad,
     pub ddl_viewport: DdlViewportState,
     pub pagination: ResultPagination,
+    pub short_page_offsets: super::pagination::ShortPageOffsets,
+    /// Only an accepted DATA snapshot changes the grid width cache key.
+    pub data_revision: u64,
     pub grid: DataGridState,
     pub query: RelationQueryState,
     pub edit: Option<RelationEditSession>,
@@ -404,6 +408,8 @@ impl RelationTab {
             ddl: RelationLoad::Empty,
             ddl_viewport: DdlViewportState::default(),
             pagination: ResultPagination::from_page(PageRequest::first(PageSize::default()), 0),
+            short_page_offsets: Default::default(),
+            data_revision: 0,
             grid: DataGridState::default(),
             query: RelationQueryState {
                 capability: crate::model::data_query::DataQueryCapability::Relation,

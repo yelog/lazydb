@@ -1,10 +1,12 @@
+mod preview;
+
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 use futures_util::TryStreamExt;
@@ -50,7 +52,6 @@ use super::{
     mutation::{InputValue, MutationResult, RelationMutation, RelationMutationRequest},
     query::{
         ColumnMeta, QueryBudget, QueryOutcome, QueryOutcomeAccumulator, RELATION_PREVIEW_LIMIT,
-        ResultSet,
     },
     value::CellValue,
 };
@@ -59,6 +60,7 @@ use super::{
 pub struct SqliteAdapter {
     pool: SqlitePool,
     operation_gate: Arc<Semaphore>,
+    preview_cursor: Arc<std::sync::Mutex<Option<preview::Cursor>>>,
     connection_id: Uuid,
     database: String,
     catalog_scope: CatalogScope,
@@ -917,8 +919,15 @@ impl SqliteAdapter {
             ));
         }
 
+        let preview_cursor = Arc::new(std::sync::Mutex::new(None));
+        let reset_cursor = Arc::clone(&preview_cursor);
         let pool = SqlitePoolOptions::new()
             .max_connections(1)
+            .after_connect(move |_, _| {
+                // Data versions are comparable only on the same physical connection.
+                reset_cursor.lock().unwrap().take();
+                Box::pin(async { Ok(()) })
+            })
             .acquire_timeout(Duration::from_secs(10))
             .idle_timeout(None)
             .max_lifetime(None)
@@ -929,6 +938,7 @@ impl SqliteAdapter {
         Ok(Self {
             pool,
             operation_gate: Arc::new(Semaphore::new(1)),
+            preview_cursor,
             connection_id: profile.id,
             database: profile
                 .database
@@ -997,11 +1007,41 @@ impl SqliteAdapter {
         if !self.catalog_scope.allows_schema(&self.database, &schema) {
             return Err(catalog_target_not_found(&target));
         }
+        let saved = self.preview_cursor.lock().unwrap().take();
+        let order_by = options.order_by_clause.as_deref().filter(|_| {
+            !page.resolve_total
+                && relation.kind == CatalogKind::Table
+                && schema == "main"
+                && options.where_clause.is_none()
+        });
+        // Check versions and read the page in the same SQLite snapshot.
+        let mut tx: Option<sqlx::Transaction<'_, Sqlite>> = None;
+        let connection: &mut SqliteConnection = if order_by.is_some() {
+            tx.insert(
+                connection
+                    .begin()
+                    .await
+                    .map_err(|e| DatabaseError::from_sqlx(e, ErrorCategory::Sql))?,
+            )
+        } else {
+            &mut connection
+        };
+        let order = match order_by {
+            Some(clause) => preview::KeyOrder::resolve(connection, &name, clause).await,
+            None => None,
+        };
+        let boundary = saved
+            .as_ref()
+            .zip(order.as_ref())
+            .and_then(|(cursor, order)| cursor.boundary(relation, page, order));
         let mut base_sql = format!(
             "SELECT * FROM {}.{}",
             self.quote_identifier(&schema),
             self.quote_identifier(&name)
         );
+        if let Some((predicate, _)) = &boundary {
+            base_sql.push_str(predicate);
+        }
         append_preview_options(&mut base_sql, options);
         let total = if page.resolve_total {
             let count_sql = relation_count_sql(&base_sql);
@@ -1017,12 +1057,11 @@ impl SqliteAdapter {
         } else {
             None
         };
-        let sql = format!(
-            "{base_sql} LIMIT {} OFFSET {}",
-            page.size.lookahead_limit(),
-            page.offset
-        );
-        let started = Instant::now();
+        let mut sql = format!("{base_sql} LIMIT {}", page.size.lookahead_limit());
+        if boundary.is_none() {
+            sql.push_str(&format!(" OFFSET {}", page.offset));
+        }
+        let mut preview = QueryOutcomeAccumulator::for_preview(page);
         let statement = connection
             .prepare(AssertSqlSafe(sql.clone()).into_sql_str())
             .await
@@ -1035,25 +1074,32 @@ impl SqliteAdapter {
                 type_name: column.type_info().name().to_owned(),
             })
             .collect();
-        let mut rows = statement
-            .query()
-            .fetch_all(&mut *connection)
+        preview.prepared_metadata(columns);
+        let mut query = statement.query();
+        if let Some((_, key)) = boundary {
+            query = query.bind(key);
+        }
+        let mut rows = query.fetch(&mut *connection);
+        while let Some(row) = rows
+            .try_next()
             .await
-            .map_err(|e| DatabaseError::from_sqlx(e, ErrorCategory::Sql))?;
-        let fetched_len = rows.len();
-        rows.truncate(page.size.get());
-        let result_set = ResultSet {
-            columns,
-            rows: rows.iter().map(decode_row).collect(),
-            affected_rows: 0,
-        };
-        let execution = started.elapsed();
-        Ok(crate::db::RelationPreview {
-            sql,
-            result: QueryOutcome::from_result_set(result_set, execution, Duration::ZERO),
-            pagination: relation_pagination(page, fetched_len, total),
-            row_versions: None,
-        })
+            .map_err(|e| DatabaseError::from_sqlx(e, ErrorCategory::Sql))?
+        {
+            if !preview.push_preview_row(|| decode_row(&row)) {
+                break;
+            }
+        }
+        drop(rows);
+        if let Some(tx) = tx {
+            tx.commit()
+                .await
+                .map_err(|e| DatabaseError::from_sqlx(e, ErrorCategory::Sql))?;
+        }
+        let preview = preview.finish_preview(sql, page, total, None);
+        if let Some(order) = order {
+            *self.preview_cursor.lock().unwrap() = order.continuation(relation, &preview);
+        }
+        Ok(preview)
     }
 
     pub async fn relation_ddl(&self, relation: &CatalogId) -> Result<RelationDdl, DatabaseError> {
@@ -3317,18 +3363,6 @@ fn append_preview_options(
         sql.push_str(" ORDER BY ");
         sql.push_str(clause);
     }
-}
-
-fn relation_pagination(
-    page: crate::model::pagination::PageRequest,
-    fetched_len: usize,
-    total: Option<u64>,
-) -> crate::model::pagination::ResultPagination {
-    let mut pagination = crate::model::pagination::ResultPagination::from_page(page, fetched_len);
-    if let Some(total) = total {
-        pagination.total = crate::model::pagination::TotalRows::Exact(total);
-    }
-    pagination
 }
 
 fn relation_count_sql(sql: &str) -> String {

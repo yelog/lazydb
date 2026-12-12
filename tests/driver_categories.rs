@@ -1,13 +1,15 @@
 use lazydb::{
     action::Action,
     app::App,
-    db::descriptor::{DRIVERS, DatabaseCategory, drivers_in},
+    db::descriptor::{DRIVER_LIST, DRIVER_NAMES, DRIVERS, DatabaseCategory, drivers_in},
     model::profile_manager::{ProfileField, ProfileManagerState},
     profile::DatabaseKind,
 };
 
 #[test]
 fn categories_partition_the_registry_without_changing_machine_names() {
+    assert_eq!(DRIVER_NAMES, DRIVERS.map(|driver| driver.name));
+    assert_eq!(DRIVER_LIST, DRIVER_NAMES.join(","));
     assert_eq!(drivers_in(DatabaseCategory::Relational).count(), 12);
     assert_eq!(
         drivers_in(DatabaseCategory::NonRelational)

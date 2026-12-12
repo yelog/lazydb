@@ -6,7 +6,6 @@ use crate::security::{DisplayLineProjection, project_editor_line};
 /// Cursor, selection, viewport, and theme state deliberately live outside it.
 #[derive(Debug)]
 pub(super) struct PreviewDocument {
-    pub(super) text: String,
     pub(super) lines: Vec<String>,
     pub(super) line_starts: Vec<usize>,
     pub(super) projections: Vec<DisplayLineProjection>,
@@ -32,7 +31,6 @@ impl PreviewDocument {
             .max()
             .unwrap_or(0);
         Self {
-            text,
             lines,
             line_starts,
             projections,

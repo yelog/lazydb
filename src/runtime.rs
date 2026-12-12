@@ -403,6 +403,7 @@ use tokio::{
 pub(crate) mod connections;
 mod data_ops;
 pub(crate) mod duckdb;
+mod query;
 pub(crate) mod transaction;
 
 use connections::{ConnectionAttempts, ConnectionKey};
@@ -653,14 +654,7 @@ pub struct Runtime {
     profile_test_cancellation: CancellationToken,
     profile_discovery_cancellation: CancellationToken,
     query_tasks: HashMap<(Uuid, u64), JoinHandle<()>>,
-    bigquery_cancellations: Arc<
-        StdMutex<HashMap<(Uuid, u64), (ConnectionIdentity, tokio_util::sync::CancellationToken)>>,
-    >,
-    duckdb_query_interrupts:
-        Arc<StdMutex<HashMap<(Uuid, u64), (Uuid, crate::db::duckdb::DuckDbOperationHandle)>>>,
-    cancelled_queries: Arc<StdMutex<HashSet<(Uuid, u64)>>>,
-    duckdb_query_generations: Arc<StdMutex<HashSet<(Uuid, u64)>>>,
-    duckdb_query_connections: Arc<StdMutex<HashMap<(Uuid, u64), ConnectionIdentity>>>,
+    query_controls: HashMap<(Uuid, u64), std::sync::Weak<query::QueryControl>>,
     catalog_drop_plan_tasks: HashMap<(ConnectionIdentity, u64), JoinHandle<()>>,
     catalog_drop_execute_tasks: HashMap<(ConnectionIdentity, u64), JoinHandle<()>>,
     catalog_mutation_tasks: HashMap<(ConnectionIdentity, u64), JoinHandle<()>>,
@@ -706,7 +700,6 @@ pub struct Runtime {
     clipboard: crate::config::ClipboardConfig,
     history_recorder: Option<crate::history::HistoryRecorder>,
     history_store: Option<crate::persistence::sql_history::HistoryStore>,
-    history_executions: HashMap<(Uuid, u64), Uuid>,
     mongo_transaction_workers: std::sync::Arc<
         StdMutex<
             HashMap<
@@ -805,11 +798,7 @@ impl Runtime {
             profile_test_cancellation: CancellationToken::new(),
             profile_discovery_cancellation: CancellationToken::new(),
             query_tasks: HashMap::new(),
-            bigquery_cancellations: Arc::new(StdMutex::new(HashMap::new())),
-            duckdb_query_interrupts: Arc::new(StdMutex::new(HashMap::new())),
-            cancelled_queries: Arc::new(StdMutex::new(HashSet::new())),
-            duckdb_query_generations: Arc::new(StdMutex::new(HashSet::new())),
-            duckdb_query_connections: Arc::new(StdMutex::new(HashMap::new())),
+            query_controls: HashMap::new(),
             catalog_drop_plan_tasks: HashMap::new(),
             catalog_drop_execute_tasks: HashMap::new(),
             catalog_mutation_tasks: HashMap::new(),
@@ -840,7 +829,6 @@ impl Runtime {
             },
             history_recorder: None,
             history_store: None,
-            history_executions: HashMap::new(),
             mongo_transaction_workers,
         }
     }
@@ -892,24 +880,9 @@ impl Runtime {
 
     pub fn dispatch(&mut self, command: Command) {
         self.query_tasks.retain(|_, task| !task.is_finished());
-        self.bigquery_cancellations
-            .lock()
-            .expect("BigQuery cancellation registry poisoned")
-            .retain(|key, _| self.query_tasks.contains_key(key));
-        self.duckdb_query_interrupts
-            .lock()
-            .expect("DuckDB operation registry poisoned")
-            .retain(|key, _| self.query_tasks.contains_key(key));
-        self.duckdb_query_generations
-            .lock()
-            .expect("DuckDB query registry poisoned")
-            .retain(|key| self.query_tasks.contains_key(key));
-        self.duckdb_query_connections
-            .lock()
-            .expect("DuckDB query connection registry poisoned")
-            .retain(|key, _| self.query_tasks.contains_key(key));
-        self.history_executions
-            .retain(|key, _| self.query_tasks.contains_key(key));
+        self.query_controls.retain(|key, control| {
+            control.strong_count() > 0 && self.query_tasks.contains_key(key)
+        });
         self.catalog_drop_plan_tasks
             .retain(|_, task| !task.is_finished());
         self.catalog_drop_execute_tasks
@@ -1560,56 +1533,8 @@ impl Runtime {
                 connection,
             } => self.relation_transaction_end(tab_id, generation, connection, false),
             Command::CancelQuery { tab_id, generation } => {
-                self.cancelled_queries
-                    .lock()
-                    .expect("cancelled query registry poisoned")
-                    .insert((tab_id, generation));
-                let operation = self
-                    .duckdb_query_interrupts
-                    .lock()
-                    .expect("DuckDB operation registry poisoned")
-                    .remove(&(tab_id, generation));
-                let is_duckdb = operation.is_some()
-                    || self
-                        .duckdb_query_generations
-                        .lock()
-                        .expect("DuckDB query registry poisoned")
-                        .contains(&(tab_id, generation));
-                if let Some((_, operation)) = operation {
-                    operation.cancel();
-                }
-                let is_bigquery = if let Some((_, cancel)) = self
-                    .bigquery_cancellations
-                    .lock()
-                    .expect("BigQuery cancellation registry poisoned")
-                    .get(&(tab_id, generation))
-                {
-                    cancel.cancel();
-                    true
-                } else {
-                    false
-                };
-                if !is_duckdb
-                    && !is_bigquery
-                    && let Some(task) = self.query_tasks.remove(&(tab_id, generation))
-                {
-                    task.abort();
-                }
-                if let Some(execution_id) = self.history_executions.remove(&(tab_id, generation))
-                    && let Some(recorder) = self.history_recorder.clone()
-                {
-                    tokio::spawn(async move {
-                        let _ = recorder
-                            .finish_with_certainty(
-                                execution_id,
-                                crate::model::sql_history::HistoryExecutionStatus::Cancelled,
-                                crate::model::sql_history::HistoryResultCertainty::Unknown,
-                                None,
-                                None,
-                                None,
-                            )
-                            .await;
-                    });
+                if let Some(control) = self.query_control((tab_id, generation)) {
+                    control.cancel();
                 }
             }
             Command::ReleaseDuckDbConsole {
@@ -1620,60 +1545,21 @@ impl Runtime {
                     (entry.console_id == console_id && entry.connection == connection)
                         .then_some(*tab_id)
                 });
-                if let Some(entry) =
-                    manual_key.and_then(|tab_id| self.manual_transactions.remove(&tab_id))
+                let entry = manual_key.and_then(|tab_id| self.manual_transactions.remove(&tab_id));
+                for control in self
+                    .query_controls
+                    .values()
+                    .filter_map(std::sync::Weak::upgrade)
                 {
-                    let operation_keys = self
-                        .duckdb_query_generations
-                        .lock()
-                        .expect("DuckDB query registry poisoned")
-                        .iter()
-                        .copied()
-                        .filter(|(tab, _)| *tab == console_id)
-                        .collect::<Vec<_>>();
-                    for key in operation_keys {
-                        if let Some((_, operation)) = self
-                            .duckdb_query_interrupts
-                            .lock()
-                            .expect("DuckDB operation registry poisoned")
-                            .remove(&key)
-                        {
-                            operation.cancel();
-                        }
-                    }
-                    let sessions = Arc::clone(&self.duckdb_sessions);
-                    self.background_tasks.push(tokio::spawn(async move {
-                        shutdown_transaction_entry(entry).await;
-                        let databases = sessions
-                            .lock()
-                            .await
-                            .remove_console_if_idle(connection, console_id);
-                        for database in databases {
-                            database.close().await;
-                        }
-                    }));
-                    return;
-                }
-                let operation_keys = self
-                    .duckdb_query_generations
-                    .lock()
-                    .expect("DuckDB query registry poisoned")
-                    .iter()
-                    .copied()
-                    .filter(|(tab, _)| *tab == console_id)
-                    .collect::<Vec<_>>();
-                for key in operation_keys {
-                    if let Some((_, operation)) = self
-                        .duckdb_query_interrupts
-                        .lock()
-                        .expect("DuckDB operation registry poisoned")
-                        .remove(&key)
-                    {
-                        operation.cancel();
+                    if control.connection == connection && control.console_id == console_id {
+                        control.cancel();
                     }
                 }
                 let sessions = Arc::clone(&self.duckdb_sessions);
                 self.background_tasks.push(tokio::spawn(async move {
+                    if let Some(entry) = entry {
+                        shutdown_transaction_entry(entry).await;
+                    }
                     let databases = sessions
                         .lock()
                         .await
@@ -4226,31 +4112,13 @@ impl Runtime {
     }
 
     fn disconnect(&mut self, expected: ConnectionIdentity) {
-        for (identity, cancel) in self
-            .bigquery_cancellations
-            .lock()
-            .expect("BigQuery cancellation registry poisoned")
+        for control in self
+            .query_controls
             .values()
+            .filter_map(std::sync::Weak::upgrade)
         {
-            if *identity == expected {
-                cancel.cancel();
-            }
-        }
-        let operation_keys = self
-            .duckdb_query_connections
-            .lock()
-            .expect("DuckDB query connection registry poisoned")
-            .iter()
-            .filter_map(|(key, identity)| (*identity == expected).then_some(*key))
-            .collect::<Vec<_>>();
-        for key in operation_keys {
-            if let Some((_, operation)) = self
-                .duckdb_query_interrupts
-                .lock()
-                .expect("DuckDB operation registry poisoned")
-                .remove(&key)
-            {
-                operation.cancel();
+            if control.connection == expected {
+                control.disconnect();
             }
         }
         self.catalog_search_tasks
@@ -5924,288 +5792,6 @@ impl Runtime {
         self.principal_details_tasks.insert(request, task);
     }
 
-    fn run_query(
-        &mut self,
-        expected: ConnectionIdentity,
-        target: ExecutionTarget,
-        tab_id: Uuid,
-        generation: u64,
-        console_id: Uuid,
-        sql: String,
-    ) {
-        let sender = self.event_sender.clone();
-        let connection = Arc::clone(&self.connection);
-        let recorder = self.history_recorder.clone();
-        let execution_id = Uuid::new_v4();
-        let operation_id = Uuid::new_v4();
-        let duckdb_sessions = Arc::clone(&self.duckdb_sessions);
-        let operation_registry = Arc::clone(&self.duckdb_query_interrupts);
-        let cancelled_queries = Arc::clone(&self.cancelled_queries);
-        let cancelled_queries_for_cleanup = Arc::clone(&cancelled_queries);
-        let duckdb_query_generations = Arc::clone(&self.duckdb_query_generations);
-        let duckdb_query_connections = Arc::clone(&self.duckdb_query_connections);
-        self.history_executions
-            .insert((tab_id, generation), execution_id);
-        let profiles = Arc::clone(&self.registry);
-        // Register before spawning: cancellation can arrive before the driver is resolved.
-        // Other adapters remove this reservation before starting native work.
-        let query_cancel = tokio_util::sync::CancellationToken::new();
-        let bigquery_cancellations = Arc::clone(&self.bigquery_cancellations);
-        bigquery_cancellations
-            .lock()
-            .expect("BigQuery cancellation registry poisoned")
-            .insert((tab_id, generation), (expected, query_cancel.clone()));
-        let task = tokio::spawn(async move {
-            let profile = profiles
-                .lock()
-                .await
-                .profiles
-                .get(&target.profile_id)
-                .cloned();
-            let native_rest = profile
-                .as_ref()
-                .is_some_and(|profile| profile.kind.is_search_rest());
-            let history = crate::model::sql_history::ExecutionHistory {
-                execution_id,
-                operation_id,
-                transaction_id: None,
-                sql: sql.clone(),
-                status: crate::model::sql_history::HistoryExecutionStatus::Running,
-                certainty: crate::model::sql_history::HistoryResultCertainty::Confirmed,
-                transaction_outcome:
-                    crate::model::sql_history::HistoryTransactionOutcome::NotApplicable,
-                affected_rows: None,
-                returned_rows: None,
-                requested_at: chrono::Utc::now().timestamp_millis(),
-                elapsed_millis: None,
-                profile_id: Some(target.profile_id),
-                database: Some(target.database.clone()),
-                schema: target.schema.clone(),
-                language: if native_rest {
-                    crate::model::sql_history::HistoryLanguage::Rest
-                } else {
-                    crate::model::sql_history::HistoryLanguage::Sql
-                },
-                mongo_command: None,
-            };
-            if let Some(recorder) = &recorder {
-                let _ = recorder.start(history).await;
-            }
-            let database =
-                active_database_for_target(Arc::clone(&connection), expected, &target).await;
-            let database = match database {
-                Some(database) => duckdb_sessions
-                    .lock()
-                    .await
-                    .console_session(expected, target.clone(), console_id, database)
-                    .ok(),
-                None => None,
-            };
-            let Some(database) = database else {
-                bigquery_cancellations
-                    .lock()
-                    .expect("BigQuery cancellation registry poisoned")
-                    .remove(&(tab_id, generation));
-                if let Some(recorder) = &recorder {
-                    let _ = recorder
-                        .finish(
-                            execution_id,
-                            crate::model::sql_history::HistoryExecutionStatus::Failed,
-                            None,
-                            None,
-                        )
-                        .await;
-                }
-                let _ = sender.send(Action::QueryFailed {
-                    tab_id,
-                    generation,
-                    connection: expected,
-                    message: "Active connection does not match the execution target".to_owned(),
-                });
-                return;
-            };
-            let is_bigquery = matches!(database, DatabaseConnection::BigQuery(_));
-            if !is_bigquery {
-                bigquery_cancellations
-                    .lock()
-                    .expect("BigQuery cancellation registry poisoned")
-                    .remove(&(tab_id, generation));
-                if query_cancel.is_cancelled() && !matches!(database, DatabaseConnection::DuckDb(_))
-                {
-                    return;
-                }
-            }
-            let is_duckdb = matches!(database, DatabaseConnection::DuckDb(_));
-            if is_duckdb {
-                duckdb_query_generations
-                    .lock()
-                    .expect("DuckDB query registry poisoned")
-                    .insert((tab_id, generation));
-                duckdb_query_connections
-                    .lock()
-                    .expect("DuckDB query connection registry poisoned")
-                    .insert((tab_id, generation), expected);
-            }
-            let cancel_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
-            if cancelled_queries
-                .lock()
-                .expect("cancelled query registry poisoned")
-                .contains(&(tab_id, generation))
-            {
-                cancel_flag.store(true, std::sync::atomic::Ordering::SeqCst);
-            }
-            let registry_for_start = Arc::clone(&operation_registry);
-            let cancel_flag_for_start = Arc::clone(&cancel_flag);
-            let authorization = if database.kind().is_search_rest() || is_bigquery {
-                let current_profile = profiles
-                    .lock()
-                    .await
-                    .profiles
-                    .get(&target.profile_id)
-                    .cloned();
-                authorize_profile_execution(current_profile.as_ref(), database.kind(), &sql)
-            } else {
-                Ok(())
-            };
-            let budget = crate::db::query::QueryBudget::INTERACTIVE;
-            let result = match authorization {
-                Err(error) => Err(error),
-                Ok(()) => {
-                    if let DatabaseConnection::BigQuery(adapter) = &database {
-                        adapter
-                            .execute_cancellable_with_budget(&sql, budget, query_cancel.clone())
-                            .await
-                    } else {
-                        database
-                            .execute_with_budget_cancellable(
-                                &sql,
-                                budget,
-                                operation_id,
-                                cancel_flag,
-                                move |operation| {
-                                    let key = (tab_id, generation);
-                                    let mut registry = registry_for_start
-                                        .lock()
-                                        .expect("DuckDB operation registry poisoned");
-                                    registry.insert(key, (operation_id, operation));
-                                    if cancel_flag_for_start
-                                        .load(std::sync::atomic::Ordering::SeqCst)
-                                        && let Some((_, operation)) = registry.remove(&key)
-                                    {
-                                        operation.cancel();
-                                    }
-                                },
-                            )
-                            .await
-                    }
-                }
-            };
-            bigquery_cancellations
-                .lock()
-                .expect("BigQuery cancellation registry poisoned")
-                .remove(&(tab_id, generation));
-            if is_bigquery && query_cancel.is_cancelled() {
-                if let Some(recorder) = &recorder {
-                    let _ = recorder
-                        .finish_with_certainty(
-                            execution_id,
-                            crate::model::sql_history::HistoryExecutionStatus::Cancelled,
-                            crate::model::sql_history::HistoryResultCertainty::Unknown,
-                            None,
-                            None,
-                            None,
-                        )
-                        .await;
-                }
-                let message = match result {
-                    Err(error) => error.output_message(),
-                    Ok(_) => "BigQuery job completed before cancellation was observed; results were not collected".into(),
-                };
-                let _ = sender.send(Action::QueryCancellationCompleted {
-                    tab_id,
-                    generation,
-                    connection: expected,
-                    message,
-                });
-                cancelled_queries_for_cleanup
-                    .lock()
-                    .expect("cancelled query registry poisoned")
-                    .remove(&(tab_id, generation));
-                return;
-            }
-            match result {
-                Ok(outcome) => {
-                    if let Some(recorder) = &recorder {
-                        let status = if outcome.stats.response_error.is_some() {
-                            crate::model::sql_history::HistoryExecutionStatus::Failed
-                        } else {
-                            crate::model::sql_history::HistoryExecutionStatus::Succeeded
-                        };
-                        let _ = recorder
-                            .finish_with_certainty(
-                                execution_id,
-                                status,
-                                crate::model::sql_history::HistoryResultCertainty::Confirmed,
-                                Some(
-                                    outcome
-                                        .result_sets
-                                        .iter()
-                                        .map(|set| set.affected_rows)
-                                        .sum(),
-                                ),
-                                Some(outcome.stats.fetched_row_count),
-                                Some(outcome.stats.total().as_millis()),
-                            )
-                            .await;
-                    }
-                    let _ = sender.send(Action::QueryFinished {
-                        tab_id,
-                        generation,
-                        connection: expected,
-                        outcome,
-                    });
-                }
-                Err(error) => {
-                    if let Some(recorder) = &recorder {
-                        let _ = recorder
-                            .finish_with_certainty(
-                                execution_id,
-                                crate::model::sql_history::HistoryExecutionStatus::Failed,
-                                query_error_certainty(database.kind(), &sql, &error),
-                                None,
-                                None,
-                                None,
-                            )
-                            .await;
-                    }
-                    let _ = sender.send(Action::QueryFailed {
-                        tab_id,
-                        generation,
-                        connection: expected,
-                        message: error.output_message(),
-                    });
-                }
-            }
-            operation_registry
-                .lock()
-                .expect("DuckDB operation registry poisoned")
-                .remove(&(tab_id, generation));
-            cancelled_queries_for_cleanup
-                .lock()
-                .expect("cancelled query registry poisoned")
-                .remove(&(tab_id, generation));
-            duckdb_query_generations
-                .lock()
-                .expect("DuckDB query registry poisoned")
-                .remove(&(tab_id, generation));
-            duckdb_query_connections
-                .lock()
-                .expect("DuckDB query connection registry poisoned")
-                .remove(&(tab_id, generation));
-        });
-        self.query_tasks.insert((tab_id, generation), task);
-    }
-
     fn load_sql_history(
         &mut self,
         overlay_id: uuid::Uuid,
@@ -6365,454 +5951,6 @@ impl Runtime {
             }
         });
         self.dashboard_process_tasks.insert(key, task);
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn run_query_page(
-        &mut self,
-        expected: ConnectionIdentity,
-        target: ExecutionTarget,
-        tab_id: Uuid,
-        generation: u64,
-        console_id: Uuid,
-        source_sql: String,
-        dialect: crate::sql::SqlDialect,
-        mut page: crate::model::pagination::PageRequest,
-    ) {
-        let operation_id = Uuid::new_v4();
-        let sender = self.event_sender.clone();
-        let connection = Arc::clone(&self.connection);
-        let duckdb_sessions = Arc::clone(&self.duckdb_sessions);
-        let recorder = self.history_recorder.clone();
-        let task = tokio::spawn(async move {
-            let active =
-                active_database_for_target(Arc::clone(&connection), expected, &target).await;
-            let database = match active {
-                Some(database) => duckdb_sessions
-                    .lock()
-                    .await
-                    .console_session(expected, target.clone(), console_id, database)
-                    .ok(),
-                None => None,
-            };
-            let Some(database) = database else {
-                let _ = sender.send(Action::QueryPageFailed {
-                    tab_id,
-                    generation,
-                    connection: expected,
-                    message: "Active connection does not match the execution target".into(),
-                });
-                return;
-            };
-            let query = match crate::sql::build_paginated_query(&source_sql, dialect, page) {
-                Ok(query) => query,
-                Err(error) => {
-                    let _ = sender.send(Action::QueryPageFailed {
-                        tab_id,
-                        generation,
-                        connection: expected,
-                        message: error.to_string(),
-                    });
-                    return;
-                }
-            };
-            let total = if page.resolve_total {
-                let count_execution_id = Uuid::new_v4();
-                if let Some(recorder) = &recorder {
-                    let _ = recorder
-                        .start(crate::model::sql_history::ExecutionHistory {
-                            execution_id: count_execution_id,
-                            operation_id,
-                            transaction_id: None,
-                            sql: query.count_sql.clone(),
-                            status: crate::model::sql_history::HistoryExecutionStatus::Running,
-                            certainty: crate::model::sql_history::HistoryResultCertainty::Confirmed,
-                            transaction_outcome:
-                                crate::model::sql_history::HistoryTransactionOutcome::NotApplicable,
-                            affected_rows: None,
-                            returned_rows: None,
-                            requested_at: chrono::Utc::now().timestamp_millis(),
-                            elapsed_millis: None,
-                            profile_id: Some(target.profile_id),
-                            database: Some(target.database.clone()),
-                            schema: target.schema.clone(),
-                            language: crate::model::sql_history::HistoryLanguage::Sql,
-                            mongo_command: None,
-                        })
-                        .await;
-                }
-                match database.execute(&query.count_sql).await {
-                    Ok(outcome) => match count_from_outcome(&outcome) {
-                        Ok(total) => {
-                            if let Some(recorder) = &recorder {
-                                let _ = recorder
-                                    .finish_with_certainty(
-                                        count_execution_id,
-                                        crate::model::sql_history::HistoryExecutionStatus::Succeeded,
-                                        crate::model::sql_history::HistoryResultCertainty::Confirmed,
-                                        None,
-                                        Some(outcome.stats.row_count),
-                                        Some(outcome.stats.total().as_millis()),
-                                    )
-                                    .await;
-                            }
-                            Some(total)
-                        }
-                        Err(error) => {
-                            if let Some(recorder) = &recorder {
-                                let _ = recorder
-                                    .finish_with_certainty(
-                                        count_execution_id,
-                                        crate::model::sql_history::HistoryExecutionStatus::Failed,
-                                        crate::model::sql_history::HistoryResultCertainty::Confirmed,
-                                        None,
-                                        None,
-                                        Some(outcome.stats.total().as_millis()),
-                                    )
-                                    .await;
-                            }
-                            let _ = sender.send(Action::QueryPageFailed {
-                                tab_id,
-                                generation,
-                                connection: expected,
-                                message: error.0,
-                            });
-                            return;
-                        }
-                    },
-                    Err(error) => {
-                        if let Some(recorder) = &recorder {
-                            let _ = recorder
-                                .finish_with_certainty(
-                                    count_execution_id,
-                                    crate::model::sql_history::HistoryExecutionStatus::Failed,
-                                    crate::model::sql_history::HistoryResultCertainty::Confirmed,
-                                    None,
-                                    None,
-                                    None,
-                                )
-                                .await;
-                        }
-                        let _ = sender.send(Action::QueryPageFailed {
-                            tab_id,
-                            generation,
-                            connection: expected,
-                            message: error.output_message(),
-                        });
-                        return;
-                    }
-                }
-            } else {
-                None
-            };
-            if let Some(total) = total {
-                page.offset =
-                    crate::model::pagination::ResultPagination::last_offset(page.size, total);
-            }
-            let query = match crate::sql::build_paginated_query(&source_sql, dialect, page) {
-                Ok(query) => query,
-                Err(error) => {
-                    let _ = sender.send(Action::QueryPageFailed {
-                        tab_id,
-                        generation,
-                        connection: expected,
-                        message: error.to_string(),
-                    });
-                    return;
-                }
-            };
-            let page_execution_id = Uuid::new_v4();
-            if let Some(recorder) = &recorder {
-                let _ = recorder
-                    .start(crate::model::sql_history::ExecutionHistory {
-                        execution_id: page_execution_id,
-                        operation_id,
-                        transaction_id: None,
-                        sql: query.page_sql.clone(),
-                        status: crate::model::sql_history::HistoryExecutionStatus::Running,
-                        certainty: crate::model::sql_history::HistoryResultCertainty::Confirmed,
-                        transaction_outcome:
-                            crate::model::sql_history::HistoryTransactionOutcome::NotApplicable,
-                        affected_rows: None,
-                        returned_rows: None,
-                        requested_at: chrono::Utc::now().timestamp_millis(),
-                        elapsed_millis: None,
-                        profile_id: Some(target.profile_id),
-                        database: Some(target.database.clone()),
-                        schema: target.schema.clone(),
-                        language: crate::model::sql_history::HistoryLanguage::Sql,
-                        mongo_command: None,
-                    })
-                    .await;
-            }
-            match database
-                .execute_with_budget(&query.page_sql, crate::db::query::QueryBudget::INTERACTIVE)
-                .await
-            {
-                Ok(mut outcome) => {
-                    if let Some(recorder) = &recorder {
-                        let _ = recorder
-                            .finish_with_certainty(
-                                page_execution_id,
-                                crate::model::sql_history::HistoryExecutionStatus::Succeeded,
-                                crate::model::sql_history::HistoryResultCertainty::Confirmed,
-                                None,
-                                Some(outcome.stats.row_count),
-                                Some(outcome.stats.total().as_millis()),
-                            )
-                            .await;
-                    }
-                    let pagination = crate::model::pagination::ResultPagination::from_query(
-                        page,
-                        &mut outcome,
-                        total,
-                    );
-                    let _ = sender.send(Action::QueryPageFinished {
-                        tab_id,
-                        generation,
-                        connection: expected,
-                        outcome,
-                        pagination,
-                    });
-                }
-                Err(error) => {
-                    if let Some(recorder) = &recorder {
-                        let _ = recorder
-                            .finish_with_certainty(
-                                page_execution_id,
-                                crate::model::sql_history::HistoryExecutionStatus::Failed,
-                                crate::model::sql_history::HistoryResultCertainty::Confirmed,
-                                None,
-                                None,
-                                None,
-                            )
-                            .await;
-                    }
-                    let _ = sender.send(Action::QueryPageFailed {
-                        tab_id,
-                        generation,
-                        connection: expected,
-                        message: error.to_string(),
-                    });
-                }
-            }
-        });
-        self.query_tasks.insert((tab_id, generation), task);
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn run_derived_query(
-        &mut self,
-        expected: ConnectionIdentity,
-        target: ExecutionTarget,
-        tab_id: Uuid,
-        console_id: Uuid,
-        source_generation: u64,
-        derived_generation: u64,
-        sql: String,
-    ) {
-        let sender = self.event_sender.clone();
-        let connection = Arc::clone(&self.connection);
-        let duckdb_sessions = Arc::clone(&self.duckdb_sessions);
-        let task = tokio::spawn(async move {
-            let active =
-                active_database_for_target(Arc::clone(&connection), expected, &target).await;
-            let database = match active {
-                Some(database) => duckdb_sessions
-                    .lock()
-                    .await
-                    .console_session(expected, target.clone(), console_id, database)
-                    .ok(),
-                None => None,
-            };
-            let Some(database) = database else {
-                let _ = sender.send(Action::DerivedQueryFailed {
-                    tab_id,
-                    source_generation,
-                    derived_generation,
-                    connection: expected,
-                    target,
-                    message: "Active connection does not match the execution target".into(),
-                });
-                return;
-            };
-            match database
-                .execute_with_budget(&sql, crate::db::query::QueryBudget::INTERACTIVE)
-                .await
-            {
-                Ok(outcome) => {
-                    let _ = sender.send(Action::DerivedQueryFinished {
-                        tab_id,
-                        source_generation,
-                        derived_generation,
-                        connection: expected,
-                        target,
-                        outcome,
-                    });
-                }
-                Err(error) => {
-                    let _ = sender.send(Action::DerivedQueryFailed {
-                        tab_id,
-                        source_generation,
-                        derived_generation,
-                        connection: expected,
-                        target,
-                        message: error.to_string(),
-                    });
-                }
-            }
-        });
-        self.query_tasks.insert((tab_id, derived_generation), task);
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn run_derived_query_page(
-        &mut self,
-        expected: ConnectionIdentity,
-        target: ExecutionTarget,
-        tab_id: Uuid,
-        console_id: Uuid,
-        source_generation: u64,
-        derived_generation: u64,
-        source_sql: String,
-        where_clause: String,
-        order_by_clause: String,
-        dialect: crate::sql::SqlDialect,
-        mut page: crate::model::pagination::PageRequest,
-    ) {
-        let sender = self.event_sender.clone();
-        let connection = Arc::clone(&self.connection);
-        let duckdb_sessions = Arc::clone(&self.duckdb_sessions);
-        let task = tokio::spawn(async move {
-            let active =
-                active_database_for_target(Arc::clone(&connection), expected, &target).await;
-            let database = match active {
-                Some(database) => duckdb_sessions
-                    .lock()
-                    .await
-                    .console_session(expected, target.clone(), console_id, database)
-                    .ok(),
-                None => None,
-            };
-            let Some(database) = database else {
-                let _ = sender.send(Action::DerivedQueryPageFailed {
-                    tab_id,
-                    source_generation,
-                    derived_generation,
-                    connection: expected,
-                    target,
-                    message: "Active connection does not match the execution target".into(),
-                });
-                return;
-            };
-            let query = match crate::sql::build_derived_paginated_query(
-                &source_sql,
-                &where_clause,
-                &order_by_clause,
-                dialect,
-                page,
-            ) {
-                Ok(query) => query,
-                Err(error) => {
-                    let _ = sender.send(Action::DerivedQueryPageFailed {
-                        tab_id,
-                        source_generation,
-                        derived_generation,
-                        connection: expected,
-                        target,
-                        message: error.to_string(),
-                    });
-                    return;
-                }
-            };
-            let total = if page.resolve_total {
-                match database.execute(&query.count_sql).await {
-                    Ok(outcome) => match count_from_outcome(&outcome) {
-                        Ok(total) => Some(total),
-                        Err(error) => {
-                            let _ = sender.send(Action::DerivedQueryPageFailed {
-                                tab_id,
-                                source_generation,
-                                derived_generation,
-                                connection: expected,
-                                target,
-                                message: error.0,
-                            });
-                            return;
-                        }
-                    },
-                    Err(error) => {
-                        let _ = sender.send(Action::DerivedQueryPageFailed {
-                            tab_id,
-                            source_generation,
-                            derived_generation,
-                            connection: expected,
-                            target,
-                            message: error.to_string(),
-                        });
-                        return;
-                    }
-                }
-            } else {
-                None
-            };
-            if let Some(total) = total {
-                page.offset =
-                    crate::model::pagination::ResultPagination::last_offset(page.size, total);
-            }
-            let query = match crate::sql::build_derived_paginated_query(
-                &source_sql,
-                &where_clause,
-                &order_by_clause,
-                dialect,
-                page,
-            ) {
-                Ok(query) => query,
-                Err(error) => {
-                    let _ = sender.send(Action::DerivedQueryPageFailed {
-                        tab_id,
-                        source_generation,
-                        derived_generation,
-                        connection: expected,
-                        target,
-                        message: error.to_string(),
-                    });
-                    return;
-                }
-            };
-            match database
-                .execute_with_budget(&query.page_sql, crate::db::query::QueryBudget::INTERACTIVE)
-                .await
-            {
-                Ok(mut outcome) => {
-                    let pagination = crate::model::pagination::ResultPagination::from_query(
-                        page,
-                        &mut outcome,
-                        total,
-                    );
-                    let _ = sender.send(Action::DerivedQueryPageFinished {
-                        tab_id,
-                        source_generation,
-                        derived_generation,
-                        connection: expected,
-                        target,
-                        outcome,
-                        pagination,
-                    });
-                }
-                Err(error) => {
-                    let _ = sender.send(Action::DerivedQueryPageFailed {
-                        tab_id,
-                        source_generation,
-                        derived_generation,
-                        connection: expected,
-                        target,
-                        message: error.to_string(),
-                    });
-                }
-            }
-        });
-        self.query_tasks.insert((tab_id, derived_generation), task);
     }
 
     fn manual_begin(
@@ -7863,39 +7001,22 @@ impl Runtime {
             task.abort();
             let _ = task.await;
         }
-        for (_, (_, operation)) in self
-            .duckdb_query_interrupts
-            .lock()
-            .expect("DuckDB operation registry poisoned")
-            .drain()
-        {
-            operation.cancel();
-        }
-        for (_, cancel) in self
-            .bigquery_cancellations
-            .lock()
-            .expect("BigQuery cancellation registry poisoned")
+        for control in self
+            .query_controls
             .values()
+            .filter_map(std::sync::Weak::upgrade)
         {
-            cancel.cancel();
+            control.cancel();
         }
         for (key, task) in self.query_tasks.drain() {
-            let is_bigquery = self
-                .bigquery_cancellations
-                .lock()
-                .expect("BigQuery cancellation registry poisoned")
-                .contains_key(&key);
-            if !is_bigquery
-                && !self
-                    .duckdb_query_generations
-                    .lock()
-                    .expect("DuckDB query registry poisoned")
-                    .contains(&key)
-            {
+            // Automatic queries finish cancellation and history in their own
+            // task. Manual query waiters are owned by the transaction worker.
+            if !self.query_controls.contains_key(&key) {
                 task.abort();
             }
             let _ = task.await;
         }
+        self.query_controls.clear();
         for (_, (_, _, task)) in self.catalog_search_tasks.drain() {
             task.abort();
             let _ = task.await;
@@ -11043,6 +10164,123 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn cancel_before_driver_resolution_skips_write_and_allows_next_page() {
+        use crate::model::pagination::{PageRequest, PageSize, TotalRows};
+        use crate::model::sql_history::{HistoryExecutionStatus, HistoryResultCertainty};
+        use crate::persistence::sql_history::{HistoryPageRequest, HistoryStore};
+
+        let profile = import_connection_url(":memory:", None).unwrap().profile;
+        let connection = ConnectionIdentity {
+            profile_id: profile.id,
+            generation: 1,
+        };
+        let target = ExecutionTarget::from_profile(&profile);
+        let database = DatabaseConnection::connect(&profile, None).await.unwrap();
+        database
+            .execute("CREATE TABLE items(id INTEGER PRIMARY KEY)")
+            .await
+            .unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        let (sender, mut events) = mpsc::unbounded_channel();
+        let mut runtime = Runtime::new(
+            vec![profile],
+            HashSet::new(),
+            HashMap::new(),
+            None,
+            ProfileStore::new(temp.path().join("connections.toml")),
+            Arc::new(NativeSecretStore),
+            sender,
+        );
+        let store = HistoryStore::open(temp.path().join("history.sqlite3"))
+            .await
+            .unwrap();
+        let recorder = crate::history::HistoryRecorder::new(store.clone(), 1);
+        runtime.set_history_recorder(recorder.clone());
+        let mut connections = runtime.connection.clone().lock_owned().await;
+        connections.insert(
+            ConnectionKey::new(connection, target.clone()),
+            ActiveConnection {
+                database,
+                target: target.clone(),
+            },
+        );
+        let tab_id = Uuid::new_v4();
+        let generation = 1;
+        runtime.dispatch(Command::RunQuery {
+            connection,
+            target: target.clone(),
+            tab_id,
+            console_id: tab_id,
+            generation,
+            sql: "INSERT INTO items VALUES (1)".into(),
+        });
+        runtime.dispatch(Command::CancelQuery { tab_id, generation });
+        drop(connections);
+        let cancelled = tokio::time::timeout(Duration::from_secs(5), events.recv())
+            .await
+            .unwrap();
+        assert!(matches!(
+            cancelled,
+            Some(Action::QueryFailed { generation: 1, .. })
+        ));
+        assert!(runtime.query_control((tab_id, generation)).is_none());
+
+        // A repeated late cancel cannot poison a reused generation.
+        runtime.dispatch(Command::CancelQuery { tab_id, generation });
+        runtime.dispatch(Command::RunQueryPage {
+            connection,
+            target,
+            tab_id,
+            console_id: tab_id,
+            generation,
+            source_sql: "SELECT id FROM items".into(),
+            dialect: crate::sql::SqlDialect::Sqlite,
+            page: PageRequest::last(PageSize::Ten, 20),
+        });
+        let page = tokio::time::timeout(Duration::from_secs(5), events.recv())
+            .await
+            .unwrap();
+        let Some(Action::QueryPageFinished { pagination, .. }) = page else {
+            panic!("a later query must still finish");
+        };
+        assert_eq!(pagination.total, TotalRows::Exact(0));
+        assert_eq!(pagination.offset, 0);
+        recorder.flush().await.unwrap();
+        let entries = store
+            .page(HistoryPageRequest {
+                limit: 20,
+                cursor: None,
+                search: None,
+                status: None,
+                transaction_outcome: None,
+                database: None,
+            })
+            .await
+            .unwrap()
+            .items;
+        assert_eq!(entries.len(), 3);
+        let write = entries
+            .iter()
+            .find(|row| row.sql.starts_with("INSERT"))
+            .unwrap();
+        assert_eq!(write.status, HistoryExecutionStatus::Cancelled);
+        assert_eq!(write.certainty, HistoryResultCertainty::Unknown);
+        let pages = entries
+            .iter()
+            .filter(|row| row.sql.starts_with("SELECT"))
+            .collect::<Vec<_>>();
+        assert_eq!(pages.len(), 2);
+        assert_eq!(pages[0].operation_id, pages[1].operation_id);
+        assert_ne!(pages[0].execution_id, pages[1].execution_id);
+        assert!(
+            pages
+                .iter()
+                .all(|row| row.status == HistoryExecutionStatus::Succeeded)
+        );
+        runtime.shutdown().await;
+    }
+
+    #[tokio::test]
     async fn query_target_mismatch_removes_bigquery_cancellation_reservation() {
         let profile = import_connection_url("bigquery://billing-project/analytics", None)
             .unwrap()
@@ -11081,7 +10319,7 @@ mod tests {
         })
         .await
         .expect("missing execution target must fail promptly");
-        assert!(runtime.bigquery_cancellations.lock().unwrap().is_empty());
+        assert!(runtime.query_control(key).is_none());
         runtime.shutdown().await;
     }
 
@@ -11107,17 +10345,12 @@ mod tests {
                 event_sender,
             );
             let key = (Uuid::new_v4(), 1);
-            let cancel = tokio_util::sync::CancellationToken::new();
-            runtime
-                .bigquery_cancellations
-                .lock()
-                .unwrap()
-                .insert(key, (identity, cancel.clone()));
+            let control = runtime.register_query(key, identity, key.0);
             let (cleanup_finished, cleanup) = tokio::sync::oneshot::channel();
             runtime.query_tasks.insert(
                 key,
                 tokio::spawn(async move {
-                    cancel.cancelled().await;
+                    control.token.cancelled().await;
                     // Native jobs.cancel is asynchronous. The task must survive long
                     // enough to finish that awaited adapter cleanup.
                     tokio::task::yield_now().await;
@@ -11180,64 +10413,155 @@ mod tests {
         );
         let tab_id = Uuid::new_v4();
         let console_id = Uuid::new_v4();
-        let generation = 17;
-        runtime.dispatch(Command::RunQuery {
-            connection: identity,
-            target: target.clone(),
-            tab_id,
-            generation,
-            console_id,
-            sql: "SELECT sum(i) FROM range(1000000000000) t(i)".to_owned(),
-        });
+        use crate::model::pagination::{PageRequest, PageSize};
+        use crate::model::sql_history::{HistoryExecutionStatus, HistoryResultCertainty};
+        use crate::persistence::sql_history::{HistoryPageRequest, HistoryStore};
+        use crate::sql::SqlDialect;
 
-        tokio::time::timeout(std::time::Duration::from_secs(5), async {
-            loop {
-                if runtime
-                    .duckdb_query_interrupts
-                    .lock()
-                    .unwrap()
-                    .contains_key(&(tab_id, generation))
-                {
-                    break;
-                }
-                tokio::task::yield_now().await;
+        let history = HistoryStore::open(temp.path().join("history.sqlite3"))
+            .await
+            .unwrap();
+        let recorder = crate::history::HistoryRecorder::default_capacity(history.clone());
+        runtime.set_history_recorder(recorder.clone());
+        // Both LIMIT and COUNT need to scan the input to find a match.
+        let sql = "SELECT i FROM range(5000000000) t(i) WHERE i % 5000000001 = 5000000000";
+        let first = PageRequest::first(PageSize::Ten);
+        let last = PageRequest::last(PageSize::Ten, 0);
+        for (generation, derived, page) in [
+            (17, false, None),
+            (18, false, Some(first)),
+            (19, false, Some(last)),
+            (20, true, None),
+            (21, true, Some(first)),
+            (22, true, Some(last)),
+        ] {
+            match (derived, page) {
+                (false, None) => runtime.run_query(
+                    identity,
+                    target.clone(),
+                    tab_id,
+                    generation,
+                    console_id,
+                    sql.into(),
+                ),
+                (false, Some(page)) => runtime.run_query_page(
+                    identity,
+                    target.clone(),
+                    tab_id,
+                    generation,
+                    console_id,
+                    sql.into(),
+                    SqlDialect::DuckDb,
+                    page,
+                ),
+                (true, None) => runtime.run_derived_query(
+                    identity,
+                    target.clone(),
+                    tab_id,
+                    console_id,
+                    1,
+                    generation,
+                    sql.into(),
+                ),
+                (true, Some(page)) => runtime.run_derived_query_page(
+                    identity,
+                    target.clone(),
+                    tab_id,
+                    console_id,
+                    1,
+                    generation,
+                    sql.into(),
+                    "i >= 0".into(),
+                    String::new(),
+                    SqlDialect::DuckDb,
+                    page,
+                ),
             }
-        })
-        .await
-        .expect("DuckDB operation should register before cancellation");
+            let key = (tab_id, generation);
+            tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    if runtime
+                        .query_control(key)
+                        .and_then(|control| control.duckdb_operation())
+                        .is_some()
+                    {
+                        break;
+                    }
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("DuckDB operation should register before cancellation");
 
-        runtime.dispatch(Command::CancelQuery { tab_id, generation });
-        let failure = tokio::time::timeout(std::time::Duration::from_secs(10), async {
-            loop {
-                if let Some(Action::QueryFailed {
-                    tab_id: failed_tab,
-                    generation: failed_generation,
+            runtime.dispatch(Command::CancelQuery { tab_id, generation });
+            let action = tokio::time::timeout(Duration::from_secs(5), events.recv())
+                .await
+                .expect("cancelled DuckDB query should finish promptly")
+                .unwrap();
+            let (failed_tab, failed_generation, message) = match action {
+                Action::QueryFailed {
+                    tab_id,
+                    generation,
                     message,
                     ..
-                }) = events.recv().await
-                    && failed_tab == tab_id
-                    && failed_generation == generation
-                {
-                    break message;
                 }
-            }
-        })
-        .await
-        .expect("cancelled DuckDB query should finish promptly");
-        assert!(!failure.is_empty());
-        assert!(
-            !runtime
-                .duckdb_query_interrupts
-                .lock()
-                .unwrap()
-                .contains_key(&(tab_id, generation))
+                | Action::QueryPageFailed {
+                    tab_id,
+                    generation,
+                    message,
+                    ..
+                }
+                | Action::DerivedQueryFailed {
+                    tab_id,
+                    derived_generation: generation,
+                    message,
+                    ..
+                }
+                | Action::DerivedQueryPageFailed {
+                    tab_id,
+                    derived_generation: generation,
+                    message,
+                    ..
+                } => (tab_id, generation, message),
+                _ => panic!("expected cancelled query failure for generation {generation}"),
+            };
+            assert_eq!((failed_tab, failed_generation), key);
+            assert!(!message.is_empty());
+            assert!(runtime.query_control(key).is_none());
+            runtime.dispatch(Command::CancelQuery { tab_id, generation });
+            assert!(
+                runtime.query_controls.is_empty(),
+                "stale cancellations must be ignored"
+            );
+        }
+        recorder.flush().await.unwrap();
+        let entries = history
+            .page(HistoryPageRequest {
+                limit: 20,
+                cursor: None,
+                search: None,
+                status: None,
+                transaction_outcome: None,
+                database: None,
+            })
+            .await
+            .unwrap()
+            .items;
+        // Derived filters do not write SQL history. A cancelled COUNT must not
+        // launch (or start a history entry for) the page query.
+        assert_eq!(entries.len(), 3);
+        assert_eq!(
+            entries
+                .iter()
+                .filter(|item| item.sql.starts_with("SELECT COUNT"))
+                .count(),
+            1
         );
         assert!(
-            !runtime
-                .duckdb_query_generations
-                .lock()
-                .unwrap()
-                .contains(&(tab_id, generation))
+            entries
+                .iter()
+                .all(|item| item.status == HistoryExecutionStatus::Cancelled
+                    && item.certainty == HistoryResultCertainty::Unknown)
         );
 
         let session = runtime
@@ -11404,6 +10728,7 @@ mod tests {
         let root = DatabaseConnection::connect(&profile, None).await.unwrap();
         let target = ExecutionTarget::from_profile(&profile);
         let console_id = Uuid::new_v4();
+        let query_tab = Uuid::new_v4();
         let (event_sender, mut events) = mpsc::unbounded_channel();
         let temp = tempfile::tempdir().unwrap();
         let mut runtime = Runtime::new(
@@ -11427,7 +10752,7 @@ mod tests {
             runtime.dispatch(Command::RunQuery {
                 connection: identity,
                 target: target.clone(),
-                tab_id: console_id,
+                tab_id: query_tab,
                 generation,
                 console_id,
                 sql: "SELECT sum(i) FROM range(5000000000) t(i)".to_owned(),
@@ -11435,12 +10760,9 @@ mod tests {
 
             let operation = tokio::time::timeout(std::time::Duration::from_secs(5), async {
                 loop {
-                    if let Some((_, operation)) = runtime
-                        .duckdb_query_interrupts
-                        .lock()
-                        .unwrap()
-                        .get(&(console_id, generation))
-                        .cloned()
+                    if let Some(operation) = runtime
+                        .query_control((query_tab, generation))
+                        .and_then(|control| control.duckdb_operation())
                     {
                         break operation;
                     }
@@ -11450,7 +10772,7 @@ mod tests {
             .await;
             let Some(operation) = operation.ok() else {
                 tokio::time::timeout(std::time::Duration::from_secs(10), async {
-                    while !runtime.query_tasks[&(console_id, generation)].is_finished() {
+                    while !runtime.query_tasks[&(query_tab, generation)].is_finished() {
                         tokio::task::yield_now().await;
                     }
                 })
@@ -11493,7 +10815,7 @@ mod tests {
             let query_stopped = tokio::time::timeout(std::time::Duration::from_secs(10), async {
                 while runtime
                     .query_tasks
-                    .get(&(console_id, generation))
+                    .get(&(query_tab, generation))
                     .is_some_and(|task| !task.is_finished())
                 {
                     tokio::task::yield_now().await;
@@ -11515,14 +10837,14 @@ mod tests {
                         tab_id,
                         generation: failed_generation,
                         ..
-                    } if tab_id == console_id && failed_generation == generation => {
+                    } if tab_id == query_tab && failed_generation == generation => {
                         query_failed = true;
                     }
                     Action::QueryFinished {
                         tab_id,
                         generation: finished_generation,
                         ..
-                    } if tab_id == console_id && finished_generation == generation => {
+                    } if tab_id == query_tab && finished_generation == generation => {
                         panic!(
                             "release command must cancel rather than finish the in-flight query"
                         );
@@ -11534,24 +10856,11 @@ mod tests {
                 query_failed,
                 "released DuckDB query must report cancellation"
             );
-            assert!(
-                !runtime
-                    .duckdb_query_interrupts
-                    .lock()
-                    .unwrap()
-                    .contains_key(&(console_id, generation))
-            );
-            assert!(
-                !runtime
-                    .duckdb_query_generations
-                    .lock()
-                    .unwrap()
-                    .contains(&(console_id, generation))
-            );
+            assert!(runtime.query_control((query_tab, generation)).is_none());
             tokio::time::timeout(std::time::Duration::from_secs(5), async {
                 while runtime
                     .query_tasks
-                    .get(&(console_id, generation))
+                    .get(&(query_tab, generation))
                     .is_some_and(|task| !task.is_finished())
                 {
                     tokio::task::yield_now().await;

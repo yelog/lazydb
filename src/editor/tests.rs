@@ -2319,3 +2319,144 @@ fn preview_yaml_comments_are_not_duplicated_and_strings_keep_hashes() {
     );
     assert_eq!(spans.last().unwrap().kind, EditorHighlightKind::Comment);
 }
+
+#[test]
+fn sql_snapshot_reuses_analysis_while_cursor_highlights_follow_utf8_positions() {
+    use crate::sql::SqlDialect::Postgres;
+    let text = "SELECT '中'; SELECT 2;\n-- leading comment\nSELECT 3;\n";
+    let (mut workspace, id) = fixture(text);
+    let viewport = EditorViewport {
+        width: 64,
+        height: 4,
+    };
+    let (before_render, cursor) = workspace.sql_text_and_cursor(id, Postgres).unwrap();
+    assert_eq!(cursor, 0);
+    let first = workspace
+        .render_active_sql_snapshot(id, viewport, Postgres)
+        .unwrap();
+    let cached = workspace.sql_document(id, Postgres, None).unwrap();
+    assert_eq!(first.lines[0].statement_background_cells, Some((0, 12)));
+    assert_eq!(first.lines[3].source_start, text.len());
+    workspace
+        .set_mouse_cursor(
+            id,
+            EditorPosition {
+                line: 0,
+                column: 12,
+            },
+        )
+        .unwrap();
+    let second = workspace
+        .render_active_sql_snapshot(id, viewport, Postgres)
+        .unwrap();
+    assert_eq!(second.lines[0].statement_background_cells, Some((13, 22)));
+    let (after_render, cursor) = workspace.sql_text_and_cursor(id, Postgres).unwrap();
+    assert!(std::sync::Arc::ptr_eq(&before_render, &after_render));
+    assert_eq!(cursor, text.find("SELECT 2").unwrap());
+    workspace
+        .set_mouse_cursor(id, EditorPosition { line: 1, column: 4 })
+        .unwrap();
+    let comment = workspace
+        .render_active_sql_snapshot(id, viewport, Postgres)
+        .unwrap();
+    assert!(comment.lines.iter().all(|line| !line.current_statement));
+    assert!(std::sync::Arc::ptr_eq(
+        &cached,
+        &workspace.sql_document(id, Postgres, None).unwrap()
+    ));
+    workspace.set_text(id, "SELECT 10;").unwrap();
+    let updated = workspace
+        .render_active_sql_snapshot(id, viewport, Postgres)
+        .unwrap();
+    assert_eq!(updated.lines[0].display_text, "SELECT 10;");
+    assert_eq!(updated.max_line_width, 10);
+    assert!(!std::sync::Arc::ptr_eq(
+        &cached,
+        &workspace.sql_document(id, Postgres, None).unwrap()
+    ));
+}
+
+#[test]
+fn sql_snapshot_preserves_quote_mode_ambiguity_and_range_specific_highlights() {
+    use crate::sql::{SqlDialect, TextRange};
+    let text = r#"SELECT "路径\"; SELECT 2;"#;
+    let (workspace, id) = fixture(text);
+    let viewport = EditorViewport {
+        width: 64,
+        height: 4,
+    };
+    for dialect in [SqlDialect::MySql, SqlDialect::Postgres, SqlDialect::MariaDb] {
+        let snapshot = workspace
+            .render_active_sql_snapshot(id, viewport, dialect)
+            .unwrap();
+        assert_eq!(
+            snapshot.lines[0].current_statement,
+            dialect == SqlDialect::Postgres
+        );
+    }
+    let plain = workspace
+        .render_snapshot_with_dialect_and_ranges(id, viewport, SqlDialect::Postgres, &[])
+        .unwrap();
+    assert!(
+        plain.lines[0]
+            .spans
+            .iter()
+            .all(|span| span.kind == EditorHighlightKind::Plain)
+    );
+    let range = TextRange::new(text.find("SELECT 2").unwrap(), text.len());
+    let limited = workspace
+        .render_snapshot_with_dialect_and_ranges(id, viewport, SqlDialect::Postgres, &[range])
+        .unwrap();
+    let keywords: Vec<_> = limited.lines[0]
+        .spans
+        .iter()
+        .filter(|span| span.kind == EditorHighlightKind::Keyword)
+        .map(|span| span.source_start)
+        .collect();
+    assert_eq!(keywords, [range.start]);
+    assert_eq!(workspace.analysis_cache.borrow().len(), 1);
+}
+
+#[test]
+fn sql_snapshot_limits_highlights_to_visible_ranges_and_keeps_multiline_spans() {
+    let prefix = "SELECT 0;\n".repeat(200);
+    let text = format!("{prefix}/* start\n   middle 中\n   end */ SELECT 1;");
+    let (mut workspace, id) = fixture(&text);
+    let viewport = EditorViewport {
+        width: 64,
+        height: 2,
+    };
+    workspace.set_viewport(id, viewport).unwrap();
+    workspace.scroll(id, 201, 0).unwrap();
+    let snapshot = workspace
+        .render_active_sql_snapshot(id, viewport, crate::sql::SqlDialect::Postgres)
+        .unwrap();
+    assert_eq!(snapshot.first_line, 201);
+    let middle = &snapshot.lines[0];
+    assert_eq!(middle.source_start, text.find("   middle").unwrap());
+    assert_eq!(middle.spans.len(), 1);
+    assert_eq!(middle.spans[0].text, "   middle 中");
+    assert_eq!(middle.spans[0].kind, EditorHighlightKind::Comment);
+    assert_eq!(snapshot.lines[1].source_end, text.len());
+    assert!(
+        snapshot.lines[1]
+            .spans
+            .iter()
+            .any(|span| span.kind == EditorHighlightKind::Keyword && span.text == "SELECT")
+    );
+}
+
+#[test]
+fn merged_workspaces_never_replace_an_existing_session_with_foreign_cached_sql() {
+    let (mut workspace, id) = fixture("SELECT 1;");
+    let viewport = EditorViewport {
+        width: 32,
+        height: 4,
+    };
+    let expected = workspace.render_snapshot(id, viewport).unwrap();
+    let mut other = EditorWorkspace::new();
+    other.open_console(id, "SELECT 2;");
+    other.render_snapshot(id, viewport).unwrap();
+    workspace.merge_sessions_from(other);
+    assert_eq!(workspace.render_snapshot(id, viewport).unwrap(), expected);
+}

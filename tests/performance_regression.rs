@@ -100,6 +100,30 @@ fn render_once(app: &mut App, terminal: &mut Terminal<TestBackend>, state: &mut 
 }
 
 #[test]
+fn workspace_projection_is_independent_of_transient_result_data() {
+    let mut app = fixture();
+    app.update(Action::ReplaceEditor("SELECT 1;".into()));
+    let saved = app.workspace_snapshot();
+    for n in [0, 100, 500] {
+        let outcome = app.active_console_mut().outcome.as_mut().unwrap();
+        outcome.result_sets[0].columns.truncate(4);
+        outcome.result_sets[0].rows = vec![vec![CellValue::Text("a".repeat(4096)); 4]; n];
+        outcome.stats.row_count = n;
+        outcome.stats.fetched_row_count = n;
+        assert_eq!(app.workspace_snapshot(), saved);
+        assert_eq!(
+            app.active_console()
+                .outcome
+                .as_ref()
+                .unwrap()
+                .stats
+                .row_count,
+            n
+        );
+    }
+}
+
+#[test]
 fn performance_fixtures_are_deterministic_and_renderable() {
     let mut app = fixture();
     let tab = app.active_console();

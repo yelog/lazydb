@@ -6,7 +6,7 @@ system, terminal backend, Rust version, and build profile.
 
 ## Fixed Workloads
 
-- Editor document: approximately 100 KB of deterministic SQL spread over 4,000 lines.
+- Editor document: over 100 KB of deterministic SQL spread over 4,000 lines.
 - Result grid: 500 rows by 20 text columns.
 - Terminal backend: Ratatui `TestBackend`, 160 columns by 48 rows, ASCII icons.
 - Full render loop: 20 complete application renders in one process.
@@ -16,52 +16,80 @@ server, credentials, filesystem state, or network access.
 
 ## Commands
 
-Run the deterministic safety test:
+Run the deterministic tests for rendering, persistence, paging and completion with the following commands.
 
 ```bash
-cargo test --test performance_regression performance_fixtures_are_deterministic_and_renderable
+cargo test --test performance_regression --test explorer_performance --test catalog_reducer
+cargo test --test sqlite_adapter relation_preview_
+cargo test --test relation_tabs byte_limited_read_only_preview
+cargo test --test lsp_service --test redis_browser_tabs
+cargo test --lib -- single_cell_history sql_snapshot_reuses base_index_is_reused
 ```
 
-Record a local baseline or comparison in release mode:
+Use the ignored workload to time the render loop in release mode.
 
 ```bash
 cargo test --release --test performance_regression performance_baseline -- --ignored --nocapture --test-threads=1
 ```
 
 Record the commit, toolchain, OS, CPU, and build profile beside any result.
-Do not add an absolute elapsed-time assertion to normal CI. Later tasks should
-add structural counters for cache entries, full-table scans, and persistence
-writes; those counters are more stable regression checks than wall-clock time.
+Normal CI checks page boundaries, snapshot equality, cache reuse, invalidation
+and edit history. Compare elapsed time separately under controlled conditions.
 
-## Interpretation
+## Memory and rendering
 
-## Implementation Checkpoint
+- A cell edit moves the previous value into its undo entry. Row insertions and
+  deletions retain the affected rows or state changes. Local undo retains all
+  edits until the existing history reset points. Large edited values and
+  transaction snapshots still have their own memory cost.
+- Workspace persistence borrows tabs when projecting the saved state. Query
+  results stay in the workspace. The save coordinator coalesces revisions,
+  flushes before quit and serializes cross-process merges under the workspace lock.
+- Unchanged SQL documents share text, line offsets, highlighting and statement
+  boundaries by revision and dialect. The rendered viewport still allocates
+  display cells and styles.
+- Grid widths use tab identity, result and edit revisions, and grid dimensions.
+  Redis and Valkey retain one table projection. A changed value or filter
+  invalidates that projection and its widths, including same-size changes.
 
-The first implementation is partial, not completion of T01-T13. Editor gutter
-lookup and cache cleanup, borrowed persistence projection, unchanged-file write
-avoidance, visible-row access, and explicit row budgets are implemented.
-Pointer-based column-width caching was removed during pre-commit review because
-in-place edits cannot be identified reliably by addresses and row counts.
-Revision-based grid caching and full editor analysis indexing remain pending.
+## Query and preview budgets
 
-Interactive console queries retain up to 10,000 rows and 16 MiB of serialized
-cell data, including manual transactions and paged or filtered SQL results.
-A page that reaches the byte limit resumes at the first unshown row. If a
-single row exceeds the budget, the grid identifies its position and Next
-advances past it. SQLx adapters continue consuming statement completions and
-affected-row counts after display retention ends. Driver buffers, column
-metadata and the number of result sets have separate memory costs.
+Interactive SQL queries retain up to 10,000 rows and 16 MiB of serialized cell
+data, including manual transactions and paged or filtered results. Ordinary
+SQLx execution continues consuming statement completions and affected-row
+counts even after retention stops.
 
-The workspace save coordinator coalesces revisions, flushes before quit, and
-serializes cross-process merges and document deletion under the workspace lock.
+PostgreSQL, MySQL, MariaDB, TiDB and SQLite relation previews apply the same
+byte budget alongside the chosen page size. A short page resumes at the first
+unshown row. If a single row exceeds the budget, the grid identifies its
+position and Next advances past it. Previous follows the recorded boundaries.
+When a remote preview stops reading early, the adapter retires that connection.
+Driver buffers, decoding the incoming row, column metadata and edit state all
+use memory outside the retention budget.
 
-The earlier release sample was 86.566583ms for 20 full renders, before pre-commit
-corrections. There is no measured pre-change baseline, so this is not a speedup
-claim. The 500 passing tests reported earlier were the lib test binary only.
-The full suite failed in a PostgreSQL catalog test; its cause has not been proven
-to be environmental and it must not be reported as a fully passing suite.
+SQLite can continue a forward scan from its last displayed integer key. This
+requires an explicit sort on a single rowid alias in an unfiltered main-schema
+table, the same physical connection and unchanged data and schema versions.
+The key is bound as a parameter. Other sorts, filters, jumps and last-page
+counts retain LIMIT/OFFSET semantics. A connection holds one continuation.
 
-The baseline includes full UI composition and intentional current behavior. It
-does not measure database network latency, server execution time, process RSS,
-or terminal I/O. Database resource-budget tests must use synthetic adapter
-events and isolated integration databases rather than this fixture.
+## Metadata and completion
+
+PostgreSQL and the MySQL family fetch the requested metadata kinds for the
+visible search candidates in batches. Columns, indexes and constraints cost
+at most one child metadata query each. Discovery, search and transaction
+statements are additional. Verify column membership and object ownership
+against isolated server fixtures with the adapter integration tests.
+
+LSP completions share a two-second catalog I/O deadline and a four-load limit
+per service. A timed-out request can return partial candidates. Local parsing
+and scoring are outside that deadline. One reusable base index is keyed by
+the immutable batches supplied by the target cache. Request-specific children
+are removed before the index is returned to the cache.
+
+## Interpreting measurements
+
+The full UI fixture measures in-process rendering. Use separate isolated tests
+for driver I/O, server latency and memory. Compare allocation counts for
+identical operations and inputs. Retained cell bytes, cumulative allocations
+and process RSS answer different questions.

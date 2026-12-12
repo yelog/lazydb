@@ -13,7 +13,8 @@ pub(super) const CATALOG_BEGIN_SQL: &str = "START TRANSACTION WITH CONSISTENT SN
 // is signed bigint. Cast explicitly to the types used by the shared decoder.
 // https://docs.pingcap.com/tidb/v8.5/information-schema-statistics/
 pub(super) const INDEXES_SQL: &str = r#"
-SELECT index_name, CAST(non_unique AS SIGNED), CAST(seq_in_index AS UNSIGNED), column_name, expression
+SELECT index_name, CAST(non_unique AS SIGNED), CAST(seq_in_index AS UNSIGNED), column_name, expression,
+       table_schema AS owner_schema, table_name AS owner_name
 FROM information_schema.statistics
 WHERE BINARY table_schema=BINARY ? AND BINARY table_name=BINARY ?
 ORDER BY BINARY index_name, seq_in_index

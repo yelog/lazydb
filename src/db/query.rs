@@ -2,7 +2,8 @@ use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
-use super::value::CellValue;
+use super::{RelationPreview, mutation::RowVersion, value::CellValue};
+use crate::model::pagination::{PageRequest, ResultPagination};
 
 pub const RELATION_PREVIEW_LIMIT: usize = 500;
 
@@ -137,6 +138,13 @@ pub(crate) struct QueryOutcomeAccumulator {
 }
 
 impl QueryOutcomeAccumulator {
+    pub(crate) fn for_preview(page: PageRequest) -> Self {
+        Self::with_budget(QueryBudget {
+            max_rows: page.size.get(),
+            ..QueryBudget::INTERACTIVE
+        })
+    }
+
     pub(crate) fn with_budget(budget: QueryBudget) -> Self {
         Self {
             started: Instant::now(),
@@ -198,6 +206,34 @@ impl QueryOutcomeAccumulator {
 
     pub(crate) fn budget_exhausted(&self) -> bool {
         self.truncated
+    }
+
+    /// Return whether to keep reading this prepared preview. A full page
+    /// still needs its lookahead and completion. If the very first row is
+    /// oversized, probe once more so Next never points past the final row.
+    pub(crate) fn push_preview_row(&mut self, decode: impl FnOnce() -> Vec<CellValue>) -> bool {
+        self.row_with(Vec::new, decode);
+        !self.truncated || self.retained_rows == self.budget.max_rows || self.fetched_rows == 1
+    }
+
+    pub(crate) fn finish_preview(
+        self,
+        sql: String,
+        page: PageRequest,
+        total: Option<u64>,
+        row_versions: Option<Vec<RowVersion>>,
+    ) -> RelationPreview {
+        let total = total.or_else(|| {
+            (self.truncated && self.fetched_rows == 1).then(|| page.offset.saturating_add(1))
+        });
+        let mut result = self.finish();
+        let pagination = ResultPagination::from_query(page, &mut result, total);
+        RelationPreview {
+            sql,
+            result,
+            pagination,
+            row_versions,
+        }
     }
 
     pub(crate) fn mark_truncated(&mut self) {
@@ -271,6 +307,49 @@ mod tests {
     use std::time::Duration;
 
     use super::{QueryBudget, QueryOutcomeAccumulator, QueryStats};
+    use crate::model::pagination::{PageRequest, PageSize, TotalRows};
+
+    #[test]
+    fn preview_counts_lookahead_without_decoding_or_marking_the_page_truncated() {
+        let page = PageRequest::first(PageSize::Ten);
+        let mut preview = QueryOutcomeAccumulator::for_preview(page);
+        for _ in 0..page.size.get() {
+            assert!(preview.push_preview_row(|| vec![super::CellValue::Null]));
+        }
+        assert!(preview.push_preview_row(|| panic!("lookahead must not be decoded")));
+        let preview = preview.finish_preview(String::new(), page, None, None);
+        assert_eq!(preview.result.stats.fetched_row_count, 11);
+        assert_eq!(preview.result.stats.row_count, 10);
+        assert!(!preview.result.stats.truncated);
+        assert_eq!(preview.pagination.next_request().unwrap().offset, 10);
+    }
+
+    #[test]
+    fn oversized_preview_row_preserves_columns_and_only_skips_to_a_real_successor() {
+        let page = PageRequest::at(PageSize::Ten, 12);
+        for has_next in [true, false] {
+            let mut preview = QueryOutcomeAccumulator::for_preview(page);
+            preview.budget.max_bytes = 16;
+            preview.prepared_metadata(vec![super::ColumnMeta {
+                name: "body".into(),
+                type_name: "TEXT".into(),
+            }]);
+            assert!(preview.push_preview_row(|| vec![super::CellValue::Text("x".repeat(20))]));
+            if has_next {
+                assert!(!preview.push_preview_row(|| panic!("only probing for a successor")));
+            }
+            let preview = preview.finish_preview(String::new(), page, None, None);
+            assert!(preview.result.stats.truncated);
+            assert!(preview.result.result_sets[0].rows.is_empty());
+            assert_eq!(preview.result.result_sets[0].columns[0].name, "body");
+            assert_eq!(preview.pagination.has_next, has_next);
+            if has_next {
+                assert_eq!(preview.pagination.next_request().unwrap().offset, 13);
+            } else {
+                assert_eq!(preview.pagination.total, TotalRows::Exact(13));
+            }
+        }
+    }
 
     #[test]
     fn tracks_execution_and_fetch_separately() {
