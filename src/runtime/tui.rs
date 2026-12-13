@@ -77,6 +77,8 @@ impl Tui {
     fn tick(&mut self, app: &mut App, runtime: &mut Runtime) -> bool {
         let now = Instant::now();
         let mut redraw = app.advance_profile_url_parse(now);
+        // Read at most once per frame, including with animations disabled.
+        redraw |= runtime.poll_query_preview(app);
         redraw |= self.keymap.expire_pending(app, now);
         let now_millis = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)

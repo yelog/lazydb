@@ -17,32 +17,276 @@ use crate::{
     sql::SqlDialect,
 };
 
-pub(super) fn is_text_plan(tab: &ConsoleTab, result: &ResultSet) -> bool {
-    let Some(last) = tab.last_execution.as_ref() else {
-        return false;
-    };
-    tab.query_status == QueryStatus::Idle
-        && tab.derived.is_none()
-        && last.result == ExecutionResult::Succeeded
-        && last.draft.query_generation.checked_add(1) == Some(tab.generation)
-        && last.draft.dialect == SqlDialect::Postgres
-        && last.draft.statement_count == 1
-        && matches!(result.columns.as_slice(), [column] if column.name == "QUERY PLAN" && column.type_name.eq_ignore_ascii_case("text"))
-        && matches!(
-            result.rows.first().and_then(|row| row.first()),
-            Some(CellValue::Text(text)) if text.starts_with(|c: char| c.is_ascii_alphabetic())
-        )
-        && last
-            .draft
-            .sql
-            .trim_start()
-            .split([' ', '\n', '\r', '\t', '('])
-            .next()
-            .is_some_and(|word| word.eq_ignore_ascii_case("explain"))
+const SQLITE_COLUMNS: &[&str] = &["id", "parent", "notused", "detail"];
+const MYSQL_COLUMNS: &[&str] = &[
+    "id",
+    "select_type",
+    "table",
+    "partitions",
+    "type",
+    "possible_keys",
+    "key",
+    "key_len",
+    "ref",
+    "rows",
+    "filtered",
+    "Extra",
+];
+const BAR_WIDTH: u16 = 6;
+
+#[derive(Debug, Clone)]
+pub(crate) enum Plan {
+    Postgres,
+    Sqlite(std::sync::Arc<[Node]>),
+    MySql { max_rows: u64 },
+}
+
+#[derive(Debug)]
+pub(crate) struct Node {
+    parent: Option<usize>,
+    has_sibling: bool,
+}
+
+/// Cache only the immutable execution's topology or scale. No SQL, labels or
+/// result cells are retained by the UI.
+#[derive(Debug, Default)]
+pub(super) struct Cache(Option<(uuid::Uuid, u64, Plan)>);
+
+impl Cache {
+    pub(super) fn get(&mut self, tab: &ConsoleTab, result: &ResultSet) -> Option<Plan> {
+        let last = tab.last_execution.as_ref()?;
+        let outcome = tab.outcome.as_ref()?;
+        if tab.query_status != QueryStatus::Idle
+            || tab.derived.is_some()
+            || last.result != ExecutionResult::Succeeded
+            || last.draft.console_id != tab.id
+            || last.draft.query_generation.checked_add(1) != Some(tab.generation)
+            || last.draft.statement_count != 1
+            || outcome.stats.truncated
+            || outcome.stats.response_error.is_some()
+            || !matches!(outcome.result_sets.as_slice(), [set] if std::ptr::eq(set, result))
+            || result.rows.is_empty()
+        {
+            return None;
+        }
+        let cached = self.0.as_ref().and_then(|(id, generation, plan)| {
+            ((*id, *generation) == (tab.id, tab.generation)).then_some(plan)
+        });
+        let plan = Plan::detect(last.draft.dialect, &last.draft.sql, result, cached)?;
+        self.0 = Some((tab.id, tab.generation, plan.clone()));
+        Some(plan)
+    }
+}
+
+impl Plan {
+    fn detect(
+        dialect: SqlDialect,
+        sql: &str,
+        result: &ResultSet,
+        cached: Option<&Self>,
+    ) -> Option<Self> {
+        let sql = sql.trim_start();
+        let rest = sql.get(7..)?;
+        if !sql[..7].eq_ignore_ascii_case("explain")
+            || !rest.starts_with(|ch: char| ch.is_ascii_whitespace() || ch == '(')
+        {
+            return None;
+        }
+        let mut words = rest.split_ascii_whitespace();
+        let columns_match = |names: &[&str]| {
+            result
+                .columns
+                .iter()
+                .map(|column| column.name.as_str())
+                .eq(names.iter().copied())
+        };
+        match dialect {
+            SqlDialect::Postgres
+                if matches!(result.columns.as_slice(), [column] if column.name == "QUERY PLAN" && column.type_name.eq_ignore_ascii_case("text"))
+                    && matches!(result.rows.first()?.as_slice(), [CellValue::Text(text)] if text.starts_with(|c: char| c.is_ascii_alphabetic()))
+                    && (matches!(cached, Some(Self::Postgres))
+                        || result
+                            .rows
+                            .iter()
+                            .all(|row| matches!(row.as_slice(), [CellValue::Text(_)]))) =>
+            {
+                Some(Self::Postgres)
+            }
+            SqlDialect::Sqlite
+                if columns_match(SQLITE_COLUMNS)
+                    && words.next()?.eq_ignore_ascii_case("query")
+                    && words.next()?.eq_ignore_ascii_case("plan") =>
+            {
+                if let Some(Self::Sqlite(nodes)) = cached
+                    && nodes.len() == result.rows.len()
+                {
+                    return Some(Self::Sqlite(nodes.clone()));
+                }
+                sqlite_nodes(result).map(|nodes| Self::Sqlite(nodes.into()))
+            }
+            SqlDialect::MySql if columns_match(MYSQL_COLUMNS) => {
+                if let Some(Self::MySql { max_rows }) = cached {
+                    return Some(Self::MySql {
+                        max_rows: *max_rows,
+                    });
+                }
+                let mut max_rows = 0;
+                for row in &result.rows {
+                    if row.len() != MYSQL_COLUMNS.len()
+                        || !matches!(&row[4], CellValue::Text(_) | CellValue::Null)
+                        || !matches!(&row[6], CellValue::Text(_) | CellValue::Null)
+                    {
+                        return None;
+                    }
+                    let count = match row[9] {
+                        CellValue::Integer(n) => u64::try_from(n).ok()?,
+                        CellValue::Unsigned(n) => n,
+                        CellValue::Null => 0,
+                        _ => return None,
+                    };
+                    max_rows = max_rows.max(count);
+                }
+                Some(Self::MySql { max_rows })
+            }
+            _ => None,
+        }
+    }
+
+    pub(super) fn fit(&self, widths: &mut [u16], available: u16, overrides: &[Option<u16>]) {
+        let (index, width) = match self {
+            Self::Postgres => (0, available.max(1)),
+            Self::Sqlite(_) => {
+                let rest = widths[..3].iter().fold(available, |left, width| {
+                    left.saturating_sub(width.saturating_add(1))
+                });
+                (3, widths[3].max(rest))
+            }
+            Self::MySql { max_rows } if *max_rows > 0 => {
+                (9, widths[9].saturating_add(BAR_WIDTH + 1))
+            }
+            Self::MySql { .. } => return,
+        };
+        if overrides.get(index).is_none_or(Option::is_none) {
+            widths[index] = width;
+        }
+    }
+
+    /// Only visible cells are projected, after bounding and terminal sanitization.
+    pub(super) fn cell(
+        &self,
+        row: usize,
+        column: usize,
+        text: &str,
+        width: u16,
+        icons: IconSet,
+        theme: Theme,
+    ) -> Option<Line<'static>> {
+        let ascii = icons.mode() == IconMode::Ascii;
+        let bold = Style::new().add_modifier(Modifier::BOLD);
+        match (self, column) {
+            (Self::Postgres, 0) => Some(postgres_line(text, icons, theme)),
+            (Self::Sqlite(nodes), 3) => {
+                let mut prefix = Vec::new();
+                let mut parent = nodes[row].parent;
+                while let Some(index) = parent
+                    && prefix.len() < usize::from(width / 4)
+                {
+                    prefix.push(match (nodes[index].has_sibling, ascii) {
+                        (false, _) => "  ",
+                        (true, true) => "| ",
+                        (true, false) => "│ ",
+                    });
+                    parent = nodes[index].parent;
+                }
+                prefix.reverse();
+                prefix.push(match (nodes[row].has_sibling, ascii) {
+                    (true, true) => "+- ",
+                    (true, false) => "├─ ",
+                    (false, true) => "\\- ",
+                    (false, false) => "└─ ",
+                });
+                let color = if text.starts_with("SEARCH ") {
+                    theme.success
+                } else if text.starts_with("SCAN ") || text.starts_with("USE TEMP B-TREE") {
+                    theme.warning
+                } else {
+                    theme.action
+                };
+                let (operation, index) = text.split_at(text.find(" USING ").unwrap_or(text.len()));
+                Some(Line::from(vec![
+                    Span::styled(prefix.concat(), Style::new().fg(theme.muted)),
+                    Span::styled(operation.to_owned(), bold.fg(color)),
+                    Span::styled(index.to_owned(), Style::new().fg(theme.accent)),
+                ]))
+            }
+            (Self::MySql { .. }, 4) => {
+                let color = match text {
+                    "ALL" => theme.warning,
+                    "index" => theme.action,
+                    "eq_ref" | "ref" | "range" | "ref_or_null" | "const" | "system" => {
+                        theme.success
+                    }
+                    _ => theme.text,
+                };
+                Some(Line::styled(text.to_owned(), bold.fg(color)))
+            }
+            (Self::MySql { .. }, 6) => Some(Line::styled(text.to_owned(), bold.fg(theme.accent))),
+            (Self::MySql { max_rows }, 9) if *max_rows > 0 => {
+                let count = text.parse::<u64>().ok()?;
+                let mut line = Line::styled(text.to_owned(), bold.fg(theme.text));
+                if count <= *max_rows && width as usize > text.len() + BAR_WIDTH as usize {
+                    let size =
+                        (u128::from(count) * u128::from(BAR_WIDTH)).div_ceil(u128::from(*max_rows));
+                    let bars = if ascii { "#" } else { "▰" }.repeat(size as usize);
+                    line.push_span(Span::styled(
+                        format!(" {bars}"),
+                        Style::new().fg(theme.action),
+                    ));
+                }
+                Some(line)
+            }
+            _ => None,
+        }
+    }
+}
+
+/// SQLite emits a preorder traversal. Keep parent indices and sibling flags
+/// instead of building indentation strings for all rows on every redraw.
+fn sqlite_nodes(result: &ResultSet) -> Option<Vec<Node>> {
+    let mut seen = std::collections::HashSet::new();
+    let mut path: Vec<(i64, usize)> = Vec::new();
+    let mut nodes: Vec<Node> = Vec::with_capacity(result.rows.len());
+    for (index, row) in result.rows.iter().enumerate() {
+        let [
+            CellValue::Integer(id),
+            CellValue::Integer(parent),
+            CellValue::Integer(_),
+            CellValue::Text(_),
+        ] = row.as_slice()
+        else {
+            return None;
+        };
+        if *id <= 0 || !seen.insert(*id) {
+            return None;
+        }
+        let mut sibling = None;
+        while path.last().map_or(0, |&(id, _)| id) != *parent {
+            sibling = Some(path.pop()?.1);
+        }
+        if let Some(previous) = sibling {
+            nodes[previous].has_sibling = true;
+        }
+        nodes.push(Node {
+            parent: path.last().map(|&(_, i)| i),
+            has_sibling: false,
+        });
+        path.push((*id, index));
+    }
+    Some(nodes)
 }
 
 /// Project only the bounded, terminal-sanitized portion of each visible row.
-pub(super) fn line(text: &str, icons: IconSet, theme: Theme) -> Line<'static> {
+fn postgres_line(text: &str, icons: IconSet, theme: Theme) -> Line<'static> {
     let bold = Style::new().add_modifier(Modifier::BOLD);
     if text.starts_with("Execution Time:") || text.starts_with("Planning Time:") {
         return Line::styled(text.to_owned(), bold.fg(theme.success));
@@ -81,115 +325,4 @@ pub(super) fn line(text: &str, icons: IconSet, theme: Theme) -> Line<'static> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn visible_plan_lines_preserve_estimates_and_actual_measurements() {
-        let theme = Theme::deep_space();
-        let text = "        ->  Index Scan  (cost=0.0..2.0) (actual time=0.0..1.0)";
-        let row = line(text, IconSet::new(IconMode::Unicode), theme);
-        assert_eq!(
-            row.to_string(),
-            "│ ├─ Index Scan  (cost=0.0..2.0) (actual time=0.0..1.0)"
-        );
-        assert_eq!(row.spans[1].style.fg, Some(theme.accent));
-        assert_eq!(row.spans[2].style.fg, Some(theme.action));
-        assert_eq!(row.spans[3].style.fg, Some(theme.success));
-        assert_eq!(
-            line(text, IconSet::new(IconMode::Ascii), theme).spans[0].content,
-            "| +- "
-        );
-    }
-
-    #[test]
-    fn only_current_text_explain_results_use_the_full_width_and_keep_grid_targets() {
-        use crate::{
-            db::query::ColumnMeta,
-            model::{
-                execution_target::ExecutionTarget, tab::LastExecution,
-                workspace::ConnectionIdentity,
-            },
-            sql::{ExecutionDraft, ScopeKind, ScopeSource, TextRange},
-            ui::{HitTarget, UiState, render_result_table},
-        };
-        use ratatui::{Terminal, backend::TestBackend};
-
-        let mut tab = ConsoleTab::new("query");
-        let sql = "explain select 1";
-        let profile_id = uuid::Uuid::nil();
-        let draft = ExecutionDraft::new(
-            tab.id,
-            0,
-            ConnectionIdentity {
-                profile_id,
-                generation: 1,
-            },
-            ExecutionTarget {
-                profile_id,
-                database: "db".into(),
-                schema: None,
-            },
-            0,
-            0,
-            ScopeKind::CurrentStatement,
-            ScopeSource::Contiguous(TextRange::new(0, sql.len())),
-            sql.into(),
-            SqlDialect::Postgres,
-            tab.transaction_mode,
-            tab.transaction_state,
-        );
-        tab.generation = 1;
-        tab.last_execution = Some(LastExecution {
-            draft,
-            result: ExecutionResult::Succeeded,
-        });
-        let raw = "  ->  Index Scan on items (cost=0.0..1.0) (actual time=0.0..0.2)";
-        let mut result = ResultSet {
-            columns: vec![ColumnMeta {
-                name: "QUERY PLAN".into(),
-                type_name: "TEXT".into(),
-            }],
-            rows: vec![
-                vec![CellValue::Text("Sort".into())],
-                vec![CellValue::Text(raw.into())],
-            ],
-            affected_rows: 0,
-        };
-        assert!(is_text_plan(&tab, &result));
-        for width in [28, 100] {
-            let mut terminal = Terminal::new(TestBackend::new(width, 5)).unwrap();
-            let mut state = UiState::new();
-            terminal
-                .draw(|frame| {
-                    let area = frame.area();
-                    render_result_table(frame, area, &tab, &result, Theme::deep_space(), &mut state)
-                })
-                .unwrap();
-            let row = (0..width)
-                .map(|x| terminal.backend().buffer()[(x, 2)].symbol())
-                .collect::<String>();
-            assert!(row.contains("Index Scan"), "{row}");
-            assert_eq!(row.contains("actual time"), width == 100);
-            assert!(state.hit_regions.iter().any(|region| matches!(
-                region.target,
-                HitTarget::ResultCell { row: 1, column: 0 }
-            )));
-            assert!(
-                !state
-                    .hit_regions
-                    .iter()
-                    .any(|region| matches!(region.target, HitTarget::GridColumnSort(_)))
-            );
-        }
-        assert_eq!(result.rows[1][0], CellValue::Text(raw.into()));
-        tab.generation += 1;
-        assert!(!is_text_plan(&tab, &result));
-        tab.generation -= 1;
-        result.columns[0].type_name = "JSON".into();
-        assert!(!is_text_plan(&tab, &result));
-        result.columns[0].type_name = "TEXT".into();
-        tab.last_execution.as_mut().unwrap().draft.sql = "SELECT 'Sort' AS \"QUERY PLAN\"".into();
-        assert!(!is_text_plan(&tab, &result));
-    }
-}
+mod tests;

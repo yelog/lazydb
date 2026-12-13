@@ -1246,7 +1246,7 @@ impl SqliteAdapter {
     pub(crate) async fn execute_pool_with_budget(
         &self,
         sql: &str,
-        budget: QueryBudget,
+        budget: impl Into<crate::db::query::QueryOptions>,
     ) -> Result<QueryOutcome, DatabaseError> {
         let _operation_permit = self.acquire_operation().await?;
         let mut stream = sqlx::raw_sql(AssertSqlSafe(sql)).fetch_many(&self.pool);
@@ -1266,7 +1266,7 @@ impl SqliteAdapter {
     async fn collect_stream<E>(
         &self,
         stream: &mut E,
-        budget: QueryBudget,
+        budget: impl Into<crate::db::query::QueryOptions>,
     ) -> Result<QueryOutcome, DatabaseError>
     where
         E: futures_util::TryStream<

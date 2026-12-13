@@ -24,7 +24,7 @@ cargo test --test sqlite_adapter relation_preview_
 cargo test --test relation_tabs -- byte_limited_read_only_preview editable_preview forward_preview
 cargo test --test lsp_service --test redis_browser_tabs
 cargo test --lib -- single_cell_history sql_snapshot_reuses base_index_is_reused review_snapshot_tracks record_snapshot_borrows
-cargo test --lib -- runtime::tui ui::query_plan db::preview_seek
+cargo test --lib -- runtime::tui ui::query_plan db::preview_seek query::stream:: streamed_
 ```
 
 The database CI job also runs the following correctness checks against isolated
@@ -33,7 +33,7 @@ PostgreSQL and MySQL instances. Set `LAZYDB_TEST_POSTGRES_URL` and
 drop tables. The PostgreSQL test needs a direct password-authenticated connection.
 
 ```bash
-cargo test --locked --lib -- --ignored --test-threads=1 consecutive_integer_key_pages mcp_reuses_clean_postgres_sessions
+cargo test --locked --lib -- --ignored --test-threads=1 consecutive_integer_key_pages mcp_reuses_clean_postgres_sessions mysql_plan_matches_adapter_output
 ```
 
 Use the ignored workloads to time the render loop or compare MCP service
@@ -80,6 +80,15 @@ data, including manual transactions and paged or filtered results. Ordinary
 SQLx execution continues consuming statement completions and affected-row
 counts even after retention stops.
 
+While a single read-only statement runs in an automatic SQL console, the active
+Data view can show incoming rows on PostgreSQL, SQLite, MySQL, MariaDB and TiDB.
+The TUI checks for new rows on its regular tick. It shows at most 128 rows or
+the requested page size, whichever is smaller, within an estimated 256 KiB
+for row data and metadata. The last-page count and the extra row used to check
+whether another page exists are excluded. The final retention budget stays
+the same. Cancellation or failure leaves the previous successful result and
+its grid selection available.
+
 PostgreSQL, MySQL, MariaDB, TiDB and SQLite relation previews apply the same
 byte budget alongside the chosen page size. A short page resumes at the first
 unshown row. If a single row exceeds the budget, the grid identifies its
@@ -95,18 +104,24 @@ The key is bound as a parameter. Other sorts, filters, jumps and last-page
 counts retain LIMIT/OFFSET semantics. A connection holds one continuation.
 
 PostgreSQL and MySQL can seek after the last visible key on Next. This
-requires an unfiltered table, an explicit order on a single integer primary
-key and an unchanged preview from the same session and scope. Descending
-order reverses the comparison. The adapter rechecks the index, projection
-and source. Edits, jumps, previous-page requests and unsupported sorts keep
-offset paging. Separate requests do not share a database snapshot, so
-concurrent inserts, deletes and key changes can affect navigation.
+requires an unfiltered table, the full integer primary key ordered in index
+column order, and an unchanged preview from the same session and scope.
+All ordered columns must use the same direction. The adapter rechecks the
+index, projection and source. PostgreSQL compares a bound key tuple. MySQL
+uses typed parameters in range conditions that compare each successive key
+part after matching the preceding parts. The MySQL index must also have a
+uniform sort direction. Edits, jumps, previous-page requests and unsupported
+sorts keep offset paging. Separate requests do not share a database snapshot,
+so concurrent inserts, deletes and key changes can affect navigation.
 
 For a repeatable comparison, populate a disposable table with 200,000
 sequential primary keys. Compare the index scan rows for a 101-row query
 ordered by the key with an offset of 180,000 and with a lower bound at the
 last displayed key. Record server execution separately from metadata,
-transport and UI time.
+transport and UI time. In one isolated 200,000-row test with a three-column
+integer key, PostgreSQL 16 and MySQL 8.4 each scanned 180,101 index rows with
+the offset and 101 with the key boundary. These counts measure the page
+statement only. Other data shapes and execution plans can differ.
 
 ## Metadata and completion
 

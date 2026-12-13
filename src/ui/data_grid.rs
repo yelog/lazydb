@@ -38,7 +38,7 @@ pub(crate) enum Header<'a> {
         projection: &'a [Option<crate::sql::RelationColumnSort>],
         interactive: bool,
     },
-    Plan,
+    Plan(&'a super::query_plan::Plan),
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -64,7 +64,10 @@ pub(crate) fn render(
         } => (Some(projection), interactive),
         _ => (None, false),
     };
-    let plan_icons = matches!(header, Header::Plan).then_some(icons);
+    let plan = match header {
+        Header::Plan(plan) => Some(plan),
+        _ => None,
+    };
     if result.columns.is_empty() {
         frame.render_widget(
             ratatui::widgets::Paragraph::new(format!(
@@ -130,10 +133,14 @@ pub(crate) fn render(
         .saturating_sub(2)
         .saturating_sub(fixed_width)
         .max(1);
-    if plan_icons.is_some() && overrides.first().is_none_or(Option::is_none) {
+    if let Some(plan) = plan {
         let gutter =
             row_count > table_area.height.saturating_sub(1) as usize && table_area.height >= 4;
-        widths[0] = base_available.saturating_sub(u16::from(gutter)).max(1);
+        plan.fit(
+            &mut widths,
+            base_available.saturating_sub(u16::from(gutter)),
+            overrides,
+        );
     }
     let mut vertical_gutter = false;
     let (available, overflow) = (0..2).fold((base_available, false), |_, _| {
@@ -278,7 +285,7 @@ pub(crate) fn render(
             |column| grid_cell(result, edit, row_index, column),
             row_style,
             changed_columns,
-            plan_icons,
+            plan.map(|plan| (plan, icons)),
             theme,
         ))
     });
@@ -325,9 +332,10 @@ pub(crate) fn render(
             };
             let cell_width = column.rendered_width.min(content_right.saturating_sub(x));
             for cell_x in x..x.saturating_add(cell_width) {
-                buffer[(cell_x, y)]
-                    .set_fg(foreground)
-                    .set_bg(selected_row_background);
+                if plan.is_none() {
+                    buffer[(cell_x, y)].set_fg(foreground);
+                }
+                buffer[(cell_x, y)].set_bg(selected_row_background);
                 if column.index == grid.selected_column {
                     buffer[(cell_x, y)].set_style(theme.grid_active_cell());
                 }
@@ -596,7 +604,7 @@ fn body_cells<'a>(
     value_at: impl Fn(usize) -> Option<&'a CellValue>,
     row_style: Option<Style>,
     changed_columns: Option<&std::collections::BTreeSet<usize>>,
-    plan_icons: Option<IconSet>,
+    plan: Option<(&super::query_plan::Plan, IconSet)>,
     theme: Theme,
 ) -> Vec<Cell<'static>> {
     let separator_style = Style::new().fg(theme.grid_border).bg(theme.surface);
@@ -616,15 +624,13 @@ fn body_cells<'a>(
             cells.push(Cell::from("│").style(separator_style));
         }
         let value = value_at(column.index).unwrap_or(&CellValue::Null);
-        let preview = value.display_text(column.rendered_width.saturating_sub(2) as usize);
-        if let Some(icons) = plan_icons
-            && matches!(value, CellValue::Text(_))
+        let width = column.rendered_width.saturating_sub(2);
+        let preview = sanitize_terminal_text(&value.display_text(usize::from(width)));
+        if let Some((plan, icons)) = plan
+            && !matches!(value, CellValue::Null)
+            && let Some(line) = plan.cell(row_index, column.index, &preview, width, icons, theme)
         {
-            cells.push(Cell::from(super::query_plan::line(
-                &sanitize_terminal_text(&preview),
-                icons,
-                theme,
-            )));
+            cells.push(Cell::from(line));
             continue;
         }
         let style = match value {
@@ -638,7 +644,7 @@ fn body_cells<'a>(
             changed_columns.is_some_and(|columns| columns.contains(&column.index)),
             theme,
         );
-        cells.push(Cell::from(sanitize_terminal_text(&preview)).style(style));
+        cells.push(Cell::from(preview).style(style));
     }
     cells
 }

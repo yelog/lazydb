@@ -8,6 +8,7 @@ mod editor_effects;
 mod explorer;
 mod leave;
 mod persistence;
+mod query_preview;
 mod relation_edit;
 mod relations;
 mod transactions;
@@ -309,6 +310,7 @@ pub struct App {
     confirmation_policy: ConfirmationPolicy,
     deferred: DeferredIntentQueue,
     resolving_deferred: Option<DeferredTransactionPrompt>,
+    query_preview: Option<Box<query_preview::QueryPreview>>,
     pending_editor_target_switch: Option<(Uuid, Uuid, u64)>,
     pending_executions: HashMap<Uuid, PendingExecution>,
     next_pending_execution_id: u64,
@@ -1134,6 +1136,7 @@ impl App {
             confirmation_policy,
             deferred: DeferredIntentQueue::default(),
             resolving_deferred: None,
+            query_preview: None,
             pending_editor_target_switch: None,
             pending_executions: HashMap::new(),
             next_pending_execution_id: 0,
@@ -1974,7 +1977,9 @@ impl App {
 
     fn active_grid_column(&self) -> usize {
         match self.tabs.get(self.active_tab) {
-            Some(WorkspaceTab::Sql(tab)) => tab.grid.selected_column,
+            Some(WorkspaceTab::Sql(_)) => self
+                .active_sql_grid()
+                .map_or(0, |grid| grid.selected_column),
             Some(WorkspaceTab::Relation(tab)) => tab.grid.selected_column,
             Some(WorkspaceTab::Dashboard(tab)) => tab.grid.selected_column,
             Some(WorkspaceTab::RedisBrowser(tab)) => tab.preview_grid.selected_column,
@@ -3647,6 +3652,7 @@ impl App {
         {
             self.editor.close_console(id);
         }
+        self.discard_stale_preview();
         self.synchronize_explorer_with_active_tab(
             leader_context.1,
             explorer_reveal_requested_tab,
@@ -23490,12 +23496,8 @@ impl App {
                     },
                 )
             }
-            Some(WorkspaceTab::Sql(tab)) if tab.result_view == ResultView::Data => tab
-                .derived
-                .as_ref()
-                .and_then(|derived| derived.outcome.as_ref())
-                .or(tab.outcome.as_ref())
-                .and_then(|outcome| outcome.result_sets.last())
+            Some(WorkspaceTab::Sql(tab)) if tab.result_view == ResultView::Data => self
+                .active_sql_result()
                 .map(|result| (result.rows.len(), result.columns.len()))
                 .unwrap_or((0, 0)),
             _ => (0, 0),
@@ -23505,17 +23507,13 @@ impl App {
     pub(crate) fn active_record_snapshot(&self) -> Option<RecordSnapshot<'_>> {
         match self.tabs.get(self.active_tab) {
             Some(WorkspaceTab::Sql(tab)) if tab.result_view == ResultView::Data => {
-                let result = tab
-                    .derived
-                    .as_ref()
-                    .and_then(|derived| derived.outcome.as_ref())
-                    .or(tab.outcome.as_ref())
-                    .and_then(|outcome| outcome.result_sets.last())?;
-                let row = result.rows.get(tab.grid.selected_row)?;
+                let result = self.active_sql_result()?;
+                let selected_row = self.active_sql_grid()?.selected_row;
+                let row = result.rows.get(selected_row)?;
                 Some((
                     Cow::Borrowed(&result.columns),
                     RecordValues::Borrowed(row),
-                    tab.grid.selected_row,
+                    selected_row,
                     result.rows.len(),
                 ))
             }
@@ -23604,45 +23602,30 @@ impl App {
     pub(crate) fn active_grid_navigation_state(
         &self,
     ) -> Option<(usize, usize, usize, usize, usize)> {
-        match self.tabs.get(self.active_tab) {
-            Some(WorkspaceTab::Relation(tab)) if tab.view == RelationView::Data => Some((
-                tab.grid.selected_row,
-                tab.grid.selected_column,
-                tab.grid.row_offset,
-                tab.grid.column_offset,
-                tab.grid.viewport_rows,
-            )),
-            Some(WorkspaceTab::Sql(tab)) if tab.result_view == ResultView::Data => Some((
-                tab.grid.selected_row,
-                tab.grid.selected_column,
-                tab.grid.row_offset,
-                tab.grid.column_offset,
-                tab.grid.viewport_rows,
-            )),
+        let grid = match self.tabs.get(self.active_tab) {
+            Some(WorkspaceTab::Relation(tab)) if tab.view == RelationView::Data => &tab.grid,
+            Some(WorkspaceTab::Sql(tab)) if tab.result_view == ResultView::Data => {
+                self.active_sql_grid()?
+            }
             Some(WorkspaceTab::Dashboard(tab))
                 if tab.page == crate::model::dashboard::DashboardPage::Processes =>
             {
-                Some((
-                    tab.grid.selected_row,
-                    tab.grid.selected_column,
-                    tab.grid.row_offset,
-                    tab.grid.column_offset,
-                    tab.grid.viewport_rows,
-                ))
+                &tab.grid
             }
             Some(WorkspaceTab::RedisBrowser(tab))
                 if tab.format.view() == crate::value_preview::ValueView::Table =>
             {
-                Some((
-                    tab.preview_grid.selected_row,
-                    tab.preview_grid.selected_column,
-                    tab.preview_grid.row_offset,
-                    tab.preview_grid.column_offset,
-                    tab.preview_grid.viewport_rows,
-                ))
+                &tab.preview_grid
             }
-            _ => None,
-        }
+            _ => return None,
+        };
+        Some((
+            grid.selected_row,
+            grid.selected_column,
+            grid.row_offset,
+            grid.column_offset,
+            grid.viewport_rows,
+        ))
     }
 
     pub(crate) fn active_grid_can_scroll_rows(
@@ -23660,9 +23643,9 @@ impl App {
             Some(WorkspaceTab::Relation(tab)) if tab.view == RelationView::Data => {
                 tab.grid.can_scroll_rows(direction, amount, row_count)
             }
-            Some(WorkspaceTab::Sql(tab)) if tab.result_view == ResultView::Data => {
-                tab.grid.can_scroll_rows(direction, amount, row_count)
-            }
+            Some(WorkspaceTab::Sql(tab)) if tab.result_view == ResultView::Data => self
+                .active_sql_grid()
+                .is_some_and(|grid| grid.can_scroll_rows(direction, amount, row_count)),
             Some(WorkspaceTab::Dashboard(tab))
                 if tab.page == crate::model::dashboard::DashboardPage::Processes =>
             {
@@ -23680,6 +23663,12 @@ impl App {
 
     fn with_active_grid(&mut self, f: impl FnOnce(&mut DataGridState, (usize, usize))) {
         let dimensions = self.active_grid_dimensions();
+        if self.query_preview.is_some()
+            && let Some(grid) = self.preview_grid_mut()
+        {
+            f(grid, dimensions);
+            return;
+        }
         match self.tabs.get_mut(self.active_tab) {
             Some(WorkspaceTab::Relation(tab)) if tab.view == RelationView::Data => {
                 f(&mut tab.grid, dimensions)
@@ -23711,33 +23700,16 @@ impl App {
     }
 
     fn sync_grid_viewport(&mut self, viewport: crate::model::tab::DataGridViewport) {
-        let (row_count, column_count) = self.active_grid_dimensions();
-        let Some(tab) = self.tabs.get_mut(self.active_tab) else {
-            return;
-        };
-        if tab.id() != viewport.tab_id {
+        if self.tabs.get(self.active_tab).map(WorkspaceTab::id) != Some(viewport.tab_id) {
             return;
         }
-        let grid = match tab {
-            WorkspaceTab::Sql(tab) if tab.result_view == ResultView::Data => &mut tab.grid,
-            WorkspaceTab::Relation(tab) if tab.view == RelationView::Data => &mut tab.grid,
-            WorkspaceTab::Dashboard(tab)
-                if tab.page == crate::model::dashboard::DashboardPage::Processes =>
-            {
-                &mut tab.grid
-            }
-            WorkspaceTab::RedisBrowser(tab)
-                if tab.format.view() == crate::value_preview::ValueView::Table =>
-            {
-                &mut tab.preview_grid
-            }
-            _ => return,
-        };
-        grid.column_offset = viewport.column_offset;
-        grid.row_offset = viewport.row_offset;
-        grid.viewport_rows = viewport.visible_rows;
-        grid.clamp(row_count, column_count);
-        grid.ensure_row_visible(row_count);
+        self.with_active_grid(|grid, (row_count, column_count)| {
+            grid.column_offset = viewport.column_offset;
+            grid.row_offset = viewport.row_offset;
+            grid.viewport_rows = viewport.visible_rows;
+            grid.clamp(row_count, column_count);
+            grid.ensure_row_visible(row_count);
+        });
     }
 
     fn select_grid(&mut self, row: usize, column: usize) {
@@ -23780,12 +23752,7 @@ impl App {
     fn resize_grid_column(&mut self, delta: i16) {
         let base = self.relation_result().map(automatic_relation_column_widths);
         let sql_base = self
-            .active_console_opt()
-            .and_then(|tab| {
-                tab.outcome
-                    .as_ref()
-                    .and_then(|outcome| outcome.result_sets.last())
-            })
+            .active_sql_result()
             .map(automatic_relation_column_widths);
         let dashboard_base = self.tabs.get(self.active_tab).and_then(|tab| match tab {
             WorkspaceTab::Dashboard(tab)
@@ -25684,6 +25651,137 @@ mod tests {
             command => panic!("unexpected command: {command:?}"),
         };
         (app, tab_id, generation)
+    }
+
+    #[test]
+    fn streamed_query_uses_live_values_for_display_and_copy_until_cancel_or_failure() {
+        use crate::db::query::{QueryBudget, QueryOptions, QueryOutcomeAccumulator, QueryStream};
+        use crate::model::tab::{DataGridState, DataGridViewport};
+        for cancel in [true, false] {
+            let (mut app, tab_id, generation) = connected_query_app("SELECT id FROM users");
+            let connection = app.connection.active_identity().unwrap();
+            let key = (tab_id, generation, connection);
+            let stream = QueryStream::new(10);
+            let mut rows = QueryOutcomeAccumulator::with_budget(QueryOptions {
+                budget: QueryBudget::INTERACTIVE,
+                stream: Some(stream.clone()),
+            });
+            let columns = vec![ColumnMeta {
+                name: "id".into(),
+                type_name: "int".into(),
+            }];
+            app.active_console_mut().outcome = Some(QueryOutcome::from_result_set(
+                ResultSet {
+                    columns: columns.clone(),
+                    rows: (0..90)
+                        .map(|index| vec![CellValue::Integer(index)])
+                        .collect(),
+                    affected_rows: 0,
+                },
+                Duration::ZERO,
+                Duration::ZERO,
+            ));
+            let original_grid = DataGridState {
+                selected_row: 80,
+                row_offset: 77,
+                viewport_rows: 10,
+                column_widths: vec![Some(16)],
+                ..DataGridState::default()
+            };
+            app.active_console_mut().grid = original_grid.clone();
+            rows.row(columns, vec![CellValue::Integer(42)]);
+            assert!(!app.update_query_preview((tab_id, generation + 1, connection), &stream));
+            assert!(!app.update_query_preview((Uuid::new_v4(), generation, connection), &stream));
+            assert!(!app.update_query_preview(
+                (
+                    tab_id,
+                    generation,
+                    ConnectionIdentity {
+                        generation: connection.generation + 1,
+                        ..connection
+                    }
+                ),
+                &stream
+            ));
+            assert!(app.update_query_preview(key, &stream));
+            assert!(!app.update_query_preview(key, &stream));
+            rows.row(vec![], vec![CellValue::Integer(43)]);
+            assert!(app.update_query_preview(key, &stream));
+            assert_eq!(app.active_grid_dimensions(), (2, 1));
+            app.update(Action::GridViewportChanged(DataGridViewport {
+                tab_id,
+                column_offset: 0,
+                row_offset: 0,
+                visible_rows: 2,
+            }));
+            assert!(matches!(app.update(Action::CopyGridCell).as_slice(),
+                [Command::WriteClipboard(payload)] if payload.text == "42"));
+            app.update(Action::GridSelect { row: 1, column: 0 });
+            assert!(matches!(app.update(Action::CopyGridCell).as_slice(),
+                [Command::WriteClipboard(payload)] if payload.text == "43"));
+            assert_eq!(app.active_console().grid, original_grid);
+            assert_eq!(
+                app.active_console().outcome.as_ref().unwrap().result_sets[0].rows[0][0],
+                CellValue::Integer(0)
+            );
+            if cancel {
+                app.update(Action::CancelActiveQuery);
+            } else {
+                app.update(Action::QueryPageFailed {
+                    tab_id,
+                    generation,
+                    connection,
+                    message: "late failure".into(),
+                });
+                assert_eq!(app.active_console().result_view, ResultView::Output);
+                app.update(Action::SetResultView(ResultView::Data));
+            }
+            assert!(app.query_preview.is_none());
+            assert!(!app.update_query_preview(key, &stream));
+            assert_eq!(app.active_grid_dimensions(), (90, 1));
+            assert_eq!(app.active_console().grid, original_grid);
+            assert!(matches!(app.update(Action::CopyGridCell).as_slice(),
+                [Command::WriteClipboard(payload)] if payload.text == "80"));
+        }
+    }
+
+    #[test]
+    fn streamed_query_finishes_with_the_final_page_and_no_partial_state() {
+        use crate::db::query::{QueryBudget, QueryOptions, QueryOutcomeAccumulator, QueryStream};
+        use crate::model::pagination::{PageRequest, PageSize, ResultPagination};
+        let (mut app, tab_id, generation) = connected_query_app("SELECT id FROM users");
+        let connection = app.connection.active_identity().unwrap();
+        let stream = QueryStream::new(10);
+        let mut rows = QueryOutcomeAccumulator::with_budget(QueryOptions {
+            budget: QueryBudget::INTERACTIVE,
+            stream: Some(stream.clone()),
+        });
+        rows.prepared_metadata(vec![ColumnMeta {
+            name: "id".into(),
+            type_name: "int".into(),
+        }]);
+        for n in 1..=11 {
+            rows.row(vec![], vec![CellValue::Integer(n)]);
+        }
+        assert!(app.update_query_preview((tab_id, generation, connection), &stream));
+        assert_eq!(app.active_grid_dimensions(), (10, 1));
+        assert!(app.active_console().outcome.is_none());
+        let mut outcome = rows.finish();
+        let pagination =
+            ResultPagination::from_query(PageRequest::first(PageSize::Ten), &mut outcome, None);
+        app.update(Action::QueryPageFinished {
+            tab_id,
+            generation,
+            connection,
+            outcome,
+            pagination,
+        });
+        assert!(app.query_preview.is_none());
+        assert_eq!(app.active_console().query_status, QueryStatus::Idle);
+        assert!(app.active_console().pagination.has_next);
+        assert_eq!(app.active_grid_dimensions(), (10, 1));
+        assert!(matches!(app.update(Action::ResultNextPage).as_slice(),
+            [Command::RunQueryPage { page, .. }] if page.offset == 10));
     }
 
     #[test]

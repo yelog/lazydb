@@ -39,10 +39,9 @@ globally projected active connection.
 
 ## Reducer Boundary
 
-`App::update` is the only application-state mutation path. It accepts semantic
-actions and returns commands. It does not access the terminal, filesystem, Tokio,
-or SQLx. This makes tabs, focus, editor behavior, and stale-event rejection
-deterministic unit-test targets.
+`App::update` accepts semantic actions and returns commands. It does not
+access the terminal, filesystem, Tokio, or SQLx. This makes tabs, focus,
+editor behavior, and stale-event rejection deterministic unit-test targets.
 
 The reducer delegates connection and target ownership to
 [`connections`](../src/app/connections.rs), editor effects to
@@ -70,6 +69,16 @@ runtime keeps weak handles to the controls. The executing task completes its
 history record even if the driver future was dropped. A cancellation request
 alone leaves the server outcome unknown. Manual transactions retain their
 dedicated worker and rollback confirmation.
+
+The [query stream](../src/db/query/stream.rs) holds the first rows of a running
+statement within a fixed preview budget. On each TUI tick, the active Data
+view can read new preview rows after checking the tab, query generation and
+connection identity. This transient view is available for single read-only
+statements in automatic SQL consoles on PostgreSQL, SQLite, MySQL, MariaDB
+and TiDB. It owns its grid selection separately from the last completed
+result. The driver returns the buffered rows with the final outcome through
+the existing completion action. Cancellation and errors discard the
+temporary view and leave the previous successful result and grid available.
 
 The Explorer is a normalized, UUID-keyed tree. Its top-level roots are ordered
 saved or session profiles, and each root carries provenance and connection
@@ -338,8 +347,10 @@ connection identity, profile UUID and catalog scope. The concrete adapter
 owns identifier quoting, preview filters, sorting and limits. Column metadata
 survives an empty result. For a compatible Next request the reducer passes a
 [forward boundary](../src/db/preview_seek.rs) derived from the prior page.
-The adapter validates it against the live table and index before binding the
-last key. It can always fall back to offset paging.
+PostgreSQL and MySQL validate the live table and index before binding all parts
+of the last visible integer primary key. PostgreSQL uses a tuple comparison,
+and MySQL uses range conditions with equality on earlier key parts. Both keep
+offset paging for requests outside the supported key and sort shapes.
 
 `OwnedSnapshot<T>::value` is an `Arc<T>`. Use `OwnedSnapshot::new` to wrap a
 value. `EditableRow::original` and `current` use
@@ -404,10 +415,14 @@ Inactive effects cause no idle redraw.
 
 The [TUI event loop](../src/runtime/tui.rs) drains a bounded batch of ready
 background events before drawing. Input handling and viewport synchronization
-are separate modules. The [text plan renderer](../src/ui/query_plan.rs) decorates
-visible cells of a successful single PostgreSQL `EXPLAIN` result. It checks the
-execution generation and result shape. It sends no statement and preserves
-grid selection, copy values and the original result.
+are separate modules. The [plan renderer](../src/ui/query_plan.rs) decorates
+visible cells of PostgreSQL text `EXPLAIN`, SQLite `EXPLAIN QUERY PLAN` and
+MySQL tabular `EXPLAIN` results. SQLite gets a tree from the plan's parent
+IDs. MySQL shows access type and index highlights and relative bars beside
+the estimated row counts. The renderer checks the execution generation and
+the shape of a successful, untruncated result from a single statement. It
+sends no statement and preserves grid selection, copy values and the original
+result.
 
 Interactive overlays use the shared dialog primitives in `src/ui/dialog.rs`,
 `src/ui/dialog_footer.rs`, and `src/ui/shortcut_hints.rs`. Context actions stay
@@ -508,5 +523,5 @@ separate follow-up.
   for the currently gated drivers and complex table shapes.
 - Replace complete result collection with bounded row batches and viewport
   storage for very large arbitrary SQL result sets.
-- Extend plan visualization beyond PostgreSQL text results and provide explicit
-  plan requests while preserving the existing execution and confirmation rules.
+- Support more native plan formats and provide explicit plan requests while
+  preserving the existing execution and confirmation rules.

@@ -384,6 +384,13 @@ pub struct CursorSpec {
     pub style: CursorStyle,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ResultPhase {
+    Previous,
+    Preview,
+    Complete,
+}
+
 #[derive(Debug)]
 pub struct UiState {
     pub hit_regions: Vec<HitRegion>,
@@ -443,6 +450,9 @@ pub struct UiState {
     pub(crate) result_area: Option<Rect>,
     pub(crate) activity_icons: icons::IconSet,
     pub(crate) grid_width_cache: Option<GridWidthCache>,
+    // A previous page, its live preview and the final page can have the same dimensions.
+    result_phase: ResultPhase,
+    query_plan: query_plan::Cache,
     redis_table_cache: Option<redis_browser::RedisTableCache>,
 }
 
@@ -618,6 +628,8 @@ impl UiState {
             result_area: None,
             activity_icons: icons::IconSet::default(),
             grid_width_cache: None,
+            result_phase: ResultPhase::Complete,
+            query_plan: query_plan::Cache::default(),
             redis_table_cache: None,
         }
     }
@@ -4453,39 +4465,44 @@ fn render_result_tabs(
     let active = app
         .active_console_opt()
         .map_or(ResultView::Data, |tab| tab.result_view);
-    let stats = app
-        .active_console_opt()
-        .and_then(|tab| tab.displayed_result_page())
-        .map_or_else(
-            || "no result".to_owned(),
-            |(outcome, page)| {
-                let mut text = format!(
-                    "{} rows  ·  {} ms{}",
-                    outcome.stats.row_count,
-                    outcome.stats.total().as_millis(),
-                    if outcome.stats.truncated {
-                        "  ·  truncated"
-                    } else {
-                        ""
+    let stats = if let Some(result) = app.query_preview_result() {
+        let count = result.rows.len();
+        let unit = if count == 1 { "row" } else { "rows" };
+        format!("{count} {unit} in preview")
+    } else {
+        app.active_console_opt()
+            .and_then(|tab| tab.displayed_result_page())
+            .map_or_else(
+                || "no result".to_owned(),
+                |(outcome, page)| {
+                    let mut text = format!(
+                        "{} rows  ·  {} ms{}",
+                        outcome.stats.row_count,
+                        outcome.stats.total().as_millis(),
+                        if outcome.stats.truncated {
+                            "  ·  truncated"
+                        } else {
+                            ""
+                        }
+                    );
+                    if outcome.stats.truncated && outcome.stats.row_count == 0 {
+                        text.push_str(&format!(
+                            "  ·  row {} exceeds preview limit",
+                            page.offset.saturating_add(1)
+                        ));
                     }
-                );
-                if outcome.stats.truncated && outcome.stats.row_count == 0 {
-                    text.push_str(&format!(
-                        "  ·  row {} exceeds preview limit",
-                        page.offset.saturating_add(1)
-                    ));
-                }
-                if let Some(job) = &outcome.stats.bigquery {
-                    if let Some(bytes) = job.total_bytes_billed {
-                        text.push_str(&format!("  ·  {bytes} bytes billed"));
+                    if let Some(job) = &outcome.stats.bigquery {
+                        if let Some(bytes) = job.total_bytes_billed {
+                            text.push_str(&format!("  ·  {bytes} bytes billed"));
+                        }
+                        if job.cache_hit == Some(true) {
+                            text.push_str("  ·  cache hit");
+                        }
                     }
-                    if job.cache_hit == Some(true) {
-                        text.push_str("  ·  cache hit");
-                    }
-                }
-                text
-            },
-        );
+                    text
+                },
+            )
+    };
     let regions = render_tab_selectors(
         frame,
         area,
@@ -4581,7 +4598,19 @@ fn render_data(frame: &mut Frame<'_>, area: Rect, app: &App, theme: Theme, state
         .map_or((None, tab.pagination), |(outcome, pagination)| {
             (Some(outcome), pagination)
         });
-    let result = displayed_outcome.and_then(|outcome| outcome.result_sets.last());
+    let preview = app.query_preview_result().is_some();
+    let phase = if preview {
+        ResultPhase::Preview
+    } else if loading_identity.is_some() {
+        ResultPhase::Previous
+    } else {
+        ResultPhase::Complete
+    };
+    if phase != state.result_phase {
+        state.grid_width_cache = None;
+        state.result_phase = phase;
+    }
+    let result = app.active_sql_result();
     let status = if loading_identity.is_none() {
         tab.derived
             .as_ref()
@@ -4611,13 +4640,18 @@ fn render_data(frame: &mut Frame<'_>, area: Rect, app: &App, theme: Theme, state
                     icons: state.activity_icons,
                     elapsed,
                     label: "Executing query",
-                    detail: Some("showing previous result"),
-                    cancellable: tab.query_status == QueryStatus::Running,
+                    detail: Some(if preview {
+                        "streaming rows"
+                    } else {
+                        "showing previous result"
+                    }),
+                    cancellable: tab.query_running(),
                     style: Style::new().fg(theme.action).bg(theme.surface_raised),
                 },
                 body[0],
             );
-            render_result_table(frame, body[1], tab, result, theme, state);
+            let grid = app.active_sql_grid().unwrap_or(&tab.grid);
+            render_result_table(frame, body[1], tab, result, grid, theme, state);
         } else {
             frame.render_widget(
                 loading::LoadingViewport {
@@ -4650,7 +4684,7 @@ fn render_data(frame: &mut Frame<'_>, area: Rect, app: &App, theme: Theme, state
                 body[0],
             );
         }
-        render_result_table(frame, body[1], tab, result, theme, state);
+        render_result_table(frame, body[1], tab, result, &tab.grid, theme, state);
     } else {
         frame.render_widget(
             Paragraph::new("Run a query to populate the data viewport")
@@ -4659,17 +4693,25 @@ fn render_data(frame: &mut Frame<'_>, area: Rect, app: &App, theme: Theme, state
             result_area,
         );
     }
-    pagination::render(
-        frame,
-        chunks[2],
-        pagination,
-        pagination::PaginationKind::Result,
-        theme,
-        state,
-        tab.query_status != QueryStatus::Running
-            && !tab.derived.as_ref().is_some_and(|derived| derived.running)
-            && displayed_outcome.is_some(),
-    );
+    if preview {
+        frame.render_widget(
+            Paragraph::new("Preview only · fetching results")
+                .style(Style::new().fg(theme.muted).bg(theme.surface)),
+            chunks[2],
+        );
+    } else {
+        pagination::render(
+            frame,
+            chunks[2],
+            pagination,
+            pagination::PaginationKind::Result,
+            theme,
+            state,
+            tab.query_status != QueryStatus::Running
+                && !tab.derived.as_ref().is_some_and(|derived| derived.running)
+                && displayed_outcome.is_some(),
+        );
+    }
     if let (Some(completion), Some(cursor)) = (&tab.query.completion, query_cursor) {
         render_data_query_completion_popup(
             frame,
@@ -4690,6 +4732,7 @@ fn render_result_table(
     area: Rect,
     tab: &crate::model::tab::ConsoleTab,
     result: &ResultSet,
+    grid: &crate::model::tab::DataGridState,
     theme: Theme,
     state: &mut UiState,
 ) {
@@ -4707,8 +4750,9 @@ fn render_result_table(
     let sort_projection =
         crate::sql::relation_column_sort_projection(order_by_clause, &column_names, dialect)
             .unwrap_or_else(|_| vec![None; column_names.len()]);
-    let header = if query_plan::is_text_plan(tab, result) {
-        data_grid::Header::Plan
+    let plan = state.query_plan.get(tab, result);
+    let header = if let Some(plan) = &plan {
+        data_grid::Header::Plan(plan)
     } else {
         data_grid::Header::Sort {
             projection: &sort_projection,
@@ -4725,8 +4769,8 @@ fn render_result_table(
         tab.derived
             .as_ref()
             .map_or(tab.generation, |derived| derived.generation),
-        tab.grid.clone(),
-        &tab.grid.column_widths,
+        grid.clone(),
+        &grid.column_widths,
         theme,
         Block::default().style(Style::new().bg(theme.surface)),
         state,

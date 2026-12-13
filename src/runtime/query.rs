@@ -3,7 +3,7 @@
 
 use std::{
     collections::HashMap,
-    sync::{Arc, Mutex as StdMutex, Weak, atomic::AtomicBool},
+    sync::{Arc, Mutex as StdMutex, OnceLock, Weak, atomic::AtomicBool},
 };
 
 use tokio::sync::Mutex;
@@ -20,7 +20,7 @@ use crate::{
     db::{
         DatabaseConnection, DatabaseError, ErrorCategory,
         duckdb::DuckDbOperationHandle,
-        query::{QueryBudget, QueryOutcome},
+        query::{QueryBudget, QueryOptions, QueryOutcome, QueryStream},
     },
     history::HistoryRecorder,
     model::{
@@ -47,6 +47,7 @@ pub(super) struct QueryControl {
     pub(super) token: CancellationToken,
     driver: StdMutex<DriverCancellation>,
     operation_id: Uuid,
+    stream: OnceLock<QueryStream>,
 }
 
 impl QueryControl {
@@ -57,6 +58,7 @@ impl QueryControl {
             token: CancellationToken::new(),
             driver: StdMutex::new(DriverCancellation::Cooperative),
             operation_id: Uuid::new_v4(),
+            stream: OnceLock::new(),
         })
     }
 
@@ -91,6 +93,7 @@ impl QueryControl {
         self: &Arc<Self>,
         database: &DatabaseConnection,
         sql: &str,
+        visible_rows: usize,
     ) -> Result<QueryOutcome, DatabaseError> {
         let budget = QueryBudget::INTERACTIVE;
         match database {
@@ -138,12 +141,28 @@ impl QueryControl {
             _ => {
                 *self.driver.lock().expect("query driver mutex poisoned") =
                     DriverCancellation::DropFuture;
+                // COUNT for a last-page jump is a separate statement. Its one
+                // row and the page lookahead must never appear in the grid.
+                let stream = (visible_rows > 0
+                    && matches!(
+                        database,
+                        DatabaseConnection::Postgres(_)
+                            | DatabaseConnection::Sqlite(_)
+                            | DatabaseConnection::MySql(_)
+                            | DatabaseConnection::MariaDb(_)
+                            | DatabaseConnection::TiDb(_)
+                    ))
+                .then(|| {
+                    self.stream
+                        .get_or_init(|| QueryStream::new(visible_rows))
+                        .clone()
+                });
                 // Only drop the driver future. Keep the task alive to finalize
                 // history, even when the history queue is temporarily full.
                 tokio::select! {
                     biased;
                     _ = self.token.cancelled() => Err(cancelled()),
-                    result = database.execute_with_budget(sql, budget) => result,
+                    result = database.execute_with_budget(sql, QueryOptions { budget, stream }) => result,
                 }
             }
         }
@@ -230,7 +249,7 @@ impl QueryControl {
             let history = self
                 .start_history(recorder, target, &query.count_sql, HistoryLanguage::Sql)
                 .await;
-            let result = self.execute(database, &query.count_sql).await;
+            let result = self.execute(database, &query.count_sql, 0).await;
             let count = match &result {
                 Ok(outcome) => count_from_outcome(outcome).map_err(|error| error.0),
                 Err(error) => Err(error.output_message()),
@@ -268,7 +287,9 @@ impl QueryControl {
         let history = self
             .start_history(recorder, target, &query.page_sql, HistoryLanguage::Sql)
             .await;
-        let result = self.execute(database, &query.page_sql).await;
+        let result = self
+            .execute(database, &query.page_sql, page.size.get())
+            .await;
         self.finish_history(
             history,
             if result.is_ok() {
@@ -305,6 +326,21 @@ impl Runtime {
 
     pub(super) fn query_control(&self, key: (Uuid, u64)) -> Option<Arc<QueryControl>> {
         self.query_controls.get(&key).and_then(Weak::upgrade)
+    }
+
+    pub(super) fn poll_query_preview(&self, app: &mut crate::app::App) -> bool {
+        let Some(key @ (tab_id, generation, connection)) = app.preview_query_key() else {
+            return false;
+        };
+        let Some(control) = self.query_control((tab_id, generation)) else {
+            return false;
+        };
+        control.connection == connection
+            && !control.token.is_cancelled()
+            && control
+                .stream
+                .get()
+                .is_some_and(|stream| app.update_query_preview(key, stream))
     }
 
     pub(super) fn run_query(
@@ -374,7 +410,11 @@ impl Runtime {
             };
             let result = match authorization {
                 Err(error) => Err(error),
-                Ok(()) => control.execute(&database, &sql).await,
+                Ok(()) => {
+                    control
+                        .execute(&database, &sql, QueryBudget::INTERACTIVE.max_rows)
+                        .await
+                }
             };
             let cancelled = control.token.is_cancelled();
             match &result {
@@ -516,7 +556,7 @@ impl Runtime {
                 match console_database(connection, duckdb_sessions, &control, &target).await {
                     Err(message) => Err(message),
                     Ok(database) => control
-                        .execute(&database, &sql)
+                        .execute(&database, &sql, QueryBudget::INTERACTIVE.max_rows)
                         .await
                         .map_err(|error| error.to_string()),
                 };
@@ -663,7 +703,7 @@ mod tests {
             },
             Uuid::new_v4(),
         );
-        let query = control.execute(&database, "SELECT 1");
+        let query = control.execute(&database, "SELECT 1", 1);
         tokio::pin!(query);
         tokio::select! {
             biased;

@@ -1536,18 +1536,20 @@ impl DatabaseConnection {
     pub(crate) async fn execute_with_budget(
         &self,
         sql: &str,
-        budget: QueryBudget,
+        options: impl Into<query::QueryOptions>,
     ) -> Result<QueryOutcome, DatabaseError> {
+        let options = options.into();
+        let budget = options.budget;
         match self {
             Self::Snowflake(adapter) => adapter.execute_with_budget(sql, budget).await,
             Self::BigQuery(adapter) => adapter.execute_with_budget(sql, budget).await,
-            Self::Postgres(adapter) => adapter.execute_pool_with_budget(sql, budget).await,
+            Self::Postgres(adapter) => adapter.execute_pool_with_budget(sql, options).await,
             Self::CockroachDb(adapter) => adapter.execute_pool_with_budget(sql, budget).await,
-            Self::MySql(adapter) => adapter.execute_pool_with_budget(sql, budget).await,
-            Self::MariaDb(adapter) => adapter.execute_pool_with_budget(sql, budget).await,
-            Self::TiDb(adapter) => adapter.execute_pool_with_budget(sql, budget).await,
+            Self::MySql(adapter) => adapter.execute_pool_with_budget(sql, options).await,
+            Self::MariaDb(adapter) => adapter.execute_pool_with_budget(sql, options).await,
+            Self::TiDb(adapter) => adapter.execute_pool_with_budget(sql, options).await,
             Self::Oracle(adapter) => adapter.execute_pool_with_budget(sql, budget).await,
-            Self::Sqlite(adapter) => adapter.execute_pool_with_budget(sql, budget).await,
+            Self::Sqlite(adapter) => adapter.execute_pool_with_budget(sql, options).await,
             Self::DuckDb(adapter) => adapter.execute_with_budget(sql, budget).await,
             Self::SqlServer(adapter) => adapter.execute_pool_with_budget(sql, budget).await,
             Self::ClickHouse(adapter) => adapter.execute_with_budget(sql, budget).await,

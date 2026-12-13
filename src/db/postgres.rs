@@ -64,7 +64,7 @@ use super::{
     },
     ddl::{DdlSection, assemble_ddl},
     mutation::{InputValue, MutationResult, RelationMutation, RelationMutationRequest},
-    preview_seek::{Boundary, Key},
+    preview_seek::Boundary,
     principal::{
         PrincipalCoverage, PrincipalDdl, PrincipalDetails, PrincipalEntry, PrincipalId,
         PrincipalKind, PrincipalMembership, PrincipalMutation, PrincipalMutationPlan,
@@ -298,7 +298,7 @@ struct VerifiedRelation {
     oid: i64,
     native_kind: &'static str,
     supports_xmin: bool,
-    seek_column: Option<String>,
+    seek_columns: Option<Vec<String>>,
 }
 
 struct PgIndexInfo {
@@ -4036,7 +4036,7 @@ LIMIT 2001
     pub(crate) async fn execute_pool_with_budget(
         &self,
         sql: &str,
-        budget: QueryBudget,
+        budget: impl Into<crate::db::query::QueryOptions>,
     ) -> Result<QueryOutcome, DatabaseError> {
         super::pgwire::execute_pool(
             &self.pool,
@@ -5685,7 +5685,7 @@ LIMIT 2001
         connection: &mut PgConnection,
         relation: &CatalogId,
         target: &CatalogTarget,
-        check_seek_column: bool,
+        check_seek_columns: bool,
     ) -> Result<VerifiedRelation, DatabaseError> {
         if relation.profile_id() != self.connection_id || !relation.kind.is_relation() {
             return Err(catalog_target_not_found(target));
@@ -5713,23 +5713,25 @@ LIMIT 2001
             "SELECT c.relkind::text AS relkind, c.relispartition,
                     EXISTS(SELECT 1 FROM pg_inherits i WHERE i.inhrelid=c.oid OR i.inhparent=c.oid) AS has_inheritance,
                     CASE WHEN $4 THEN (
-                        SELECT a.attname
+                        SELECT array_agg(a.attname::text ORDER BY k.ordinality)
                         FROM pg_index i
-                        JOIN pg_attribute a ON a.attrelid=i.indrelid AND a.attnum=i.indkey[0]
+                        CROSS JOIN LATERAL unnest(i.indkey) WITH ORDINALITY k(attnum, ordinality)
+                        JOIN pg_attribute a ON a.attrelid=i.indrelid AND a.attnum=k.attnum
                         JOIN pg_class idx ON idx.oid=i.indexrelid
                         JOIN pg_am am ON am.oid=idx.relam
                         WHERE i.indrelid=c.oid AND i.indisprimary AND i.indisunique AND i.indisvalid
                           AND i.indimmediate AND i.indisready AND i.indislive
-                          AND i.indnatts=1 AND am.amname='btree'
-                          AND a.atttypid IN ('int8'::regtype, 'int2'::regtype, 'int4'::regtype)
-                    ) END AS seek_column
+                          AND k.ordinality <= i.indnkeyatts AND am.amname='btree'
+                          AND a.attnotnull AND a.atttypid IN ('int8'::regtype, 'int2'::regtype, 'int4'::regtype)
+                        HAVING count(*) = max(i.indnkeyatts)
+                    ) END AS seek_columns
              FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
              WHERE c.oid=$1::oid AND n.nspname=$2 AND c.relname=$3",
         )
         .bind(oid)
         .bind(schema)
         .bind(name)
-        .bind(check_seek_column)
+        .bind(check_seek_columns)
         .fetch_optional(&mut *connection)
         .await
         .map_err(sql_error)?;
@@ -5753,8 +5755,10 @@ LIMIT 2001
             return Err(catalog_target_not_found(target));
         }
         let supports_xmin = native_kind == "r" && !is_partition && !has_inheritance;
-        let seek_column = if supports_xmin {
-            relation_info.try_get("seek_column").map_err(decode_error)?
+        let seek_columns = if supports_xmin {
+            relation_info
+                .try_get("seek_columns")
+                .map_err(decode_error)?
         } else {
             None
         };
@@ -5765,7 +5769,7 @@ LIMIT 2001
             oid,
             native_kind: verified_native_kind,
             supports_xmin,
-            seek_column,
+            seek_columns,
         })
     }
 
@@ -5796,7 +5800,7 @@ LIMIT 2001
             schema,
             name,
             supports_xmin,
-            seek_column,
+            seek_columns,
             ..
         } = self
             .verify_relation(&mut connection, relation, &target, boundary.is_some())
@@ -5812,13 +5816,8 @@ LIMIT 2001
         } else {
             format!("SELECT * FROM {qualified}")
         };
-        let key = boundary.and_then(|value| {
-            value.apply(
-                &mut base_sql,
-                seek_column.as_deref(),
-                DatabaseKind::Postgres,
-            )
-        });
+        let keys = boundary
+            .and_then(|boundary| boundary.apply_postgres(&mut base_sql, seek_columns.as_deref()?));
         append_preview_options(&mut base_sql, options);
         let total = if page.resolve_total {
             let mut business_sql = format!("SELECT * FROM {qualified}");
@@ -5837,7 +5836,7 @@ LIMIT 2001
             None
         };
         let mut sql = format!("{base_sql} LIMIT {}", page.size.lookahead_limit());
-        if key.is_none() {
+        if keys.is_none() {
             sql.push_str(&format!(" OFFSET {}", page.offset));
         }
         let mut preview = QueryOutcomeAccumulator::for_preview(page);
@@ -5869,7 +5868,7 @@ LIMIT 2001
         preview.prepared_metadata(columns);
         let mut row_versions = supports_xmin.then(Vec::new);
         let mut query = statement.query();
-        if let Some(Key::Signed(n)) = key {
+        for n in keys.unwrap_or_default() {
             query = query.bind(n);
         }
         let mut rows = query.fetch(&mut *connection);

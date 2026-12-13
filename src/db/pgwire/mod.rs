@@ -3,7 +3,7 @@ pub(crate) mod decode;
 
 use super::{
     DatabaseError, ErrorCategory,
-    query::{ColumnMeta, QueryBudget, QueryOutcome, QueryOutcomeAccumulator},
+    query::{ColumnMeta, QueryOutcome, QueryOutcomeAccumulator},
     transport::{ConnectionRoute, TransportEndpoint},
 };
 use crate::profile::{ConnectionProfile, SslMode};
@@ -219,7 +219,7 @@ pub(crate) async fn execute_pool(
     pool: &PgPool,
     server: Server,
     sql: &str,
-    budget: QueryBudget,
+    budget: impl Into<crate::db::query::QueryOptions>,
     route: &ConnectionRoute,
 ) -> Result<QueryOutcome, DatabaseError> {
     let mut session = ExecutingSession {
@@ -261,7 +261,7 @@ pub(crate) async fn execute_pool(
 pub(crate) async fn execute_connection(
     connection: &mut PgConnection,
     sql: &str,
-    budget: QueryBudget,
+    budget: impl Into<crate::db::query::QueryOptions>,
 ) -> Result<QueryOutcome, DatabaseError> {
     let mut stream = sqlx::raw_sql(AssertSqlSafe(sql)).fetch_many(&mut *connection);
     let mut outcome = collect_stream(&mut stream, budget).await?;
@@ -312,7 +312,7 @@ async fn backfill_zero_row_columns(
 
 async fn collect_stream<E>(
     stream: &mut E,
-    budget: QueryBudget,
+    budget: impl Into<crate::db::query::QueryOptions>,
 ) -> Result<QueryOutcome, DatabaseError>
 where
     E: futures_util::TryStream<

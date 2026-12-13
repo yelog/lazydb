@@ -1370,7 +1370,7 @@ impl MySqlAdapter {
     pub(crate) async fn execute_pool_with_budget(
         &self,
         sql: &str,
-        budget: QueryBudget,
+        budget: impl Into<crate::db::query::QueryOptions>,
     ) -> Result<QueryOutcome, DatabaseError> {
         let mut connection = self.pool.acquire().await.map_err(sql_error)?;
         self.execute_with_budget(&mut connection, sql, budget).await
@@ -1389,7 +1389,7 @@ impl MySqlAdapter {
         &self,
         connection: &mut MySqlConnection,
         sql: &str,
-        budget: QueryBudget,
+        budget: impl Into<crate::db::query::QueryOptions>,
     ) -> Result<QueryOutcome, DatabaseError> {
         if self.kind == DatabaseKind::TiDb && self.read_only {
             tidb::validate_read_only_sql(sql)?;
@@ -2675,8 +2675,8 @@ impl MySqlAdapter {
         relation: &CatalogId,
         target: &CatalogTarget,
         lower_case_table_names: i64,
-        check_seek_column: bool,
-    ) -> Result<(String, String, &'static str, Option<String>), DatabaseError> {
+        check_seek_columns: bool,
+    ) -> Result<(String, String, &'static str, Vec<(String, bool)>), DatabaseError> {
         if relation.profile_id() != self.connection_id
             || !relation.kind.is_relation()
             || (self.kind == DatabaseKind::TiDb && !tidb::supported_relation(relation.kind))
@@ -2688,36 +2688,45 @@ impl MySqlAdapter {
         if !canonical_name_matches(lower_case_table_names, database, schema) {
             return Err(catalog_target_not_found(target));
         }
-        let schema_comparison = canonical_name_comparison(lower_case_table_names, "table_schema")?;
-        let name_comparison = canonical_name_comparison(lower_case_table_names, "table_name")?;
-        // Count every index part before checking the type. Filtering on
-        // integer columns first would misclassify a composite (int, text) key.
-        let seek_column = if check_seek_column && self.kind == DatabaseKind::MySql {
-            "(SELECT MIN(s.column_name) FROM information_schema.statistics s
-              LEFT JOIN information_schema.columns c
-                ON c.table_schema=s.table_schema AND c.table_name=s.table_name
-               AND BINARY c.table_schema=BINARY s.table_schema
-               AND BINARY c.table_name=BINARY s.table_name
-               AND BINARY c.column_name=BINARY s.column_name
-              WHERE s.table_schema=t.table_schema AND s.table_name=t.table_name
-                AND BINARY s.table_schema=BINARY t.table_schema
-                AND BINARY s.table_name=BINARY t.table_name AND s.index_name='PRIMARY'
-              HAVING COUNT(*)=1 AND MIN(s.non_unique)=0 AND MIN(s.index_type)='BTREE'
-                 AND MIN(c.data_type) IN ('tinyint','smallint','mediumint','int','bigint'))"
+        let schema_comparison =
+            canonical_name_comparison(lower_case_table_names, "t.table_schema")?;
+        let name_comparison = canonical_name_comparison(lower_case_table_names, "t.table_name")?;
+        // Read all key parts in index order. Filtering unsupported types in
+        // WHERE or truncating an aggregate could incorrectly admit a prefix.
+        let check_seek_columns = check_seek_columns && self.kind == DatabaseKind::MySql;
+        let (columns, joins, order) = if check_seek_columns {
+            (
+                ", CASE WHEN s.non_unique=0 AND s.index_type='BTREE' AND s.sub_part IS NULL
+                       AND s.collation IN ('A','D') AND c.is_nullable='NO'
+                       AND c.data_type IN ('tinyint','smallint','mediumint','int','bigint')
+                  THEN s.column_name END, CAST(c.column_type LIKE '%unsigned%' AS UNSIGNED), s.collation",
+                "LEFT JOIN information_schema.statistics s
+                   ON s.table_schema=t.table_schema AND s.table_name=t.table_name
+                  AND BINARY s.table_schema=BINARY t.table_schema
+                  AND BINARY s.table_name=BINARY t.table_name AND s.index_name='PRIMARY'
+                 LEFT JOIN information_schema.columns c
+                   ON c.table_schema=s.table_schema AND c.table_name=s.table_name
+                  AND BINARY c.table_schema=BINARY s.table_schema
+                  AND BINARY c.table_name=BINARY s.table_name
+                  AND BINARY c.column_name=BINARY s.column_name",
+                "ORDER BY s.seq_in_index",
+            )
         } else {
-            "NULL"
+            ("", "", "")
         };
         let statement = format!(
-            "SELECT table_name, table_type, {seek_column} FROM information_schema.tables t \
+            "SELECT t.table_name, t.table_type {columns} FROM information_schema.tables t {joins} \
              WHERE {schema_comparison} AND {name_comparison} \
-             AND table_type IN ('BASE TABLE','VIEW')"
+             AND t.table_type IN ('BASE TABLE','VIEW') {order}"
         );
-        let row = sqlx::query(AssertSqlSafe(statement))
+        let rows = sqlx::query(AssertSqlSafe(statement))
             .bind(database)
             .bind(name)
-            .fetch_optional(&mut *connection)
+            .fetch_all(&mut *connection)
             .await
-            .map_err(sql_error)?
+            .map_err(sql_error)?;
+        let row = rows
+            .first()
             .ok_or_else(|| catalog_target_not_found(target))?;
         let actual_name: String = row.try_get(0).map_err(decode_error)?;
         if !canonical_name_matches(lower_case_table_names, &actual_name, name) {
@@ -2732,16 +2741,29 @@ impl MySqlAdapter {
         if relation.kind != expected_kind {
             return Err(catalog_target_not_found(target));
         }
-        let seek_column = if check_seek_column && self.kind == DatabaseKind::MySql {
-            row.try_get(2).map_err(decode_error)?
-        } else {
-            None
-        };
+        let mut seek_columns = Vec::new();
+        if check_seek_columns {
+            // Either uniform direction permits both forward and reverse scans.
+            let direction: Option<String> = row.try_get(4).map_err(decode_error)?;
+            for part in &rows {
+                let part_direction: Option<String> = part.try_get(4).map_err(decode_error)?;
+                let Some(column) = part
+                    .try_get::<Option<String>, _>(2)
+                    .map_err(decode_error)?
+                    .filter(|_| part_direction == direction)
+                else {
+                    seek_columns.clear();
+                    break;
+                };
+                let unsigned = part.try_get::<u64, _>(3).map_err(decode_error)? != 0;
+                seek_columns.push((column, unsigned));
+            }
+        }
         Ok((
             database.to_owned(),
             actual_name,
             verified_native_kind,
-            seek_column,
+            seek_columns,
         ))
     }
 
@@ -2778,7 +2800,7 @@ impl MySqlAdapter {
                 .map_err(|_| {
                     catalog_internal("MySQL returned an invalid lower_case_table_names value")
                 })?;
-        let (database, name, _, seek_column) = self
+        let (database, name, _, seek_columns) = self
             .verify_relation(
                 &mut connection,
                 relation,
@@ -2795,8 +2817,7 @@ impl MySqlAdapter {
             quote_identifier(&database),
             quote_identifier(&name)
         );
-        let key = boundary
-            .and_then(|value| value.apply(&mut base_sql, seek_column.as_deref(), self.kind));
+        let keys = boundary.and_then(|boundary| boundary.apply_mysql(&mut base_sql, &seek_columns));
         append_preview_options(&mut base_sql, options);
         if self.kind == DatabaseKind::TiDb && self.read_only {
             tidb::validate_read_only_sql(&base_sql)?;
@@ -2815,7 +2836,7 @@ impl MySqlAdapter {
             None
         };
         let mut sql = format!("{base_sql} LIMIT {}", page.size.lookahead_limit());
-        if key.is_none() {
+        if keys.is_none() {
             sql.push_str(&format!(" OFFSET {}", page.offset));
         }
         let mut preview = QueryOutcomeAccumulator::for_preview(page);
@@ -2832,11 +2853,13 @@ impl MySqlAdapter {
             })
             .collect();
         preview.prepared_metadata(columns);
-        let query = match key {
-            Some(Key::Signed(n)) => statement.query().bind(n),
-            Some(Key::Unsigned(n)) => statement.query().bind(n),
-            None => statement.query(),
-        };
+        let mut query = statement.query();
+        for key in keys.unwrap_or_default() {
+            query = match key {
+                Key::Signed(n) => query.bind(n),
+                Key::Unsigned(n) => query.bind(n),
+            };
+        }
         let mut rows = query.fetch(&mut *connection);
         while let Some(row) = rows.try_next().await.map_err(sql_error)? {
             if !preview.push_preview_row(|| decode_row(&row)) {

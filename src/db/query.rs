@@ -2,6 +2,9 @@ use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
+mod stream;
+pub(crate) use stream::{QueryOptions, QueryStream};
+
 use super::{RelationPreview, mutation::RowVersion, value::CellValue};
 use crate::model::pagination::{PageRequest, ResultPagination};
 
@@ -131,6 +134,7 @@ pub(crate) struct QueryOutcomeAccumulator {
     result_sets: Vec<ResultSet>,
     current: Option<ResultSet>,
     budget: QueryBudget,
+    stream: Option<QueryStream>,
     retained_rows: usize,
     retained_bytes: usize,
     fetched_rows: usize,
@@ -145,13 +149,15 @@ impl QueryOutcomeAccumulator {
         })
     }
 
-    pub(crate) fn with_budget(budget: QueryBudget) -> Self {
+    pub(crate) fn with_budget(options: impl Into<QueryOptions>) -> Self {
+        let QueryOptions { budget, stream } = options.into();
         Self {
             started: Instant::now(),
             first_event: None,
             result_sets: Vec::new(),
             current: None,
             budget,
+            stream,
             retained_rows: 0,
             retained_bytes: 0,
             fetched_rows: 0,
@@ -188,7 +194,18 @@ impl QueryOutcomeAccumulator {
             self.retained_bytes += size;
         }
         self.retained_rows += 1;
-        result.rows.push(row);
+        let row = match &self.stream {
+            Some(stream) => stream.publish(
+                &mut result.columns,
+                row,
+                self.retained_rows,
+                self.retained_bytes,
+            ),
+            None => Some(row),
+        };
+        if let Some(row) = row {
+            result.rows.push(row);
+        }
     }
 
     pub(crate) fn metadata(&mut self, columns: Vec<ColumnMeta>) {
@@ -244,9 +261,19 @@ impl QueryOutcomeAccumulator {
         self.finish()
     }
 
+    fn take_result(&mut self) -> Option<ResultSet> {
+        let mut result = self.current.take();
+        if let Some(stream) = self.stream.take()
+            && let Some(result) = &mut result
+        {
+            stream.reclaim(result);
+        }
+        result
+    }
+
     pub(crate) fn done(&mut self, affected_rows: u64) {
         self.mark_event();
-        let mut result = self.current.take().unwrap_or_default();
+        let mut result = self.take_result().unwrap_or_default();
         result.affected_rows = affected_rows;
         self.result_sets.push(result);
     }
@@ -272,7 +299,7 @@ impl QueryOutcomeAccumulator {
     }
 
     pub(crate) fn finish(mut self) -> QueryOutcome {
-        if let Some(result) = self.current.take() {
+        if let Some(result) = self.take_result() {
             self.result_sets.push(result);
         }
         let total = self.started.elapsed();
