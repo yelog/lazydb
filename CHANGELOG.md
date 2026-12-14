@@ -350,6 +350,7 @@
 
 ### Fixed
 
+- Keep `Ctrl-c` and other configured shortcuts working when NumLock or CapsLock is on in terminals that support the Kitty keyboard protocol ([#55](https://github.com/yelog/lazydb/pull/55)).
 - Restore SQL Server table and view DATA previews by accepting relation identities returned by the catalog ([#17](https://github.com/yelog/lazydb/pull/17), fixes [#16](https://github.com/yelog/lazydb/issues/16)).
 
 ## [0.1.0] - 2026-09-04
