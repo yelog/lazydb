@@ -69,6 +69,14 @@ Each engine's test verifies:
 - Four successful persisted job records and one expected failed copy record
   without fixture passwords, and an unchanged source row count.
 
+The partial-backup checks also launch a real stdio MCP server with an
+isolated read-only profile, a locally encrypted fixture password and native
+wrappers on its private PATH. PostgreSQL limits this profile to `public`.
+Each engine rejects missing objects, detects a missing foreign-key parent,
+blocks that archive's automatic restore and restores a two-table MCP backup
+without unrelated objects. PostgreSQL also rejects a stale schema plan
+after a table is added, then restores the freshly reviewed schema.
+
 The test environment contract is private to this fixture:
 
 | Variable | Meaning |

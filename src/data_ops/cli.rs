@@ -22,8 +22,8 @@ use crate::{
 };
 
 use super::{
-    DataEndpoint, DataJobPlan, DataJobRecord, DataJobService, DataJobSpec, DataJobStatus,
-    DataJobStore, DataOperation, NativeToolPaths,
+    BackupScope, DataEndpoint, DataJobPlan, DataJobRecord, DataJobService, DataJobSpec,
+    DataJobStatus, DataJobStore, DataOperation, NativeToolPaths, TableRef, scope_input,
 };
 
 #[derive(Debug, Args)]
@@ -39,12 +39,20 @@ pub struct DataArgs {
 
 #[derive(Debug, Subcommand)]
 pub enum DataCommand {
-    #[command(about = "Back up a complete database; preview unless --execute is supplied")]
+    #[command(
+        about = "Back up a database, selected tables or PostgreSQL schemas; preview unless --execute is supplied"
+    )]
     Backup {
         #[arg(long)]
         connection: Option<String>,
         #[arg(long)]
         database: Option<String>,
+        /// Select an exact table name (schema.table on PostgreSQL). Repeat for more tables.
+        #[arg(long = "table", value_name = "TABLE", value_parser = scope_input::table, conflicts_with = "schemas")]
+        tables: Vec<TableRef>,
+        /// Select an exact PostgreSQL schema name. Repeat for more schemas.
+        #[arg(long = "schema", value_name = "SCHEMA", value_parser = scope_input::schema)]
+        schemas: Vec<String>,
         #[arg(long)]
         output: PathBuf,
         #[command(flatten)]
@@ -229,6 +237,8 @@ async fn dispatch(
         DataCommand::Backup {
             connection,
             database,
+            tables,
+            schemas,
             output,
             options,
         } => {
@@ -240,6 +250,12 @@ async fn dispatch(
             }
             let spec = DataJobSpec {
                 operation: DataOperation::Backup,
+                scope: match (tables.is_empty(), schemas.is_empty()) {
+                    (false, true) => BackupScope::Tables { tables },
+                    (true, false) => BackupScope::Schemas { schemas },
+                    (true, true) => BackupScope::Database {},
+                    (false, false) => bail!("Choose --table or --schema, not both."),
+                },
                 source: Some(source),
                 destination: None,
                 artifact: output,
@@ -257,6 +273,7 @@ async fn dispatch(
                 selected_profile(service, project, connection.as_deref().or(profile_selector))?;
             let spec = DataJobSpec {
                 operation: DataOperation::Restore,
+                scope: BackupScope::Database {},
                 source: None,
                 destination: Some(DataEndpoint {
                     profile_id: profile.id,
@@ -283,6 +300,7 @@ async fn dispatch(
             }
             let spec = DataJobSpec {
                 operation: DataOperation::Copy,
+                scope: BackupScope::Database {},
                 source: Some(source),
                 destination: Some(DataEndpoint {
                     profile_id: destination_profile.id,
@@ -524,6 +542,7 @@ fn render_plan(
         }
     }
     lines.push(format!("Archive: {}", plan.spec.artifact.display()));
+    lines.extend(scope_input::review(plan));
     lines.extend(plan.native.steps.iter().map(|step| format!("  {step}")));
     lines.extend(
         plan.native
@@ -551,6 +570,7 @@ fn render_job(job: &DataJobRecord) -> String {
         ),
         job.message.clone(),
     ];
+    lines.extend(scope_input::review(&job.plan));
     if let Some(outcome) = &job.outcome {
         if let Some(artifact) = &outcome.artifact {
             lines.push(format!("Archive: {}", artifact.display()));

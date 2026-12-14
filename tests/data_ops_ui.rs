@@ -13,8 +13,8 @@ use lazydb::{
     app::App,
     commands::{CommandAvailability, CommandContext, CommandId, matching_commands},
     data_ops::{
-        DataEndpoint, DataJobPlan, DataJobRecord, DataJobSpec, DataJobStatus, DataJobStore,
-        DataOperation, NativeOutcome, NativePlan, NativeToolPaths,
+        BackupScope, DataEndpoint, DataJobPlan, DataJobRecord, DataJobSpec, DataJobStatus,
+        DataJobStore, DataOperation, NativeOutcome, NativePlan, NativeToolPaths, TableRef,
     },
     db::catalog::{CatalogId, CatalogKind},
     input::{
@@ -95,6 +95,8 @@ fn plan(spec: DataJobSpec) -> DataJobPlan {
         spec,
         native: NativePlan {
             engine: lazydb::profile::DatabaseKind::Postgres,
+            selection: None,
+            archive_scope: None,
             steps: vec![
                 "Snapshot the full source database".into(),
                 "Verify archive readability".into(),
@@ -472,11 +474,150 @@ fn global_policy_and_latest_profile_policy_are_rechecked_before_execution() {
 }
 
 #[test]
+fn scoped_backup_review_and_history_preserve_exact_object_names() {
+    let source = profile("postgres://user@localhost/source_db");
+    for (input, expected) in [
+        (
+            r#"tables: public.orders, "sales.eu"."Items, ""special"" ""#,
+            BackupScope::Tables {
+                tables: vec![
+                    TableRef {
+                        schema: Some("public".into()),
+                        name: "orders".into(),
+                    },
+                    TableRef {
+                        schema: Some("sales.eu".into()),
+                        name: "Items, \"special\" ".into(),
+                    },
+                ],
+            },
+        ),
+        (
+            r#"schemas: public, "sales.eu""#,
+            BackupScope::Schemas {
+                schemas: vec!["public".into(), "sales.eu".into()],
+            },
+        ),
+    ] {
+        let mut app = App::new(vec![source.clone()]);
+        open(&mut app, DataOperation::Backup, &source);
+        fill(&mut app, DataField::Artifact, "/tmp/first.dump");
+        send(&mut app, A::FocusNext(true));
+        assert_eq!(
+            app.data_operations.draft.as_ref().unwrap().focus,
+            DataField::BackupScope
+        );
+        fill(&mut app, DataField::BackupScope, input);
+        let reviewed = accept_plan(&mut app);
+        assert_eq!(reviewed.spec.scope, expected);
+        let mut terminal = Terminal::new(TestBackend::new(120, 36)).unwrap();
+        terminal
+            .draw(|frame| ui::render_with_state(frame, &app, &mut UiState::new()))
+            .unwrap();
+        let text = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect::<String>();
+        assert!(text.contains(r#""sales.eu""#), "{text}");
+        assert!(!text.contains("Full database scope"), "{text}");
+        if let BackupScope::Tables { tables } = &expected {
+            for table in tables {
+                assert!(text.contains(&table.to_string()), "{text}");
+            }
+        }
+        send(&mut app, A::Close);
+        let commands = send(&mut app, A::OpenTasks);
+        let [Command::LoadDataTasks { request_id }] = commands.as_slice() else {
+            panic!()
+        };
+        send(
+            &mut app,
+            A::TasksLoaded {
+                request_id: *request_id,
+                result: Ok(vec![record(reviewed, DataJobStatus::Succeeded)]),
+            },
+        );
+        send(&mut app, A::RerunTask);
+        fill(&mut app, DataField::Artifact, "/tmp/second.dump");
+        assert_eq!(accept_plan(&mut app).spec.scope, expected);
+    }
+}
+
+#[test]
+fn invalid_backup_scopes_and_changed_scope_plans_never_fall_back_to_full() {
+    let source = profile("postgres://user@localhost/source_db");
+    let mut app = App::new(vec![source.clone()]);
+    open(&mut app, DataOperation::Backup, &source);
+    fill(&mut app, DataField::Artifact, "/tmp/table.dump");
+    for input in [
+        "",
+        "tables:",
+        "schemas: ",
+        "tables: users",
+        "tables: public.users,",
+        "schemas: public.*",
+        "tables: public.users; DROP TABLE users",
+    ] {
+        fill(&mut app, DataField::BackupScope, input);
+        assert!(send(&mut app, A::Review).is_empty(), "{input}");
+        assert!(app.data_operations.draft.as_ref().unwrap().error.is_some());
+    }
+    fill(&mut app, DataField::BackupScope, "tables: public.users");
+    let (request_id, mut spec) = request_plan(&mut app);
+    spec.scope = BackupScope::Database {};
+    let cancelled = send(
+        &mut app,
+        A::PlanReady {
+            request_id,
+            result: Ok(Box::new(plan(spec))),
+        },
+    );
+    assert!(matches!(
+        cancelled.as_slice(),
+        [Command::CancelDataOperation { .. }]
+    ));
+    assert!(app.data_operations.draft.as_ref().unwrap().plan.is_none());
+}
+
+#[test]
+fn narrowed_schema_access_hides_cached_and_reloaded_partial_backups() {
+    let source = profile("postgres://user@localhost/source_db");
+    let mut app = App::new(vec![source.clone()]);
+    open(&mut app, DataOperation::Backup, &source);
+    fill(&mut app, DataField::Artifact, "/tmp/table.dump");
+    fill(&mut app, DataField::BackupScope, "tables: public.orders");
+    let reviewed = accept_plan(&mut app);
+    let previous = record(reviewed, DataJobStatus::Succeeded);
+    app.data_operations.merge_record(previous.clone());
+    app.profiles[0].catalog_scope =
+        lazydb::profile::CatalogScope::for_profile(source.kind, "source_db", Some("sales"));
+    assert!(send(&mut app, A::Execute).is_empty());
+    send(&mut app, A::Close);
+    let commands = send(&mut app, A::OpenTasks);
+    assert!(app.data_operations.records.is_empty());
+    let [Command::LoadDataTasks { request_id }] = commands.as_slice() else {
+        panic!()
+    };
+    send(
+        &mut app,
+        A::TasksLoaded {
+            request_id: *request_id,
+            result: Ok(vec![previous]),
+        },
+    );
+    assert!(app.data_operations.records.is_empty());
+}
+
+#[test]
 fn history_rerun_creates_an_editable_draft_and_requires_a_new_plan() {
     let source = profile("postgres://user@localhost/source_db");
     let mut app = App::new(vec![source.clone()]);
     let spec = DataJobSpec {
         operation: DataOperation::Restore,
+        scope: BackupScope::Database {},
         source: None,
         destination: Some(DataEndpoint {
             profile_id: source.id,
@@ -1121,6 +1262,7 @@ async fn runtime_history_filters_other_projects_missing_profiles_and_mixed_endpo
         record(
             plan(DataJobSpec {
                 operation: DataOperation::Backup,
+                scope: BackupScope::Database {},
                 source: Some(DataEndpoint {
                     profile_id,
                     database: "full_database".into(),
@@ -1221,6 +1363,7 @@ async fn runtime_shutdown_cancels_and_awaits_a_queued_job() {
         request_id: Uuid::new_v4(),
         spec: DataJobSpec {
             operation: DataOperation::Backup,
+            scope: BackupScope::Database {},
             source: Some(DataEndpoint::from_profile(&source)),
             destination: None,
             artifact: archive_path.clone(),

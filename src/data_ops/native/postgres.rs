@@ -1,5 +1,7 @@
 use std::{path::Path, process::Stdio};
 
+mod selection;
+
 use anyhow::{Context, Result, bail, ensure};
 use secrecy::ExposeSecret;
 use tokio_util::sync::CancellationToken;
@@ -7,8 +9,8 @@ use tokio_util::sync::CancellationToken;
 use crate::{
     connections::DatabaseConnector,
     data_ops::{
-        DataJobSpec, DataJobStatus, DataOperation, NativeOutcome, NativePlan, NativeToolVersion,
-        ProgressSink, ResolvedEndpoint,
+        BackupScope, BackupSelection, DataJobSpec, DataJobStatus, DataOperation, NativeOutcome,
+        NativePlan, NativeToolVersion, ProgressSink, ResolvedEndpoint,
     },
     db::{
         DatabaseConnection,
@@ -159,11 +161,12 @@ async fn route(
     }
 }
 
-async fn source_version(
+async fn source_preflight(
     endpoint: &ResolvedEndpoint,
+    scope: &BackupScope,
     connector: &DatabaseConnector,
     cancellation: &CancellationToken,
-) -> Result<u32> {
+) -> Result<(u32, Option<BackupSelection>)> {
     let connection =
         common::connect(connector, endpoint, Some(&endpoint.database), cancellation).await?;
     let result = async {
@@ -176,7 +179,22 @@ async fn source_version(
         );
         let version =
             common::scalar(&common::sql(&connection, "SHOW server_version", cancellation).await?)?;
-        Ok(common::version_number(&version)?.0)
+        let selection = if scope.is_database() {
+            None
+        } else {
+            Some(
+                Box::pin(selection::inspect(
+                    &connection,
+                    endpoint,
+                    scope,
+                    cancellation,
+                    None,
+                ))
+                .await?
+                .0,
+            )
+        };
+        Ok((common::version_number(&version)?.0, selection))
     }
     .await;
     connection.close().await;
@@ -319,12 +337,13 @@ pub(super) async fn plan(
         .iter()
         .find(|tool| tool.name == "pg_restore")
         .context("pg_restore is missing")?;
-    let dump_major = if let Some(source) = source {
+    let (dump_major, selection) = if let Some(source) = source {
         let dump = tools
             .iter()
             .find(|tool| tool.name == "pg_dump")
             .context("pg_dump is missing")?;
-        let source_major = source_version(source, connector, cancellation).await?;
+        let (source_major, selection) =
+            source_preflight(source, &spec.scope, connector, cancellation).await?;
         let dump_major = common::version_number(&dump.version)?.0;
         ensure!(
             dump_major >= source_major,
@@ -336,9 +355,12 @@ pub(super) async fn plan(
         );
         let route = route(connector, source, cancellation).await?;
         let _ = client(dump, source, &route)?;
-        dump_major
+        (dump_major, selection)
     } else {
-        archive(&spec.artifact, restore, cancellation, &redactor).await?
+        (
+            archive(&spec.artifact, restore, cancellation, &redactor).await?,
+            None,
+        )
     };
     if let Some(destination) = destination {
         let destination_major = destination_version(destination, connector, cancellation).await?;
@@ -351,7 +373,11 @@ pub(super) async fn plan(
     }
     let steps = match spec.operation {
         DataOperation::Backup => vec![
-            "Dump the full PostgreSQL database using pg_dump --format=custom".into(),
+            if spec.scope.is_database() {
+                "Dump the full PostgreSQL database using pg_dump --format=custom".into()
+            } else {
+                format!("Dump {} using pg_dump --format=custom --strict-names from the verified snapshot", spec.scope)
+            },
             "Validate the custom archive using pg_restore --list, hash, and publish exclusively".into(),
         ],
         DataOperation::Restore => vec![
@@ -369,6 +395,9 @@ pub(super) async fn plan(
         "Archive verification means pg_restore --list can read the archive; it does not validate every data block or prove data parity.".into(),
         "Database-level dumps exclude cluster roles and other databases; required extensions and roles must be available on the destination.".into(),
     ];
+    if selection.is_some() {
+        warnings.push("Only the selected PostgreSQL objects are backed up. Large objects are excluded. Catalog checks cannot detect all dependencies, including dynamic references in routines.".into());
+    }
     if spec.operation.writes_database() {
         warnings.extend([
             "Portable PostgreSQL restore uses --no-owner --no-privileges --no-tablespaces: original ownership, grants, and tablespace placement are not preserved.".into(),
@@ -378,6 +407,8 @@ pub(super) async fn plan(
         ]);
     }
     Ok(NativePlan {
+        selection,
+        archive_scope: None,
         engine: DatabaseKind::Postgres,
         steps,
         warnings,
@@ -428,9 +459,35 @@ pub(super) async fn execute(
                 "Running pg_dump custom archive backup",
                 None,
             );
-            let result = process
-                .run(cancellation, &redactor, Some(&route), None)
-                .await?;
+            let stderr = if spec.scope.is_database() {
+                process
+                    .run(cancellation, &redactor, Some(&route), None)
+                    .await?
+                    .stderr
+            } else {
+                let expected = plan
+                    .selection
+                    .as_ref()
+                    .context("missing reviewed PostgreSQL selection")?;
+                let connection =
+                    common::connect(connector, source, Some(&source.database), cancellation)
+                        .await?;
+                let result = Box::pin(selection::inspect(
+                    &connection,
+                    source,
+                    &spec.scope,
+                    cancellation,
+                    Some(selection::Dump {
+                        expected,
+                        process: &mut process,
+                        redactor: &redactor,
+                        route: &route,
+                    }),
+                ))
+                .await;
+                connection.close().await;
+                result?.1
+            };
             common::progress(
                 progress,
                 DataJobStatus::Verifying,
@@ -441,7 +498,7 @@ pub(super) async fn execute(
             let fingerprint = common::fingerprint(stage.path(), cancellation).await?;
             common::check_cancel(cancellation)?;
             stage.publish(&output)?;
-            Ok::<_, anyhow::Error>((fingerprint, result.stderr))
+            Ok::<_, anyhow::Error>((fingerprint, stderr))
         }
         .await
         .with_context(|| {

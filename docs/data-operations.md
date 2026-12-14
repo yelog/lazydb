@@ -1,11 +1,13 @@
 # Backups, Restores, and Database Copies
 
-LazyDB provides native full-database backup, restore into a **new** target,
-and same-engine database copy. The TUI and `lazydb data` commands share
-preflight, execution, cancellation, verification, and task history.
+LazyDB backs up entire databases by default. PostgreSQL, MySQL and MariaDB
+also support selected tables. PostgreSQL can back up selected schemas.
+Restore creates a **new** target. Same-engine copy always copies the entire
+database. The TUI, `lazydb data` CLI and MCP share preflight, verification
+and task history.
 
 These operations read the database independently of the data grid and its
-preview limits. Table-level file import/export, cross-engine conversion,
+preview limits. CSV import/export, cross-engine conversion,
 incremental backups, and continuous synchronization are separate, future
 workflows.
 
@@ -46,9 +48,36 @@ require-TLS mode, are currently rejected because their client trust settings
 cannot be reproduced from the saved profile. Preflight explains the unsupported
 combination instead of weakening the profile's TLS policy.
 
-Full-database backups require the entire selected database to be visible in
-the connection's catalog scope. Restricted schema selections are rejected
-rather than silently exporting hidden schemas.
+## Choose a backup scope
+
+A full backup requires visibility of the entire database. A PostgreSQL
+profile restricted to specific schemas can back up those schemas or individual
+tables in them. Use one or more **exact** names. Empty lists, duplicates,
+missing objects, mixed scopes and objects outside the profile's catalog scope
+are rejected. Names such as `orders*` never expand to multiple tables.
+Review the selection before execution. Changes to the resolved object list
+or detected dependencies require a new plan.
+
+- **PostgreSQL** requires schema-qualified table names. A schema selection
+  includes supported objects in the named schemas. Each schema must have
+  catalog entries such as tables, views, routines, sequences or types.
+  Partial backups exclude large objects. Partitioned, inherited and foreign
+  tables and extension members require a full backup. The final inventory
+  check and `pg_dump` share a PostgreSQL snapshot.
+- **MySQL and MariaDB** accept base table names in the selected database.
+  Table dumps request their triggers and exclude database-wide routines
+  and events. Avoid concurrent DDL while backing up.
+- **SQLite** supports only a full snapshot of the main database.
+
+A partial backup can depend on objects outside its scope. For example,
+`orders` may have a foreign key to `customers`, or a PostgreSQL table may
+need a non-default schema. LazyDB reports detected dependencies and leaves
+the selection unchanged. A backup with known external dependencies can be
+saved, but LazyDB blocks automatic restore into an empty database. Include
+the missing objects in a fresh backup, select the containing schemas or use
+the native client with a prepared target. Catalog checks can miss references
+in trigger bodies, functions and dynamic SQL. Test the restore before relying
+on a backup.
 
 ## TUI
 
@@ -62,6 +91,11 @@ Use `F2` to find:
 Select the intended connection/database before opening the form. Source and
 destination bindings are captured explicitly; changing the active SQL console
 does not redirect a running operation.
+
+For **Backup Database**, leave **Backup scope** set to `database` for a
+full backup. Press `Ctrl+U` in that field to replace it with
+`tables: public.users, public.orders`, `schemas: sales, billing` or, for
+MySQL/MariaDB, `tables: users, orders`. Rerun preserves this selection.
 
 Enter the archive path and, for restore/copy, the new destination database or
 SQLite file. Review the resolved plan, native tools, steps, and warnings before
@@ -102,6 +136,21 @@ lazydb data restore \
   --execute
 ```
 
+Repeat `--table` or `--schema` to select multiple objects. These options
+are mutually exclusive. Use double quotes around individual identifiers
+containing dots, commas or spaces, e.g. `--table 'public."Order.Items"'`.
+
+```sh
+lazydb data backup --connection postgres-dev \
+  --table public.users --table public.orders --output ./orders.dump
+
+lazydb data backup --connection postgres-dev \
+  --schema sales --schema billing --output ./sales.dump
+
+lazydb data backup --connection mysql-dev \
+  --table users --table orders --output ./orders.sql
+```
+
 For SQLite, `--database` on restore is the new file path.
 
 A complete copy keeps its intermediate native archive:
@@ -130,7 +179,8 @@ lazydb data run ./backup-plan.json --execute
 Plans bind the operation, connection configuration, resolved paths, native
 tools, and input archive checksum where applicable. Execution rechecks those
 bindings. Changed connections, archives, or tool versions require a fresh
-plan. An executed plan ID cannot be reused.
+plan. Regenerate restore plans saved by versions that predate scope
+review. An executed plan ID cannot be reused.
 
 Use `--dump-tool /path/to/pg_dump` and
 `--restore-tool /path/to/pg_restore` to select native clients explicitly.
@@ -162,6 +212,14 @@ The archive retains its database-native format and can be used without
 LazyDB. Completed backups also have a `<archive>.lazydb.json` sidecar with
 engine/tool information, scope, size, SHA-256, warnings, and verification
 results. Credentials are not stored in task records, plans, or sidecars.
+
+Keep the sidecar with the archive. Version 1 sidecars describe full backups,
+including older backups with no explicit scope field. Version 2 sidecars
+record the partial `scope`, resolved `selection.tables`, other catalog objects
+and `selection.external_dependencies`. Older LazyDB versions reject version 2.
+The checksum covers the archive. Treat the sidecar as trusted input too.
+Archives without a sidecar have unknown scope. Their native format and
+routing checks still apply, but the dependency information is unavailable.
 
 Native output is staged and published without replacing an existing file.
 Cancellation or failure never promotes an incomplete archive to a successful
@@ -245,7 +303,36 @@ Use `list_connections` to find the source connection's UUID. To back up
 }
 ```
 
-Review the resolved source, archive, and warnings.
+For a partial backup, check `get_context.backup_capabilities.scopes` on
+the selected connection. `execution_enabled` indicates whether the server
+enabled backup execution for this engine. The reviewed plan determines
+whether the chosen archive path is authorized.
+
+For example, to back up two PostgreSQL tables, call `plan_data_operation`
+with the following arguments.
+
+```json
+{
+  "operation": "backup",
+  "source": {"profile_id": "<source UUID>", "database": "orders"},
+  "scope": {
+    "kind": "tables",
+    "tables": [
+      {"schema": "public", "name": "customers"},
+      {"schema": "public", "name": "orders"}
+    ]
+  },
+  "artifact": "backups/order-tables.dump"
+}
+```
+
+For PostgreSQL schemas, use `"scope": {"kind":"schemas","schemas":["sales","billing"]}`.
+For MySQL/MariaDB, use `"scope": {"kind":"tables","tables":[{"name":"orders"}]}`.
+Use plain identifier strings in JSON. Omit `scope` for a full database.
+Copy and restore do not accept partial scope requests. Restore reports the
+input scope in `plan.native.archive_scope` when metadata is available.
+
+Review the resolved source, archive, `plan.native.selection` and warnings.
 When the response has `execution_available: true`, pass `plan.id` to
 `execute_backup` as `{"plan_id": "..."}` in the same MCP session.
 

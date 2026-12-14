@@ -11,8 +11,8 @@ use clap::Parser;
 use lazydb::{
     cli::{Cli, Command as CliCommand},
     data_ops::{
-        DataEndpoint, DataJobPlan, DataJobSpec, DataOperation, NativePlan, NativeToolPaths,
-        cli::DataCommand,
+        BackupScope, DataEndpoint, DataJobPlan, DataJobSpec, DataOperation, NativePlan,
+        NativeToolPaths, TableRef, cli::DataCommand,
     },
     persistence::profiles::ProfileStore,
     profile::import_connection_url,
@@ -32,6 +32,75 @@ fn cli_previews_by_default_and_requires_new_restore_target() {
     };
     assert!(!options.execute);
     assert!(Cli::try_parse_from(["lazydb", "data", "restore", "--input", "backup.dump"]).is_err());
+}
+
+#[test]
+fn backup_scope_flags_are_exact_repeatable_and_mutually_exclusive() {
+    let parse = |args: &[&str]| {
+        Cli::try_parse_from(
+            ["lazydb", "data", "backup", "--output", "x.dump"]
+                .into_iter()
+                .chain(args.iter().copied()),
+        )
+    };
+    let Some(CliCommand::Data(args)) = parse(&[
+        "--table",
+        "public.orders",
+        "--table",
+        r#""sales.eu"."A,B""C""#,
+        "--table",
+        "products",
+    ])
+    .unwrap()
+    .command
+    else {
+        panic!()
+    };
+    let DataCommand::Backup {
+        tables, schemas, ..
+    } = args.command
+    else {
+        panic!()
+    };
+    assert!(schemas.is_empty());
+    assert_eq!(
+        tables,
+        vec![
+            TableRef {
+                schema: Some("public".into()),
+                name: "orders".into()
+            },
+            TableRef {
+                schema: Some("sales.eu".into()),
+                name: "A,B\"C".into()
+            },
+            TableRef {
+                schema: None,
+                name: "products".into()
+            },
+        ]
+    );
+    let Some(CliCommand::Data(args)) = parse(&["--schema", "sales", "--schema", "public"])
+        .unwrap()
+        .command
+    else {
+        panic!()
+    };
+    assert!(
+        matches!(args.command, DataCommand::Backup { schemas, tables, .. } if schemas == ["sales", "public"] && tables.is_empty())
+    );
+    for args in [
+        &["--table", "orders", "--schema", "sales"][..],
+        &["--table", ""],
+        &["--schema", "  "],
+        &["--table", "db.public.orders"],
+        &["--table", "orders,items"],
+        &["--table", "public.*"],
+        &["--table", "users --comment"],
+        &["--schema", "public.users"],
+    ] {
+        assert!(parse(args).is_err(), "{args:?}");
+    }
 }
 
 fn invoke(config: &Path, root: &Path, args: &[&str]) -> std::process::Output {
@@ -108,6 +177,30 @@ async fn cli_saved_plan_backup_restore_and_rerun_work_across_processes() {
             .profile;
     profile.read_only = false;
     ProfileStore::new(config.clone()).save(&[profile]).unwrap();
+
+    let refused = invoke(
+        &config,
+        root,
+        &[
+            "backup",
+            "--connection",
+            "test",
+            "--output",
+            "partial.sqlite",
+            "--table",
+            "sample",
+            "--execute",
+        ],
+    );
+    assert!(!refused.status.success());
+    let error: Value = serde_json::from_slice(&refused.stdout).unwrap();
+    assert!(
+        error["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("table")
+    );
+    assert!(!root.join("partial.sqlite").exists());
 
     let planned = json(invoke(
         &config,
@@ -203,6 +296,7 @@ fn cli_plan_reads_accept_four_mib_and_reject_one_byte_more() {
         id: Uuid::new_v4(),
         spec: DataJobSpec {
             operation: DataOperation::Backup,
+            scope: BackupScope::Database {},
             source: Some(DataEndpoint::from_profile(&profile)),
             destination: None,
             artifact: root.join("unused.dump"),
@@ -210,6 +304,8 @@ fn cli_plan_reads_accept_four_mib_and_reject_one_byte_more() {
         },
         native: NativePlan {
             engine: profile.kind,
+            selection: None,
+            archive_scope: None,
             steps: vec![String::new()],
             warnings: Vec::new(),
             tools: Vec::new(),

@@ -5,6 +5,7 @@ use secrecy::SecretString;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use super::{BackupScope, BackupSelection};
 use crate::profile::{ConnectionProfile, DatabaseKind};
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -64,6 +65,8 @@ pub struct NativeToolPaths {
 #[serde(deny_unknown_fields)]
 pub struct DataJobSpec {
     pub operation: DataOperation,
+    #[serde(default, skip_serializing_if = "BackupScope::is_database")]
+    pub scope: BackupScope,
     pub source: Option<DataEndpoint>,
     pub destination: Option<DataEndpoint>,
     pub artifact: PathBuf,
@@ -80,6 +83,11 @@ pub struct NativeToolVersion {
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct NativePlan {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selection: Option<BackupSelection>,
+    /// For restore only. No sidecar means the input's scope is unknown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub archive_scope: Option<BackupScope>,
     pub engine: DatabaseKind,
     pub steps: Vec<String>,
     pub warnings: Vec<String>,

@@ -9,7 +9,8 @@ use crate::{
     agent::policy::WritePolicy,
     commands::CommandContext,
     data_ops::{
-        DataEndpoint, DataJobPlan, DataJobRecord, DataJobSpec, DataOperation, NativeToolPaths,
+        BackupScope, DataEndpoint, DataJobPlan, DataJobRecord, DataJobSpec, DataOperation,
+        NativeToolPaths, scope_input,
     },
 };
 
@@ -22,6 +23,7 @@ pub enum DataField {
     TargetProfile,
     TargetDatabase,
     Artifact,
+    BackupScope,
     DumpTool,
     RestoreTool,
     Review,
@@ -36,6 +38,7 @@ impl DataField {
             Self::TargetProfile => "Target profile",
             Self::TargetDatabase => "NEW database / file",
             Self::Artifact => "Artifact path",
+            Self::BackupScope => "Backup scope",
             Self::DumpTool => "Dump tool (optional)",
             Self::RestoreTool => "Restore tool (optional)",
             Self::Review => "Review Plan",
@@ -93,6 +96,7 @@ pub struct DataOperationDraft {
     pub source_database: TextInput,
     pub target_database: TextInput,
     pub artifact: TextInput,
+    pub backup_scope: TextInput,
     pub dump_tool: TextInput,
     pub restore_tool: TextInput,
     pub focus: DataField,
@@ -111,6 +115,7 @@ impl DataOperationDraft {
             source_database: TextInput::default(),
             target_database: TextInput::default(),
             artifact: TextInput::default(),
+            backup_scope: TextInput::default(),
             dump_tool: TextInput::default(),
             restore_tool: TextInput::default(),
             focus: if operation == DataOperation::Restore {
@@ -126,6 +131,7 @@ impl DataOperationDraft {
         if let Some(endpoint) = endpoint {
             draft.source_database.set(endpoint.database);
         }
+        draft.backup_scope.set("database");
         draft
     }
 
@@ -139,6 +145,9 @@ impl DataOperationDraft {
             draft.target_database.set(&destination.database);
         }
         draft.artifact.set(spec.artifact.to_string_lossy());
+        if !spec.scope.is_database() {
+            draft.backup_scope.set(spec.scope.to_string());
+        }
         if let Some(path) = &spec.tools.dump {
             draft.dump_tool.set(path.to_string_lossy());
         }
@@ -157,6 +166,9 @@ impl DataOperationDraft {
             fields.extend([DataField::TargetProfile, DataField::TargetDatabase]);
         }
         fields.push(DataField::Artifact);
+        if self.operation == DataOperation::Backup {
+            fields.push(DataField::BackupScope);
+        }
         if self.operation != DataOperation::Restore {
             fields.push(DataField::DumpTool);
         }
@@ -172,6 +184,7 @@ impl DataOperationDraft {
             DataField::SourceDatabase => Some(&self.source_database),
             DataField::TargetDatabase => Some(&self.target_database),
             DataField::Artifact => Some(&self.artifact),
+            DataField::BackupScope => Some(&self.backup_scope),
             DataField::DumpTool => Some(&self.dump_tool),
             DataField::RestoreTool => Some(&self.restore_tool),
             _ => None,
@@ -183,6 +196,7 @@ impl DataOperationDraft {
             DataField::SourceDatabase => Some(&mut self.source_database),
             DataField::TargetDatabase => Some(&mut self.target_database),
             DataField::Artifact => Some(&mut self.artifact),
+            DataField::BackupScope => Some(&mut self.backup_scope),
             DataField::DumpTool => Some(&mut self.dump_tool),
             DataField::RestoreTool => Some(&mut self.restore_tool),
             _ => None,
@@ -208,6 +222,11 @@ impl DataOperationDraft {
         };
         Ok(DataJobSpec {
             operation: self.operation,
+            scope: if self.operation == DataOperation::Backup {
+                scope_input::parse_scope(self.backup_scope.value())?
+            } else {
+                BackupScope::Database {}
+            },
             source,
             destination,
             artifact: PathBuf::from(required(&self.artifact, "Enter the artifact path")?),

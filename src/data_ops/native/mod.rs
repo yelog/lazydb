@@ -71,6 +71,39 @@ async fn preflight(
     if spec.operation == DataOperation::Restore {
         let (bytes, digest) = common::fingerprint(&spec.artifact, cancellation).await?;
         plan.steps.push(common::fingerprint_step(bytes, &digest));
+        if let Some(manifest) =
+            super::service::read_manifest(&spec.artifact, engine, bytes, &digest)?
+        {
+            if !manifest.scope.is_database() {
+                plan.warnings.push("Partial archive: restore includes only the selected objects. Catalog checks cannot prove that all dependencies are present.".into());
+            }
+            plan.archive_scope = Some(manifest.scope);
+            plan.selection = manifest.selection;
+        } else {
+            plan.warnings.push(
+                "Archive scope is unknown because there is no LazyDB backup metadata.".into(),
+            );
+        }
+    } else if !spec.scope.is_database() {
+        let selection = plan
+            .selection
+            .as_ref()
+            .context("The native client did not resolve the backup scope.")?;
+        let source = spec
+            .source
+            .as_ref()
+            .context("A backup source is required.")?;
+        spec.scope
+            .validate_selection(engine, &source.database, selection)?;
+        if !selection.external_dependencies.is_empty() {
+            plan.warnings.push("This backup needs external objects. Automatic restore to a new database is blocked. Review selection.external_dependencies and include the required objects or restore manually.".into());
+        }
+        // Leave room for tool versions, warnings and verification in the 1 MiB sidecar.
+        ensure!(
+            serde_json::to_vec_pretty(&(&spec.scope, selection))?.len() as u64
+                <= super::service::MAX_MANIFEST_BYTES / 2,
+            "Too many selected objects for the backup metadata. Choose a smaller scope."
+        );
     }
     common::check_cancel(cancellation)?;
     Ok(plan)
@@ -140,8 +173,8 @@ pub(super) async fn execute_with_paths(
             "native tools or engine changed after review; create a new plan"
         );
         ensure!(
-            current.steps == plan.steps && current.warnings == plan.warnings,
-            "native preflight changed after review; create a new plan"
+            current == *plan,
+            "native preflight, selected objects or dependencies changed after review; create a new plan"
         );
         let pinned = if request.operation == DataOperation::Restore {
             let input = common::PinnedInput::new(&request.artifact, cancellation).await?;
@@ -261,6 +294,14 @@ fn validate_spec(
         supports_native_data_operations(engine),
         "native data operations do not support {engine:?}"
     );
+    ensure!(
+        spec.operation == DataOperation::Backup || spec.scope.is_database(),
+        "Only backup accepts a partial scope."
+    );
+    if let Some(source) = source {
+        spec.scope
+            .validate_source(spec.operation, &source.profile, &source.database)?;
+    }
     if let Some(destination) = destination {
         ensure!(
             !destination.profile.read_only,

@@ -41,6 +41,7 @@ fn spec(
     artifact: &Path,
 ) -> DataJobSpec {
     DataJobSpec {
+        scope: Default::default(),
         operation,
         source: source.map(reference),
         destination: destination.map(reference),
@@ -70,6 +71,8 @@ fn native_public_futures_fit_within_worker_thread_stack_budgets() {
     let connector = DatabaseConnector::new();
     let token = CancellationToken::new();
     let plan = NativePlan {
+        selection: None,
+        archive_scope: None,
         engine: source.profile.kind,
         steps: Vec::new(),
         warnings: Vec::new(),

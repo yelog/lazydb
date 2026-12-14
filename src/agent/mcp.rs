@@ -18,7 +18,8 @@ use uuid::Uuid;
 
 use crate::{
     data_ops::{
-        DataEndpoint, DataJobPlan, DataJobService, DataJobSpec, DataOperation, NativeToolPaths,
+        BackupScope, DataEndpoint, DataJobPlan, DataJobService, DataJobSpec, DataOperation,
+        NativeToolPaths,
     },
     profile::DatabaseKind,
 };
@@ -160,6 +161,10 @@ impl TryFrom<DataEndpointInput> for DataEndpoint {
 #[serde(deny_unknown_fields)]
 pub struct PlanDataOperationInput {
     pub operation: DataOperationInput,
+    /// Backup only. Omit for a full database. Use exact names, never patterns.
+    /// PostgreSQL tables require schema and name. MySQL/MariaDB use name.
+    #[serde(default, skip_serializing_if = "BackupScope::is_database")]
+    pub scope: BackupScope,
     pub source: Option<DataEndpointInput>,
     pub destination: Option<DataEndpointInput>,
     pub artifact: String,
@@ -170,6 +175,7 @@ impl TryFrom<PlanDataOperationInput> for DataJobSpec {
 
     fn try_from(input: PlanDataOperationInput) -> Result<Self, Self::Error> {
         Ok(Self {
+            scope: input.scope,
             operation: match input.operation {
                 DataOperationInput::Backup => DataOperation::Backup,
                 DataOperationInput::Restore => DataOperation::Restore,
@@ -225,6 +231,13 @@ struct McpContext<'a> {
     server_write_policy: &'static str,
     write_capability: McpWriteCapability,
     data_operation_dirs: &'a DataOperationDirs,
+    backup_capabilities: McpBackupCapabilities,
+}
+
+#[derive(Debug, Serialize)]
+struct McpBackupCapabilities {
+    scopes: &'static [&'static str],
+    execution_enabled: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -306,6 +319,11 @@ impl AgentMcpServer {
             server_write_policy: self.policy.as_str(),
             write_capability,
             data_operation_dirs: &self.data_dirs,
+            backup_capabilities: McpBackupCapabilities {
+                scopes: BackupScope::supported(selected.profile.kind),
+                execution_enabled: self.data_dirs.backup.is_some()
+                    && !BackupScope::supported(selected.profile.kind).is_empty(),
+            },
         })
         .map_err(|error| error.to_string())
     }
@@ -316,9 +334,9 @@ impl AgentMcpServer {
         spec: &mut DataJobSpec,
         require_inputs: bool,
     ) -> Result<(), String> {
-        if !service.can_view(spec) {
-            return Err("The task references an unavailable connection.".to_owned());
-        }
+        service
+            .check_access(spec)
+            .map_err(|error| error.to_string())?;
         spec.artifact = project_data_path(
             self.service.project_root(),
             &spec.artifact,
@@ -404,7 +422,7 @@ impl AgentMcpServer {
 
     #[tool(
         name = "plan_data_operation",
-        description = "Review a native backup, restore, or same-engine copy. Preflight does not create archives or databases. Paths are relative to the project root. See get_context for authorized archive directories. If execution_available is true, call the matching execution tool with plan.id. For restore/copy also pass plan.spec.destination unchanged. Database write policy and profile restrictions apply.",
+        description = "Review a native backup, restore, or same-engine copy. For backup, omit scope for a full database, or select exact tables (PostgreSQL, MySQL, MariaDB) or schemas (PostgreSQL). Check get_context.backup_capabilities, plan.native.selection and external dependencies. Preflight does not create archives or databases. Paths are relative to the project root. See get_context for authorized archive directories. If execution_available is true, call the matching execution tool with plan.id. For restore/copy also pass plan.spec.destination unchanged. Database write policy and profile restrictions apply.",
         annotations(read_only_hint = true, destructive_hint = false)
     )]
     async fn plan_data_operation(
@@ -416,9 +434,9 @@ impl AgentMcpServer {
             .service
             .data_job_service()
             .map_err(|error| error.to_string())?;
-        if !service.can_view(&spec) {
-            return Err("The task references an unavailable connection.".to_owned());
-        }
+        service
+            .check_access(&spec)
+            .map_err(|error| error.to_string())?;
         if let Some(destination) = &spec.destination {
             let profile = service
                 .profiles()
@@ -454,7 +472,7 @@ impl AgentMcpServer {
 
     #[tool(
         name = "execute_backup",
-        description = "Start the reviewed full-database backup in the authorized backup directory. Writes an archive and manifest. The returned task_id identifies a started task; poll get_data_task for its outcome.",
+        description = "Start the reviewed backup with its exact scope in the authorized backup directory. Writes an archive and manifest. The returned task_id identifies a started task; poll get_data_task for its outcome.",
         annotations(read_only_hint = false, destructive_hint = false)
     )]
     async fn execute_backup(

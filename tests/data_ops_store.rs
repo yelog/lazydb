@@ -16,6 +16,7 @@ fn record(status: DataJobStatus) -> DataJobRecord {
         plan: DataJobPlan {
             id,
             spec: DataJobSpec {
+                scope: Default::default(),
                 operation: DataOperation::Restore,
                 source: None,
                 destination: Some(DataEndpoint {
@@ -26,6 +27,8 @@ fn record(status: DataJobStatus) -> DataJobRecord {
                 tools: NativeToolPaths::default(),
             },
             native: NativePlan {
+                selection: None,
+                archive_scope: None,
                 engine: DatabaseKind::Postgres,
                 steps: Vec::new(),
                 warnings: Vec::new(),

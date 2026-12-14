@@ -33,11 +33,15 @@ use lazydb::{
 };
 use rmcp::{
     ClientLifecycleMode, ClientServiceExt, Peer, RoleClient, ServiceExt,
-    model::{CallToolRequestParams, ClientCapabilities, ClientInfo, Implementation},
+    model::{ClientCapabilities, ClientInfo, Implementation},
 };
 use secrecy::SecretString;
 use serde_json::{Value, json};
 use uuid::Uuid;
+
+#[path = "fixtures/data_ops/mcp.rs"]
+mod mcp;
+use mcp::{call_tool, execute_and_wait, wait_for_task};
 
 struct UnusedSecrets(Arc<AtomicUsize>);
 
@@ -128,26 +132,6 @@ async fn call(
     result
 }
 
-async fn call_tool(client: &Peer<RoleClient>, name: &str, input: Value) -> Result<Value, String> {
-    let result = client
-        .call_tool(
-            CallToolRequestParams::new(name.to_owned())
-                .with_arguments(input.as_object().unwrap().clone()),
-        )
-        .await
-        .map_err(|error| error.to_string())?;
-    let text = result
-        .content
-        .iter()
-        .filter_map(|content| content.as_text().map(|content| content.text.as_str()))
-        .collect::<Vec<_>>()
-        .join("\n");
-    if result.is_error.unwrap_or(false) {
-        return Err(text);
-    }
-    serde_json::from_str(&text).map_err(|error| format!("{error}: {text}"))
-}
-
 fn record(spec: DataJobSpec) -> DataJobRecord {
     let id = Uuid::new_v4();
     let now = Utc::now();
@@ -158,6 +142,8 @@ fn record(spec: DataJobSpec) -> DataJobRecord {
             id,
             spec,
             native: NativePlan {
+                selection: None,
+                archive_scope: None,
                 engine: DatabaseKind::Postgres,
                 steps: Vec::new(),
                 warnings: Vec::new(),
@@ -180,6 +166,7 @@ fn record(spec: DataJobSpec) -> DataJobRecord {
 
 fn backup_spec(profile: &ConnectionProfile, artifact: &Path) -> DataJobSpec {
     DataJobSpec {
+        scope: Default::default(),
         operation: DataOperation::Backup,
         source: Some(DataEndpoint {
             profile_id: profile.id,
@@ -778,36 +765,6 @@ mod execution {
         json!({"operation": "backup", "source": endpoint(source, "source.db"), "artifact": artifact})
     }
 
-    async fn execute_and_wait(
-        client: &Peer<RoleClient>,
-        tool: &str,
-        parameters: &Value,
-    ) -> DataJobRecord {
-        let started = call_tool(client, tool, parameters.clone()).await.unwrap();
-        let id = started["task_id"].as_str().unwrap();
-        assert_eq!(parameters["plan_id"], id);
-        let record = wait_for_task(client, id).await;
-        assert!(record.status.is_success(), "{record:?}");
-        record
-    }
-
-    async fn wait_for_task(client: &Peer<RoleClient>, id: &str) -> DataJobRecord {
-        tokio::time::timeout(Duration::from_secs(10), async {
-            loop {
-                let task = call_tool(client, "get_data_task", json!({"id":id}))
-                    .await
-                    .unwrap();
-                let record: DataJobRecord = serde_json::from_value(task).unwrap();
-                if record.status.is_terminal() {
-                    break record;
-                }
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
-        })
-        .await
-        .expect("data task did not complete")
-    }
-
     async fn expect_refusal(client: &Peer<RoleClient>, tool: &str, parameters: Value) {
         if let Ok(started) = call_tool(client, tool, parameters).await {
             let record = wait_for_task(client, started["task_id"].as_str().unwrap()).await;
@@ -846,6 +803,14 @@ mod execution {
             let context = call_tool(&client, "get_context", json!({"connection":"writable"}))
                 .await
                 .unwrap();
+            assert_eq!(
+                context["backup_capabilities"]["scopes"],
+                json!(["database"])
+            );
+            assert_eq!(
+                context["backup_capabilities"]["execution_enabled"],
+                enabled == "execute_backup"
+            );
             let dirs = &context["data_operation_dirs"];
             for op in ["backup", "restore", "copy"] {
                 let expected = (enabled == format!("execute_{op}"))
@@ -1138,4 +1103,190 @@ mod execution {
         );
         client.close().await.unwrap();
     }
+}
+
+#[test]
+fn backup_scope_is_explicit_and_rejects_mixed_or_unrecognized_fields() {
+    let profile = postgres_profile();
+    let mut input = json!({
+        "operation": "backup", "source":endpoint(&profile, "source"), "artifact":"selected.dump"
+    });
+    let schema = AgentMcpServer::plan_data_operation_tool_attr().input_schema;
+    assert!(schema["properties"].get("scope").is_some());
+    let legacy = DataJobSpec::try_from(
+        serde_json::from_value::<PlanDataOperationInput>(input.clone()).unwrap(),
+    )
+    .unwrap();
+    assert!(legacy.scope.is_database());
+    assert!(
+        serde_json::to_value(&legacy)
+            .unwrap()
+            .get("scope")
+            .is_none()
+    );
+    for scope in [
+        json!({"kind":"schemas", "schemas":["public", "sales"]}),
+        json!({"kind":"tables", "tables":[{"schema":"public","name":"A.b"},{"schema":"sales","name":"orders"}]}),
+    ] {
+        input["scope"] = scope.clone();
+        let spec = DataJobSpec::try_from(
+            serde_json::from_value::<PlanDataOperationInput>(input.clone()).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(serde_json::to_value(&spec).unwrap()["scope"], scope);
+        assert_eq!(
+            serde_json::from_value::<DataJobSpec>(serde_json::to_value(&spec).unwrap()).unwrap(),
+            spec
+        );
+    }
+    for invalid in [
+        json!(null),
+        json!({}),
+        json!({"kind":"all"}),
+        json!({"kind":"database","tables":[{"name":"a"}]}),
+        json!({"kind":"schemas","schemas":["sales"],"tables":[]}),
+        json!({"kind":"tables","tables":[{"name":"orders","where":"id > 1"}]}),
+        json!({"kind":"tables","tables":[{"name":"a"}],"dump_args":["--all-databases"]}),
+    ] {
+        input["scope"] = invalid.clone();
+        assert!(
+            serde_json::from_value::<PlanDataOperationInput>(input.clone()).is_err(),
+            "{invalid}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn partial_scope_enforces_catalog_and_engine_before_credentials_or_files() {
+    use lazydb::profile::CatalogScope;
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let reads = Arc::new(AtomicUsize::new(0));
+    let mut pg = postgres_profile();
+    pg.catalog_scope = CatalogScope::for_profile(DatabaseKind::Postgres, "source", Some("sales"));
+    let sqlite = sqlite_profile(&root.join("source.db"));
+    let tables = json!({"kind":"tables","tables":[{"schema":"sales","name":"orders"}]});
+    let schemas = json!({"kind":"schemas","schemas":["sales"]});
+    for (profile, database, operation, scope, expected) in [
+        (
+            &pg,
+            "source",
+            "backup",
+            json!({"kind":"schemas","schemas":[]}),
+            "at least one schema",
+        ),
+        (
+            &pg,
+            "source",
+            "backup",
+            json!({"kind":"tables","tables":[]}),
+            "at least one table",
+        ),
+        (
+            &pg,
+            "source",
+            "backup",
+            json!({"kind":"tables","tables":[{"name":"orders"}]}),
+            "explicit schema",
+        ),
+        (
+            &pg,
+            "source",
+            "backup",
+            json!({"kind":"schemas","schemas":["sales","sales"]}),
+            "distinct",
+        ),
+        (
+            &pg,
+            "source",
+            "backup",
+            json!({"kind":"schemas","schemas":["sales","hidden"]}),
+            "outside",
+        ),
+        (&pg, "other", "backup", tables.clone(), "outside"),
+        (
+            &pg,
+            "source",
+            "backup",
+            json!({"kind":"database"}),
+            "all of its schemas",
+        ),
+        (&pg, "source", "copy", schemas.clone(), "Only backup"),
+        (&pg, "source", "restore", tables.clone(), "Only backup"),
+        (
+            &sqlite,
+            "source.db",
+            "backup",
+            tables.clone(),
+            "does not support table",
+        ),
+        (
+            &sqlite,
+            "source.db",
+            "backup",
+            schemas.clone(),
+            "Only PostgreSQL",
+        ),
+    ] {
+        let input = json!({
+            "operation":operation, "artifact":"selected.dump", "scope":scope,
+            "source": (operation!="restore").then(|| endpoint(profile,database)),
+            "destination": (operation!="backup").then(|| endpoint(profile,"new_db"))
+        });
+        let err = call(
+            service(root, vec![profile.clone()], &reads),
+            WritePolicy::All,
+            "plan_data_operation",
+            input,
+        )
+        .await
+        .unwrap_err();
+        assert!(err.contains(expected), "{err} should contain {expected}");
+    }
+    assert_eq!(reads.load(Ordering::SeqCst), 0);
+    for scope in [tables, schemas] {
+        let err = call(service(root,vec![pg.clone()],&reads),WritePolicy::Deny,"plan_data_operation",
+            json!({"operation":"backup","artifact":"selected.dump","scope":scope,"source":endpoint(&pg,"source")})).await.unwrap_err();
+        assert!(!err.contains("all of its schemas"), "{err}");
+    }
+    assert_eq!(reads.load(Ordering::SeqCst), 2);
+    assert!(!root.join("selected.dump").exists());
+    assert!(!root.join("data-jobs").exists());
+}
+
+#[tokio::test]
+async fn history_hides_partial_selections_after_catalog_visibility_narrows() {
+    use lazydb::{data_ops::BackupScope, profile::CatalogScope};
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let reads = Arc::new(AtomicUsize::new(0));
+    let mut pg = postgres_profile();
+    let mut spec = backup_spec(&pg, Path::new("partial.dump"));
+    spec.scope = BackupScope::Schemas {
+        schemas: vec!["sales".into()],
+    };
+    let task = record(spec);
+    DataJobStore::new(root.join("data-jobs"))
+        .create(&task)
+        .unwrap();
+    pg.catalog_scope = CatalogScope::for_profile(DatabaseKind::Postgres, "source", Some("public"));
+    let result = call(
+        service(root, vec![pg.clone()], &reads),
+        WritePolicy::Deny,
+        "list_data_tasks",
+        json!({}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(result, json!([]));
+    let err = call(
+        service(root, vec![pg], &reads),
+        WritePolicy::Deny,
+        "get_data_task",
+        json!({"id":task.id}),
+    )
+    .await
+    .unwrap_err();
+    assert!(err.contains("unavailable"));
+    assert!(!err.contains("sales"));
 }

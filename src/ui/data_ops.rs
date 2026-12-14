@@ -15,11 +15,14 @@ use super::{
 };
 use crate::{
     app::App,
-    data_ops::{DataEndpoint, DataJobPlan, DataJobRecord, DataJobStatus, DataOperation},
+    data_ops::{
+        DataEndpoint, DataJobPlan, DataJobRecord, DataJobStatus, DataOperation, scope_input,
+    },
     model::{
         data_ops::{DataField, DataOperationAction as A, DataOperationDraft},
         workspace::Overlay,
     },
+    profile::DatabaseKind,
     security::sanitize_terminal_text,
 };
 
@@ -135,6 +138,8 @@ pub(super) fn render(
             DataField::SourceProfile | DataField::TargetProfile
         ) {
             hints.push(ShortcutHint::new("←/→", "choose profile"));
+        } else if draft.focus == DataField::BackupScope {
+            hints.push(ShortcutHint::new("Ctrl+U", "clear to start"));
         }
     }
     let labels = actions
@@ -241,8 +246,15 @@ fn render_form(
         .as_deref()
         .unwrap_or(if draft.pending_plan.is_some() {
             "Checking tools, scope and paths… You can keep editing or cancel."
+        } else if draft.operation == DataOperation::Backup {
+            let engine = app.profiles.iter().find(|p| Some(p.id) == draft.source_profile_id).map(|p| p.kind);
+            match engine {
+                Some(DatabaseKind::Sqlite) => "SQLite supports only the database scope.",
+                Some(DatabaseKind::MySql | DatabaseKind::MariaDb) => "Scope examples: database  |  tables: users, orders",
+                _ => "Scope examples: database  |  tables: public.users, public.orders  |  schemas: public, sales",
+            }
         } else {
-            "Full database only. Existing artifacts and target databases / files are refused."
+            "Existing output files and target databases are refused."
         });
     frame.render_widget(
         Paragraph::new(sanitize_terminal_text(status)).style(Style::new().fg(
@@ -396,17 +408,14 @@ fn endpoint_lines(label: &str, endpoint: Option<&DataEndpoint>) -> Vec<Line<'sta
 }
 
 fn plan_lines(plan: &DataJobPlan, theme: Theme) -> Vec<Line<'static>> {
-    let mut lines = vec![
-        Line::styled(
-            format!(
-                "{} · immutable plan {}",
-                plan.spec.operation.label(),
-                plan.id
-            ),
-            Style::new().fg(theme.accent).add_modifier(Modifier::BOLD),
+    let mut lines = vec![Line::styled(
+        format!(
+            "{} · immutable plan {}",
+            plan.spec.operation.label(),
+            plan.id
         ),
-        Line::from("Full database scope"),
-    ];
+        Style::new().fg(theme.accent).add_modifier(Modifier::BOLD),
+    )];
     lines.extend(endpoint_lines("Source", plan.spec.source.as_ref()));
     lines.extend(endpoint_lines("NEW target", plan.spec.destination.as_ref()));
     lines.push(Line::from(format!(
@@ -418,6 +427,11 @@ fn plan_lines(plan: &DataJobPlan, theme: Theme) -> Vec<Line<'static>> {
         },
         sanitize_terminal_text(&plan.spec.artifact.to_string_lossy())
     )));
+    lines.extend(
+        scope_input::review(plan)
+            .into_iter()
+            .map(|line| Line::from(sanitize_terminal_text(&line))),
+    );
     lines.push(Line::styled(
         "Overwrite refused: existing output files and target databases are never replaced.",
         Style::new().fg(theme.warning),
@@ -639,7 +653,7 @@ fn render_scrolled(
 ) {
     let rows = lines
         .iter()
-        .map(|line| (line.width().max(1) as u16).div_ceil(area.width.max(1)) as usize)
+        .map(|line| line.width().max(1).div_ceil(area.width.max(1) as usize))
         .sum::<usize>();
     let max_scroll = rows.saturating_sub(area.height as usize);
     frame.render_widget(

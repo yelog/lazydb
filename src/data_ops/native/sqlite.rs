@@ -145,6 +145,8 @@ pub(super) async fn plan(
         warnings.push(ROWID_WARNING.into());
     }
     Ok(NativePlan {
+        selection: None,
+        archive_scope: None,
         engine: DatabaseKind::Sqlite,
         steps,
         warnings,

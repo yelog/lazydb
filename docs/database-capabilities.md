@@ -47,6 +47,8 @@ consult the linked database guide for the supported command scope.
 PostgreSQL, MySQL, MariaDB, and SQLite provide database-scoped backup,
 restore into a new target, and same-engine copy through the TUI, the
 `lazydb data` CLI, and individually enabled MCP execution tools.
+PostgreSQL, MySQL and MariaDB also support backups of selected tables.
+PostgreSQL supports selected schemas. SQLite snapshots cover the main database.
 Native client/version requirements, verification levels,
 write restrictions, and task history are described in
 [Data operations](data-operations.md).

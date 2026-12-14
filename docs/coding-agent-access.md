@@ -85,7 +85,10 @@ To enable an operation, add its directory option to your client's LazyDB
 server command and restart the MCP server. For example, append
 `"--backup-dir", "backups"` to the argument list to enable backups in an
 existing `backups` directory under the project root. Backup works with
-`--write-policy deny`.
+`--write-policy deny`. Check `get_context.backup_capabilities` for the
+selected engine. Pass an exact table list or PostgreSQL schema list in
+`plan_data_operation.scope` to limit a backup. Omission selects the full
+database. Review `plan.native.selection` before calling `execute_backup`.
 Restore and copy each require their own directory option, a writable
 destination profile and a write policy that permits the target environment.
 

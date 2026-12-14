@@ -199,7 +199,11 @@ without overwriting.
 The TUI reducer holds only drafts, reviewed plans, progress projections, and
 history selections. Runtime work carries request IDs and binds the complete
 source/destination snapshot. CLI uses the same service, while MCP exposes
-project-scoped planning and history without native execution. Task locks
+project-scoped planning, history and separately authorized execution.
+`DataJobSpec.scope` binds backup selection to the reviewed plan. The
+provider resolves exact object names and checks the inventory again before
+execution. Partial backups record the inventory and external dependencies
+in a version 2 sidecar. Task locks
 distinguish a live task in another process from an interrupted task, and
 cancelled or failed restores retain explicit uncertainty about partial
 destination data.

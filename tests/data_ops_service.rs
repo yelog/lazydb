@@ -68,6 +68,7 @@ async fn source_database(root: &Path) -> ConnectionProfile {
 
 fn backup(profile: &ConnectionProfile, root: &Path) -> DataJobSpec {
     DataJobSpec {
+        scope: Default::default(),
         operation: DataOperation::Backup,
         source: Some(DataEndpoint::from_profile(profile)),
         destination: None,
@@ -78,6 +79,7 @@ fn backup(profile: &ConnectionProfile, root: &Path) -> DataJobSpec {
 
 fn restore(profile: &ConnectionProfile, root: &Path) -> DataJobSpec {
     DataJobSpec {
+        scope: Default::default(),
         operation: DataOperation::Restore,
         source: None,
         destination: Some(DataEndpoint {
@@ -424,4 +426,60 @@ async fn backup_metadata_publication_failure_stops_copy_before_destination_write
     assert_eq!(retained.bytes, Some(bytes));
     assert_eq!(retained.sha256.as_ref(), Some(&sha256));
     assert_eq!(jobs.store().load(completed.id).unwrap(), completed);
+}
+
+#[tokio::test]
+async fn restore_distinguishes_v1_from_unknown_scope_and_rechecks_the_sidecar() {
+    use lazydb::data_ops::BackupScope;
+    use serde_json::{Value, json};
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    let profile = source_database(root).await;
+    let jobs = service(root, vec![profile.clone()]);
+    let spec = backup(&profile, root);
+    execute(&jobs, spec.clone()).await;
+    let path = manifest_path(&spec.artifact).unwrap();
+    let mut metadata: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    assert_eq!(metadata["schema_version"], 1);
+    assert_eq!(metadata["scope"], json!({"kind":"database"}));
+    metadata.as_object_mut().unwrap().remove("scope");
+    std::fs::write(&path, serde_json::to_vec(&metadata).unwrap()).unwrap();
+    let restore = restore(&profile, root);
+    let plan = jobs
+        .plan(restore.clone(), WritePolicy::All, CancellationToken::new())
+        .await
+        .unwrap();
+    assert_eq!(plan.native.archive_scope, Some(BackupScope::Database {}));
+    std::fs::remove_file(&path).unwrap();
+    let changed = jobs
+        .run(
+            plan,
+            WritePolicy::All,
+            CancellationToken::new(),
+            Arc::new(|_| {}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(changed.status, DataJobStatus::Failed);
+    assert!(!changed.target_may_be_partial);
+    assert!(changed.message.contains("scope or dependencies changed"));
+    let plan = jobs
+        .plan(restore.clone(), WritePolicy::All, CancellationToken::new())
+        .await
+        .unwrap();
+    assert_eq!(plan.native.archive_scope, None);
+    assert!(
+        plan.native
+            .warnings
+            .iter()
+            .any(|w| w.contains("scope is unknown"))
+    );
+    metadata["schema_version"] = json!(2);
+    std::fs::write(&path, serde_json::to_vec(&metadata).unwrap()).unwrap();
+    let error = jobs
+        .plan(restore, WritePolicy::All, CancellationToken::new())
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("incomplete scope"), "{error}");
+    assert!(!root.join("restored.sqlite").exists());
 }

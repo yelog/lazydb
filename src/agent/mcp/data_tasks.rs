@@ -135,6 +135,7 @@ mod tests {
         DataJobPlan {
             id: Uuid::new_v4(),
             spec: DataJobSpec {
+                scope: Default::default(),
                 operation: DataOperation::Backup,
                 source: Some(DataEndpoint {
                     profile_id: Uuid::new_v4(),
@@ -145,6 +146,8 @@ mod tests {
                 tools: NativeToolPaths::default(),
             },
             native: NativePlan {
+                selection: None,
+                archive_scope: None,
                 engine: DatabaseKind::Sqlite,
                 steps: Vec::new(),
                 warnings: Vec::new(),

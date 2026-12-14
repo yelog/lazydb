@@ -1,5 +1,5 @@
 use std::{
-    collections::VecDeque,
+    collections::{BTreeSet, VecDeque},
     fs::File,
     io::{BufReader, Bytes, Read, Seek, SeekFrom},
     iter::Peekable,
@@ -14,12 +14,13 @@ use tokio_util::sync::CancellationToken;
 use crate::{
     connections::DatabaseConnector,
     data_ops::{
-        DataJobSpec, DataJobStatus, DataOperation, NativeOutcome, NativePlan, NativeToolVersion,
-        ProgressSink, ResolvedEndpoint,
+        BackupScope, BackupSelection, DataJobSpec, DataJobStatus, DataOperation, NativeOutcome,
+        NativePlan, NativeToolVersion, ProgressSink, ResolvedEndpoint, TableRef,
     },
     db::{
         DatabaseConnection,
         transport::{ConnectionRoute, TransportEndpoint},
+        value::CellValue,
     },
     profile::{DatabaseKind, SslMode},
 };
@@ -114,12 +115,14 @@ fn client(
     Ok(process)
 }
 
-fn dump_arguments(engine: DatabaseKind, database: &str) -> Vec<String> {
+fn dump_arguments(
+    engine: DatabaseKind,
+    database: &str,
+    scope: &BackupScope,
+) -> Result<Vec<String>> {
     let mut arguments: Vec<String> = [
         "--single-transaction",
         "--quick",
-        "--routines",
-        "--events",
         "--triggers",
         "--hex-blob",
         "--skip-lock-tables",
@@ -133,12 +136,28 @@ fn dump_arguments(engine: DatabaseKind, database: &str) -> Vec<String> {
     .into_iter()
     .map(str::to_owned)
     .collect();
+    let tables = match scope {
+        BackupScope::Database {} => {
+            arguments.extend(["--routines".into(), "--events".into()]);
+            &[][..]
+        }
+        BackupScope::Tables { tables } => {
+            // Omitting positional table names asks the client to dump the entire database.
+            ensure!(
+                !tables.is_empty(),
+                "a table backup requires at least one table"
+            );
+            tables.as_slice()
+        }
+        BackupScope::Schemas { .. } => bail!("MySQL/MariaDB does not support schema selection"),
+    };
     if engine == DatabaseKind::MySql {
         arguments.push("--set-gtid-purged=OFF".into());
     }
     arguments.push("--".into());
     arguments.push(database.into());
-    arguments
+    arguments.extend(tables.iter().map(|table| table.name.clone()));
+    Ok(arguments)
 }
 
 fn restore_arguments(database: &str) -> Vec<String> {
@@ -187,11 +206,68 @@ async fn server_version(
     check_family(&version, engine)
 }
 
-async fn source_version(
+fn table_selection(
+    database: &str,
+    tables: &[TableRef],
+    rows: &[Vec<CellValue>],
+) -> Result<BackupSelection> {
+    let requested: BTreeSet<_> = tables.iter().map(|table| table.name.as_str()).collect();
+    let mut found = BTreeSet::new();
+    let mut dependencies = BTreeSet::new();
+    for row in rows {
+        let [
+            CellValue::Text(name),
+            CellValue::Text(kind),
+            referenced_db,
+            referenced_table,
+        ] = row.as_slice()
+        else {
+            bail!("unexpected MySQL/MariaDB table metadata");
+        };
+        ensure!(
+            requested.contains(name.as_str()) && kind == "BASE TABLE",
+            "only exact MySQL/MariaDB base table names can be backed up"
+        );
+        found.insert(name.as_str());
+        match (referenced_db, referenced_table) {
+            (CellValue::Null, CellValue::Null) => {}
+            (CellValue::Text(schema), CellValue::Text(parent)) => {
+                if schema != database {
+                    dependencies.insert(format!(
+                        "Foreign key on {name:?} references another database"
+                    ));
+                } else if !requested.contains(parent.as_str()) {
+                    dependencies
+                        .insert(format!("Foreign key on {name:?} requires table {parent:?}"));
+                }
+            }
+            _ => bail!("incomplete MySQL/MariaDB foreign key metadata"),
+        }
+    }
+    if let Some(missing) = requested.difference(&found).next() {
+        bail!(
+            "MySQL/MariaDB table {missing:?} was not found with that exact name or is not visible"
+        );
+    }
+    Ok(BackupSelection {
+        tables: found
+            .into_iter()
+            .map(|name| TableRef {
+                schema: Some(database.into()),
+                name: name.into(),
+            })
+            .collect(),
+        external_dependencies: dependencies.into_iter().collect(),
+        objects: vec![],
+    })
+}
+
+async fn source_preflight(
     endpoint: &ResolvedEndpoint,
+    scope: &BackupScope,
     connector: &DatabaseConnector,
     cancellation: &CancellationToken,
-) -> Result<(u32, u32, u32)> {
+) -> Result<((u32, u32, u32), Option<BackupSelection>)> {
     let connection =
         common::connect(connector, endpoint, Some(&endpoint.database), cancellation).await?;
     let result = async {
@@ -201,7 +277,34 @@ async fn source_version(
             database == endpoint.database,
             "source connection selected a different database"
         );
-        server_version(&connection, endpoint.profile.kind, cancellation).await
+        let version = server_version(&connection, endpoint.profile.kind, cancellation).await?;
+        let selection = if let BackupScope::Tables { tables } = scope {
+            // Information schema text comparisons can be case/accent insensitive. Compare
+            // bytes for both the requested names and their foreign-key metadata.
+            let names = tables.iter()
+                .map(|table| common::mysql_literal(&table.name))
+                .collect::<Vec<_>>()
+                .join(",");
+            let statement = format!(
+                "SELECT t.TABLE_NAME, t.TABLE_TYPE, k.REFERENCED_TABLE_SCHEMA, k.REFERENCED_TABLE_NAME
+                 FROM information_schema.TABLES t
+                 LEFT JOIN information_schema.KEY_COLUMN_USAGE k
+                   ON k.TABLE_SCHEMA = DATABASE()
+                  AND CAST(k.TABLE_SCHEMA AS BINARY) = CAST(t.TABLE_SCHEMA AS BINARY)
+                  AND CAST(k.TABLE_NAME AS BINARY) = CAST(t.TABLE_NAME AS BINARY)
+                  AND k.REFERENCED_TABLE_NAME IS NOT NULL
+                 WHERE t.TABLE_SCHEMA = DATABASE()
+                   AND CAST(t.TABLE_SCHEMA AS BINARY) = CAST(DATABASE() AS BINARY)
+                   AND CAST(t.TABLE_NAME AS BINARY) IN ({names})"
+            );
+            let result = common::sql(&connection, &statement, cancellation).await?;
+            ensure!(!result.stats.truncated, "MySQL/MariaDB table metadata was truncated");
+            let data = result.result_sets.first().context("no MySQL/MariaDB table metadata")?;
+            Some(table_selection(&database, tables, &data.rows)?)
+        } else {
+            None
+        };
+        Ok((version, selection))
     }
     .await;
     connection.close().await;
@@ -686,9 +789,10 @@ pub(super) async fn plan(
             "native executable reported an unexpected dump/restore client identity"
         );
     }
-    let input_version = if let Some(source) = source {
+    let (input_version, selection) = if let Some(source) = source {
         tls_arguments(source)?;
-        let source_version = source_version(source, connector, cancellation).await?;
+        let (source_version, selection) =
+            source_preflight(source, &spec.scope, connector, cancellation).await?;
         let dump = tools
             .iter()
             .find(|tool| tool.name == dump_name)
@@ -700,15 +804,16 @@ pub(super) async fn plan(
         );
         let route = route(connector, source, cancellation).await?;
         let _ = client(dump, source, &route)?;
-        source_version
+        (source_version, selection)
     } else {
-        validate_dump(
+        let version = validate_dump(
             &spec.artifact,
             engine,
             destination.map(|endpoint| endpoint.database.as_str()),
             cancellation,
         )
-        .await?
+        .await?;
+        (version, None)
     };
     if let Some(destination) = destination {
         tls_arguments(destination)?;
@@ -730,7 +835,11 @@ pub(super) async fn plan(
     }
     let steps = match spec.operation {
         DataOperation::Backup => vec![
-            format!("Run {dump_name} for one complete database with --single-transaction --quick --routines --events --triggers"),
+            if let Some(selection) = &selection {
+                format!("Run {dump_name} for {} selected base table(s) with --single-transaction --quick --triggers", selection.tables.len())
+            } else {
+                format!("Run {dump_name} for one complete database with --single-transaction --quick --routines --events --triggers")
+            },
             "Check the native SQL signature/completion marker, hash, and publish exclusively".into(),
         ],
         DataOperation::Restore => vec![
@@ -746,7 +855,13 @@ pub(super) async fn plan(
     };
     let mut warnings = vec![
         "A single-transaction dump is consistent for transactional tables only; nontransactional tables and concurrent DDL/routine/event changes require an externally coordinated quiet period.".into(),
-        "Routines, events, and triggers are requested explicitly; their definers and privileges may prevent restore. Accounts, grants, GTID state, replication configuration, and other databases are excluded.".into(),
+        if spec.operation == DataOperation::Restore {
+            "Review any triggers, routines and events in the input. Their definers, privileges or references to other objects may prevent restore.".into()
+        } else if selection.is_some() {
+            "Only the selected tables and their triggers are requested. Database routines and events are excluded. Trigger bodies may reference objects outside the selection and require manual review before restore.".into()
+        } else {
+            "Routines, events, and triggers are requested explicitly; their definers and privileges may prevent restore. Accounts, grants, GTID state, replication configuration, and other databases are excluded.".into()
+        },
         "SQL dump verification checks its native header and completion marker; restoration additionally checks routing restrictions. Neither check proves complete SQL syntax or data parity.".into(),
         "Qualified references outside the new database, dynamic SQL, administrative/file commands, and NO_BACKSLASH_ESCAPES artifacts require manual migration.".into(),
     ];
@@ -771,6 +886,8 @@ pub(super) async fn plan(
         steps,
         warnings,
         tools,
+        selection,
+        archive_scope: None,
     })
 }
 
@@ -805,12 +922,16 @@ pub(super) async fn execute(
             let mut process = client(dump, source, &route)?;
             process
                 .command
-                .args(dump_arguments(engine, &source.database))
+                .args(dump_arguments(engine, &source.database, &spec.scope)?)
                 .stdout(Stdio::from(stage.writer()?));
             common::progress(
                 progress,
                 DataJobStatus::Running,
-                format!("Running {dump_name} full database backup"),
+                if spec.scope.is_database() {
+                    format!("Running {dump_name} full database backup")
+                } else {
+                    format!("Running {dump_name} selected table backup")
+                },
                 None,
             );
             let result = process
@@ -967,11 +1088,105 @@ mod tests {
 
     struct NamedSql(tempfile::NamedTempFile);
 
+    fn table(name: &str) -> TableRef {
+        TableRef {
+            schema: None,
+            name: name.into(),
+        }
+    }
+
+    #[test]
+    fn selected_tables_use_exact_positional_arguments_and_skip_database_programs() {
+        for engine in [DatabaseKind::MySql, DatabaseKind::MariaDb] {
+            let scope = BackupScope::Tables {
+                tables: vec![table("--all-databases"), table("订单 100%_a'`")],
+            };
+            let args = dump_arguments(engine, "store", &scope).unwrap();
+            assert_eq!(
+                &args[args.len() - 4..],
+                ["--", "store", "--all-databases", "订单 100%_a'`"]
+            );
+            assert!(args.iter().any(|arg| arg == "--triggers"));
+            assert!(
+                !args
+                    .iter()
+                    .any(|arg| matches!(arg.as_str(), "--routines" | "--events"))
+            );
+            assert!(
+                dump_arguments(engine, "store", &BackupScope::Tables { tables: vec![] }).is_err()
+            );
+            assert!(
+                dump_arguments(
+                    engine,
+                    "store",
+                    &BackupScope::Schemas {
+                        schemas: vec!["store".into()]
+                    }
+                )
+                .is_err()
+            );
+        }
+    }
+
+    fn metadata(name: &str, parent: Option<(&str, &str)>) -> Vec<CellValue> {
+        let (schema, target) =
+            parent.map_or((CellValue::Null, CellValue::Null), |(schema, target)| {
+                (
+                    CellValue::Text(schema.into()),
+                    CellValue::Text(target.into()),
+                )
+            });
+        vec![
+            CellValue::Text(name.into()),
+            CellValue::Text("BASE TABLE".into()),
+            schema,
+            target,
+        ]
+    }
+
+    #[test]
+    fn partial_selection_requires_every_table_and_exact_case() {
+        let tables = [table("items"), table("Orders")];
+        let mut rows = vec![metadata("items", None)];
+        assert!(table_selection("store", &tables, &rows).is_err());
+        rows.push(metadata("orders", None));
+        assert!(table_selection("store", &tables, &rows).is_err());
+        rows[1] = metadata("Orders", None);
+        rows[1][1] = CellValue::Text("VIEW".into());
+        assert!(table_selection("store", &tables, &rows).is_err());
+    }
+
+    #[test]
+    fn foreign_dependencies_are_distinct_and_do_not_disclose_other_databases() {
+        let rows = [
+            metadata("orders", Some(("store", "items"))),
+            metadata("orders", Some(("store", "users"))),
+            metadata("orders", Some(("store", "users"))),
+            metadata("orders", Some(("private", "sensitive"))),
+            metadata("items", None),
+        ];
+        let selection =
+            table_selection("store", &[table("orders"), table("items")], &rows).unwrap();
+        assert_eq!(selection.tables[0].name, "items");
+        assert_eq!(selection.tables[1].name, "orders");
+        assert_eq!(selection.external_dependencies.len(), 2);
+        let missing = selection.external_dependencies.join(" ");
+        assert!(missing.contains("users"));
+        assert!(!missing.contains("items"));
+        assert!(!missing.contains("private"));
+        assert!(!missing.contains("sensitive"));
+    }
+
     #[test]
     fn dump_and_restore_commands_are_distinct_and_never_select_original_on_restore() {
         assert_eq!(names(DatabaseKind::MySql), ("mysqldump", "mysql"));
         assert_eq!(names(DatabaseKind::MariaDb), ("mariadb-dump", "mariadb"));
-        let arguments = dump_arguments(DatabaseKind::MySql, "--dangerous");
+        let arguments = dump_arguments(
+            DatabaseKind::MySql,
+            "--dangerous",
+            &BackupScope::Database {},
+        )
+        .unwrap();
         for required in [
             "--single-transaction",
             "--quick",

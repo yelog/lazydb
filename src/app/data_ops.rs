@@ -16,9 +16,23 @@ use crate::{
         explorer::ExplorerNodeId,
         workspace::{Focus, Overlay},
     },
-    profile::DatabaseKind,
+    profile::{ConnectionProfile, DatabaseKind},
     security::sanitize_terminal_text,
 };
+
+fn validate_source_scope(spec: &DataJobSpec, profiles: &[ConnectionProfile]) -> Result<(), String> {
+    if spec.scope.is_database() {
+        return Ok(());
+    }
+    let source = spec.source.as_ref().ok_or("Select a source profile")?;
+    let profile = profiles
+        .iter()
+        .find(|profile| profile.id == source.profile_id)
+        .ok_or("The source profile is no longer available")?;
+    spec.scope
+        .validate_source(spec.operation, profile, &source.database)
+        .map_err(|error| error.to_string())
+}
 
 impl App {
     pub fn set_data_operation_write_policy(&mut self, policy: WritePolicy) {
@@ -196,6 +210,7 @@ impl App {
     }
 
     fn validate_data_spec(&self, spec: &DataJobSpec) -> Result<(), String> {
+        validate_source_scope(spec, &self.profiles)?;
         for endpoint in [&spec.source, &spec.destination].into_iter().flatten() {
             let profile = self
                 .profiles
@@ -282,13 +297,14 @@ impl App {
                 let visible = self.visible_data_profile_ids();
                 self.data_operations.records.retain(|record| {
                     self.data_operations.runs.contains_key(&record.id)
-                        || record
-                            .plan
-                            .spec
-                            .source
-                            .iter()
-                            .chain(record.plan.spec.destination.iter())
-                            .all(|endpoint| visible.contains(&endpoint.profile_id))
+                        || (validate_source_scope(&record.plan.spec, &self.profiles).is_ok()
+                            && record
+                                .plan
+                                .spec
+                                .source
+                                .iter()
+                                .chain(record.plan.spec.destination.iter())
+                                .all(|endpoint| visible.contains(&endpoint.profile_id)))
                 });
                 self.data_operations.selected = self
                     .data_operations
@@ -310,6 +326,7 @@ impl App {
                     Ok(records) => {
                         for record in records {
                             if !self.data_operations.runs.contains_key(&record.id)
+                                && validate_source_scope(&record.plan.spec, &self.profiles).is_ok()
                                 && record
                                     .plan
                                     .spec
@@ -343,6 +360,7 @@ impl App {
                 match result {
                     Ok(plan)
                         if plan.spec.operation == draft.operation
+                            && draft.spec().is_ok_and(|spec| spec.scope == plan.spec.scope)
                             && plan
                                 .spec
                                 .source
@@ -488,11 +506,14 @@ impl App {
                         .data_operations
                         .scroll
                         .saturating_add_signed(delta)
-                        .min(10_000);
+                        .min(u16::MAX as usize);
                 } else if self.overlay == Some(Overlay::DataOperation)
                     && let Some(draft) = self.data_operations.draft.as_mut()
                 {
-                    draft.scroll = draft.scroll.saturating_add_signed(delta).min(10_000);
+                    draft.scroll = draft
+                        .scroll
+                        .saturating_add_signed(delta)
+                        .min(u16::MAX as usize);
                 }
                 Vec::new()
             }

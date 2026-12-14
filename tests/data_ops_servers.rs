@@ -9,8 +9,8 @@ use lazydb::{
     agent::policy::WritePolicy,
     connections::DatabaseConnector,
     data_ops::{
-        DataEndpoint, DataJobRecord, DataJobService, DataJobSpec, DataJobStatus, DataJobStore,
-        DataOperation, NativeToolPaths,
+        BackupScope, DataEndpoint, DataJobRecord, DataJobService, DataJobSpec, DataJobStatus,
+        DataJobStore, DataOperation, NativeToolPaths, TableRef,
         service::{ArtifactManifest, hash_file, manifest_path},
     },
     persistence::{
@@ -30,6 +30,9 @@ use sqlx::{
 };
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
+
+#[path = "fixtures/data_ops/mcp.rs"]
+mod mcp;
 
 const ROWS: i64 = 12_003;
 const NEXT_ID: i64 = 15_000;
@@ -377,6 +380,7 @@ async fn failed_copy_keeps_reusable_backup(
     root: &Path,
 ) -> Result<()> {
     let spec = DataJobSpec {
+        scope: Default::default(),
         operation: DataOperation::Copy,
         source: Some(fixture.endpoint("source")),
         destination: Some(fixture.endpoint("failed_copy")),
@@ -438,6 +442,7 @@ async fn failed_copy_keeps_reusable_backup(
     assert_eq!(manifest.sha256, digest);
 
     let recovery = DataJobSpec {
+        scope: Default::default(),
         operation: DataOperation::Restore,
         source: None,
         destination: Some(fixture.endpoint("recovered")),
@@ -457,6 +462,247 @@ async fn failed_copy_keeps_reusable_backup(
     eprintln!(
         "ACCEPT {}: failed copy retained checkpoint outcome and pre-restore manifest; \
          retained archive restored and row/type/next-ID verified",
+        fixture.engine
+    );
+    Ok(())
+}
+
+// Exercise actual stdio discovery and execution. Only the child process sees
+// the disposable config and the server-selected native client wrappers.
+async fn mcp_backup(fixture: &Fixture, root: &Path, spec: &DataJobSpec) -> Result<DataJobRecord> {
+    use lazydb::{persistence::profiles::ProfileStore, profile::CredentialPolicy};
+    use rmcp::transport::TokioChildProcess;
+    use serde_json::json;
+
+    std::fs::create_dir(root.join(".git"))?;
+    let config = root.join("profiles.toml");
+    let mut profile = fixture.profile.clone();
+    profile.read_only = true;
+    if profile.kind == DatabaseKind::Postgres {
+        profile.default_schema = Some("public".into());
+        profile.catalog_scope = CatalogScope::for_profile(
+            profile.kind,
+            profile.database.as_deref().unwrap(),
+            Some("public"),
+        );
+    }
+    profile.credential_policy = CredentialPolicy::LocalEncrypted(
+        LocalCredentialStore::new(root.join("credential.key"), "lazydb")
+            .encrypt(profile.id, &fixture.password)?,
+    );
+    ProfileStore::new(config.clone()).save(vec![profile.clone()])?;
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let mut cmd = tokio::process::Command::new(env!("CARGO_BIN_EXE_lazydb"));
+    cmd.current_dir(root)
+        .env("LAZYDB_CONFIG_HOME", root)
+        .env(
+            "PATH",
+            std::env::join_paths(
+                std::iter::once(fixture.root.join("bin")).chain(std::env::split_paths(&path)),
+            )?,
+        )
+        .arg("--config")
+        .arg(config)
+        .args([
+            "mcp",
+            "serve",
+            "--project",
+            ".",
+            "--backup-dir",
+            ".",
+            "--write-policy",
+            "deny",
+        ]);
+    let mut client = rmcp::serve_client((), TokioChildProcess::new(cmd)?).await?;
+    let context = mcp::call_tool(&client, "get_context", json!({"connection":profile.name}))
+        .await
+        .map_err(anyhow::Error::msg)?;
+    assert_eq!(
+        context["backup_capabilities"]["scopes"],
+        json!(BackupScope::supported(profile.kind))
+    );
+    assert_eq!(context["backup_capabilities"]["execution_enabled"], true);
+    let planned = mcp::call_tool(
+        &client,
+        "plan_data_operation",
+        json!({
+            "operation":"backup","source":spec.source,"scope":spec.scope,
+            "artifact":spec.artifact.file_name().unwrap().to_str().unwrap()
+        }),
+    )
+    .await
+    .map_err(anyhow::Error::msg)?;
+    assert!(planned["execution_available"].as_bool().unwrap());
+    assert_eq!(planned["plan"]["spec"]["scope"], json!(spec.scope));
+    assert!(!spec.artifact.exists());
+    let id = &planned["plan"]["id"];
+    mcp::call_tool(
+        &client,
+        "execute_backup",
+        json!({"plan_id":id,"scope":{"kind":"database"}}),
+    )
+    .await
+    .unwrap_err();
+    let record = mcp::execute_and_wait(&client, "execute_backup", &json!({"plan_id":id})).await;
+    client.close().await?;
+    assert_eq!(record.plan.spec.scope, spec.scope);
+    ensure!(
+        !serde_json::to_string(&record)?.contains(fixture.password.expose_secret()),
+        "MCP job exposed a fixture credential"
+    );
+    Ok(record)
+}
+
+async fn partial_backups(
+    fixture: &Fixture,
+    service: &DataJobService,
+    backup: &DataJobSpec,
+    root: &Path,
+) -> Result<()> {
+    let postgres = fixture.profile.kind == DatabaseKind::Postgres;
+    let source = fixture.endpoint("source").database;
+    let table = |name: &str| TableRef {
+        schema: postgres.then(|| "public".into()),
+        name: name.into(),
+    };
+    let selected = |name: &str, tables: Vec<TableRef>| DataJobSpec {
+        scope: BackupScope::Tables { tables },
+        artifact: root.join(format!("{name}.archive")),
+        ..backup.clone()
+    };
+    let restore = |spec: &DataJobSpec, suffix: &str| DataJobSpec {
+        operation: DataOperation::Restore,
+        scope: BackupScope::Database {},
+        source: None,
+        destination: Some(fixture.endpoint(suffix)),
+        artifact: spec.artifact.clone(),
+        tools: fixture.tools.clone(),
+    };
+    let child_sql = "CREATE TABLE acceptance_child (id BIGINT PRIMARY KEY, parent_id BIGINT, FOREIGN KEY (parent_id) REFERENCES acceptance_records(id)); INSERT INTO acceptance_child VALUES (9,1)";
+    if postgres {
+        let mut db = fixture.postgres(&source).await?;
+        sqlx::raw_sql(child_sql).execute(&mut db).await?;
+        db.close().await?;
+    } else {
+        let mut db = fixture.mysql(&source).await?;
+        sqlx::raw_sql(child_sql).execute(&mut db).await?;
+        db.close().await?;
+    }
+    for invalid in [
+        vec![table("acceptance_records"), table("missing")],
+        vec![table("acceptance_*")],
+    ] {
+        let spec = selected("missing", invalid);
+        service
+            .plan(spec.clone(), WritePolicy::Deny, CancellationToken::new())
+            .await
+            .expect_err("must match every exact table");
+        assert!(!spec.artifact.exists());
+    }
+    let child = table("acceptance_child");
+    let dependent = selected("dependent", vec![child.clone()]);
+    let record = execute(service, dependent.clone()).await?;
+    let deps = &record
+        .plan
+        .native
+        .selection
+        .as_ref()
+        .unwrap()
+        .external_dependencies;
+    assert!(
+        deps.iter().any(|dep| dep.contains("acceptance_records")),
+        "{deps:?}"
+    );
+    let error = service
+        .plan(
+            restore(&dependent, "blocked"),
+            WritePolicy::All,
+            CancellationToken::new(),
+        )
+        .await
+        .expect_err("missing parent should block restore");
+    ensure!(error.to_string().contains("external objects"), "{error:#}");
+
+    let both = selected("both", vec![table("acceptance_records"), child]);
+    let selected_job = Box::pin(mcp_backup(fixture, root, &both)).await?;
+    let manifest: ArtifactManifest =
+        serde_json::from_slice(&std::fs::read(manifest_path(&both.artifact)?)?)?;
+    assert_eq!(manifest.schema_version, 2);
+    assert_eq!(manifest.scope, both.scope);
+    assert_eq!(manifest.selection, selected_job.plan.native.selection);
+    let selection = manifest.selection.as_ref().unwrap();
+    assert_eq!(selection.tables.len(), 2);
+    assert!(selection.external_dependencies.is_empty(), "{selection:?}");
+    let restored = execute(service, restore(&both, "subset")).await?;
+    assert_eq!(restored.plan.native.archive_scope, Some(both.scope));
+    assert_eq!(restored.plan.native.selection, manifest.selection);
+    let database = fixture.endpoint("subset").database;
+    assert_eq!(fixture.row_count(&database).await?, ROWS);
+    if postgres {
+        let mut db = fixture.postgres(&database).await?;
+        let valid: bool = sqlx::query_scalar("SELECT to_regclass('acceptance_summary') IS NULL AND to_regnamespace('acceptance_extra') IS NULL AND (SELECT parent_id FROM acceptance_child WHERE id=9)=1").fetch_one(&mut db).await?;
+        assert!(valid);
+        db.close().await?;
+
+        let schema_backup = DataJobSpec {
+            scope: BackupScope::Schemas {
+                schemas: vec!["acceptance_extra".into()],
+            },
+            artifact: root.join("schema.archive"),
+            ..backup.clone()
+        };
+        let reviewed = service
+            .plan(
+                schema_backup.clone(),
+                WritePolicy::Deny,
+                CancellationToken::new(),
+            )
+            .await?;
+        let mut db = fixture.postgres(&source).await?;
+        sqlx::raw_sql(r#"CREATE TABLE acceptance_extra.added_after_review (id INT);
+            CREATE VIEW acceptance_extra."notes.summary" AS SELECT id, value FROM acceptance_extra.notes"#)
+            .execute(&mut db)
+            .await?;
+        db.close().await?;
+        let stale = service
+            .run(
+                reviewed,
+                WritePolicy::Deny,
+                CancellationToken::new(),
+                Arc::new(|_| {}),
+            )
+            .await?;
+        assert_eq!(stale.status, DataJobStatus::Failed);
+        assert!(!schema_backup.artifact.exists());
+        let schema = execute(service, schema_backup.clone()).await?;
+        let selection = schema.plan.native.selection.unwrap();
+        assert_eq!(selection.tables.len(), 2);
+        assert_eq!(selection.objects.len(), 1);
+        assert_eq!(selection.objects[0].name, "notes.summary");
+        execute(service, restore(&schema_backup, "schema")).await?;
+        let mut db = fixture
+            .postgres(&fixture.endpoint("schema").database)
+            .await?;
+        let valid: bool = sqlx::query_scalar(
+            r#"SELECT to_regclass('acceptance_records') IS NULL
+            AND (SELECT value FROM acceptance_extra."notes.summary" WHERE id=1)='another schema'"#,
+        )
+        .fetch_one(&mut db)
+        .await?;
+        assert!(valid);
+        db.close().await?;
+    } else {
+        let mut db = fixture.mysql(&database).await?;
+        let tables: Vec<String> = sqlx::query_scalar("SELECT TABLE_NAME FROM information_schema.tables WHERE TABLE_SCHEMA=DATABASE() ORDER BY TABLE_NAME").fetch_all(&mut db).await?;
+        assert_eq!(tables, ["acceptance_child", "acceptance_records"]);
+        let parent: i64 = sqlx::query_scalar("SELECT parent_id FROM acceptance_child WHERE id=9")
+            .fetch_one(&mut db)
+            .await?;
+        assert_eq!(parent, 1);
+        db.close().await?;
+    }
+    eprintln!(
+        "ACCEPT {}: missing names refused, external FK blocked, selected objects restored without unrelated objects",
         fixture.engine
     );
     Ok(())
@@ -484,6 +730,7 @@ async fn acceptance(fixture: Fixture) -> Result<()> {
     )]));
     assert!(service.store().list()?.is_empty());
     let backup = DataJobSpec {
+        scope: Default::default(),
         operation: DataOperation::Backup,
         source: Some(fixture.endpoint("source")),
         destination: None,
@@ -513,6 +760,7 @@ async fn acceptance(fixture: Fixture) -> Result<()> {
     assert_eq!(std::fs::read(&backup.artifact)?, original_archive);
 
     let restore = DataJobSpec {
+        scope: Default::default(),
         operation: DataOperation::Restore,
         source: None,
         destination: Some(fixture.endpoint("restored")),
@@ -537,6 +785,7 @@ async fn acceptance(fixture: Fixture) -> Result<()> {
     );
 
     let copy = DataJobSpec {
+        scope: Default::default(),
         operation: DataOperation::Copy,
         source: Some(fixture.endpoint("source")),
         destination: Some(fixture.endpoint("copied")),
@@ -586,6 +835,7 @@ async fn acceptance(fixture: Fixture) -> Result<()> {
             "persisted job metadata must not contain fixture credentials"
         );
     }
+    Box::pin(partial_backups(&fixture, &service, &backup, root)).await?;
     connector.shutdown().await;
     eprintln!(
         "ACCEPT {}: copy verified; {ROWS} original rows, NULL/empty/binary/numeric values, \

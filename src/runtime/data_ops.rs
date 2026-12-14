@@ -1,9 +1,4 @@
-use std::{
-    collections::{HashMap, HashSet},
-    path::PathBuf,
-    sync::Arc,
-    time::Duration,
-};
+use std::{collections::HashMap, path::PathBuf, sync::Arc, time::Duration};
 
 use tokio::{sync::Mutex, task::JoinHandle};
 use tokio_util::sync::CancellationToken;
@@ -260,8 +255,8 @@ impl Runtime {
                                 .is_some_and(|root| profile.access.contains_project(root))
                             || !registry.persisted.contains(&profile.id)
                     })
-                    .map(|profile| profile.id)
-                    .collect::<HashSet<_>>()
+                    .map(|profile| (profile.id, profile.clone()))
+                    .collect::<HashMap<_, _>>()
             };
             let result = tokio::task::spawn_blocking(move || store.list())
                 .await
@@ -271,13 +266,17 @@ impl Runtime {
                     records
                         .into_iter()
                         .filter(|record| {
-                            record
-                                .plan
-                                .spec
-                                .source
-                                .iter()
-                                .chain(record.plan.spec.destination.iter())
-                                .all(|endpoint| visible.contains(&endpoint.profile_id))
+                            let spec = &record.plan.spec;
+                            spec.source.as_ref().is_none_or(|source| {
+                                visible.get(&source.profile_id).is_some_and(|profile| {
+                                    spec.scope
+                                        .validate_source(spec.operation, profile, &source.database)
+                                        .is_ok()
+                                })
+                            }) && spec
+                                .destination
+                                .as_ref()
+                                .is_none_or(|target| visible.contains_key(&target.profile_id))
                         })
                         .collect()
                 })

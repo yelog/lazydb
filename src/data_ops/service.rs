@@ -23,11 +23,12 @@ use crate::{
 };
 
 use super::{
-    DataEndpoint, DataJobPlan, DataJobProgress, DataJobRecord, DataJobSpec, DataJobStatus,
-    DataJobStore, DataOperation, NativeOutcome, NativeToolVersion, ProgressSink, ResolvedEndpoint,
-    native, supports_native_data_operations,
+    BackupScope, BackupSelection, DataEndpoint, DataJobPlan, DataJobProgress, DataJobRecord,
+    DataJobSpec, DataJobStatus, DataJobStore, DataOperation, NativeOutcome, NativeToolVersion,
+    ProgressSink, ResolvedEndpoint, native, supports_native_data_operations,
 };
 
+pub(super) const MAX_MANIFEST_BYTES: u64 = 1024 * 1024;
 const MAX_LOG_ENTRIES: usize = 200;
 const MAX_LOG_MESSAGE_CHARS: usize = 2_000;
 
@@ -44,6 +45,10 @@ pub struct DataJobService {
 pub struct ArtifactManifest {
     pub schema_version: u16,
     pub engine: DatabaseKind,
+    #[serde(default)]
+    pub scope: BackupScope,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selection: Option<BackupSelection>,
     pub source: Option<DataEndpoint>,
     pub created_at: chrono::DateTime<Utc>,
     pub bytes: u64,
@@ -83,14 +88,22 @@ impl DataJobService {
     }
 
     pub fn can_view(&self, spec: &DataJobSpec) -> bool {
-        spec.source
-            .iter()
-            .chain(spec.destination.iter())
-            .all(|endpoint| {
-                self.profiles
-                    .iter()
-                    .any(|profile| profile.id == endpoint.profile_id)
-            })
+        self.check_access(spec).is_ok()
+    }
+
+    pub(crate) fn check_access(&self, spec: &DataJobSpec) -> anyhow::Result<()> {
+        if !spec.scope.is_database() && spec.operation != DataOperation::Backup {
+            bail!("Only backup accepts a partial scope.");
+        }
+        if let Some(source) = &spec.source {
+            let profile = self.profile(source.profile_id)?;
+            spec.scope
+                .validate_source(spec.operation, profile, &source.database)?;
+        }
+        if let Some(destination) = &spec.destination {
+            self.profile(destination.profile_id)?;
+        }
+        Ok(())
     }
 
     pub async fn plan(
@@ -117,12 +130,10 @@ impl DataJobService {
                 &cancellation,
             ) => result.map_err(|error| anyhow::anyhow!(redact(&format!("{error:#}"), &secrets)))?,
         };
-        let input_digest = self
-            .input_digest(&spec, native.engine, &cancellation)
-            .await?;
+        let input_digest = self.input_digest(&spec, &native, &cancellation).await?;
         Ok(DataJobPlan {
             id: Uuid::new_v4(),
-            profile_fingerprint: self.fingerprint(&spec, input_digest.as_deref())?,
+            profile_fingerprint: self.fingerprint(&spec, &native, input_digest.as_deref())?,
             spec,
             native,
             created_at: Utc::now(),
@@ -175,9 +186,9 @@ impl DataJobService {
                 bail!("A path changed after review. Create a new plan.");
             }
             let input_digest = self
-                .input_digest(&plan.spec, plan.native.engine, &cancellation)
+                .input_digest(&plan.spec, &plan.native, &cancellation)
                 .await?;
-            if self.fingerprint(&plan.spec, input_digest.as_deref())?
+            if self.fingerprint(&plan.spec, &plan.native, input_digest.as_deref())?
                 != plan.profile_fingerprint
             {
                 bail!("The connection, artifact, or operation changed after review. Create a new plan.");
@@ -316,6 +327,7 @@ impl DataJobService {
         if !shape_valid {
             bail!("The operation has an invalid source/destination combination.");
         }
+        self.check_access(spec)?;
         if spec.artifact.as_os_str().is_empty() {
             bail!("An archive path is required.");
         }
@@ -345,7 +357,8 @@ impl DataJobService {
                 if selected.canonicalize()? != Path::new(&source.database).canonicalize()? {
                     bail!("The SQLite source must be the file configured in the selected profile.");
                 }
-            } else if !allows_whole_database(profile, &source.database) {
+            } else if spec.scope.is_database() && !allows_whole_database(profile, &source.database)
+            {
                 bail!(
                     "Full-database backup requires the database and all of its schemas to be visible in this profile."
                 );
@@ -426,6 +439,7 @@ impl DataJobService {
     fn fingerprint(
         &self,
         spec: &DataJobSpec,
+        native: &super::NativePlan,
         input_digest: Option<&str>,
     ) -> anyhow::Result<String> {
         let profiles = spec
@@ -434,7 +448,18 @@ impl DataJobService {
             .chain(spec.destination.iter())
             .map(|endpoint| self.profile(endpoint.profile_id))
             .collect::<anyhow::Result<Vec<_>>>()?;
-        let bytes = serde_json::to_vec(&(spec, profiles, input_digest))?;
+        // Preserve the original serialized tuple for full database plans.
+        let bytes = if let Some(selection) = &native.selection {
+            serde_json::to_vec(&(
+                spec,
+                profiles,
+                input_digest,
+                &native.archive_scope,
+                selection,
+            ))?
+        } else {
+            serde_json::to_vec(&(spec, profiles, input_digest))?
+        };
         Ok(format!("{:x}", Sha256::digest(bytes)))
     }
 
@@ -506,7 +531,7 @@ impl DataJobService {
     async fn input_digest(
         &self,
         spec: &DataJobSpec,
-        engine: DatabaseKind,
+        plan: &super::NativePlan,
         cancellation: &CancellationToken,
     ) -> anyhow::Result<Option<String>> {
         if spec.operation != DataOperation::Restore {
@@ -516,20 +541,11 @@ impl DataJobService {
             return Ok(None);
         }
         let (bytes, digest) = hash_file(&spec.artifact, cancellation).await?;
-        let manifest_path = manifest_path(&spec.artifact)?;
-        if manifest_path.try_exists()? {
-            let manifest: ArtifactManifest = serde_json::from_slice(&super::store::read_metadata(
-                &manifest_path,
-                1024 * 1024,
-                "Backup metadata",
-            )?)
-            .context("Backup metadata is invalid")?;
-            if manifest.schema_version != 1 || manifest.engine != engine {
-                bail!("Backup metadata is not compatible with the selected database engine.");
-            }
-            if manifest.bytes != bytes || manifest.sha256 != digest {
-                bail!("The backup checksum does not match its metadata. Restore was not started.");
-            }
+        let manifest = read_manifest(&spec.artifact, plan.engine, bytes, &digest)?;
+        if manifest.as_ref().map(|m| &m.scope) != plan.archive_scope.as_ref()
+            || manifest.as_ref().and_then(|m| m.selection.as_ref()) != plan.selection.as_ref()
+        {
+            bail!("The backup scope or dependencies changed after review. Create a new plan.");
         }
         Ok(Some(digest))
     }
@@ -543,8 +559,10 @@ impl DataJobService {
             bail!("The backup provider returned an unexpected artifact path.");
         }
         let manifest = ArtifactManifest {
-            schema_version: 1,
+            schema_version: if plan.spec.scope.is_database() { 1 } else { 2 },
             engine: plan.native.engine,
+            scope: plan.spec.scope.clone(),
+            selection: plan.native.selection.clone(),
             source: plan.spec.source.clone(),
             created_at: Utc::now(),
             bytes: outcome
@@ -571,7 +589,11 @@ impl DataJobService {
         };
         check_archive()?;
         let mut temporary = tempfile::NamedTempFile::new_in(parent)?;
-        temporary.write_all(&serde_json::to_vec_pretty(&manifest)?)?;
+        let bytes = serde_json::to_vec_pretty(&manifest)?;
+        if bytes.len() as u64 > MAX_MANIFEST_BYTES {
+            bail!("Backup metadata exceeds the size limit. The native archive is retained.");
+        }
+        temporary.write_all(&bytes)?;
         temporary.as_file().sync_all()?;
         check_archive()?;
         temporary
@@ -580,6 +602,54 @@ impl DataJobService {
         super::store::sync_directory(parent)?;
         Ok(())
     }
+}
+
+/// Sidecar v1 was emitted only by full backups. Version 2 requires a
+/// nonempty, resolved partial selection so older clients fail closed.
+pub(super) fn read_manifest(
+    artifact: &Path,
+    engine: DatabaseKind,
+    bytes: u64,
+    digest: &str,
+) -> anyhow::Result<Option<ArtifactManifest>> {
+    let path = manifest_path(artifact)?;
+    match std::fs::symlink_metadata(&path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+        Ok(info) if !info.is_file() => bail!("Backup metadata must be a regular file."),
+        Ok(_) => (),
+    }
+    let manifest: ArtifactManifest = serde_json::from_slice(&super::store::read_metadata(
+        &path,
+        MAX_MANIFEST_BYTES,
+        "Backup metadata",
+    )?)
+    .context("Backup metadata is invalid")?;
+    if manifest.engine != engine {
+        bail!("Backup metadata is not compatible with the selected database engine.");
+    }
+    if manifest.bytes != bytes || manifest.sha256 != digest {
+        bail!("The backup checksum does not match its metadata. Restore was not started.");
+    }
+    match (manifest.schema_version, &manifest.selection) {
+        (1, None) if manifest.scope.is_database() => (),
+        (2, Some(selection)) => {
+            let source = manifest
+                .source
+                .as_ref()
+                .context("Partial backup source is missing.")?;
+            manifest
+                .scope
+                .validate_selection(engine, &source.database, selection)?;
+            if !selection.external_dependencies.is_empty() {
+                bail!(
+                    "This partial backup requires external objects. Include the dependencies in a new backup or restore manually into a prepared database. See selection.external_dependencies in the backup metadata."
+                );
+            }
+        }
+        _ => bail!("Unsupported backup metadata version or incomplete scope."),
+    }
+    Ok(Some(manifest))
 }
 
 fn snapshot(record: &Arc<Mutex<DataJobRecord>>) -> anyhow::Result<DataJobRecord> {
