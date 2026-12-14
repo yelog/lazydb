@@ -346,11 +346,45 @@
 - [`2ff9c2d`](https://github.com/yelog/lazydb/commit/2ff9c2d) fix(deps): upgrade SQLx and bundled SQLite
 - [`d718302`](https://github.com/yelog/lazydb/commit/d718302) feat(mcp): execute reviewed backups, restores, and database copies
 
+## [0.3.7] - 2026-12-14
+
+### Added
+
+- Show a bounded live preview of rows while a single read-only query runs in an automatic SQL console on PostgreSQL, SQLite, MySQL, MariaDB, and TiDB. Cancellation or failure restores the last completed result and grid selection.
+- Render PostgreSQL text `EXPLAIN`, SQLite `EXPLAIN QUERY PLAN`, and MySQL `EXPLAIN` results with plan-aware formatting, access/index highlights, and relative row-count bars while preserving the original grid values.
+
+### Changed
+
+- Accelerate relation paging with validated integer-key seeks on PostgreSQL and MySQL, SQLite forward scans, shared byte budgets, and short-page continuation.
+- Reduce grid, editor, catalog, Redis, completion, and redraw overhead through shared snapshots, revision-aware caches, batched metadata, and a lower-latency TUI event loop.
+- Reuse bounded, isolated PostgreSQL sessions for eligible direct MCP queries, resetting sessions with `DISCARD ALL` and replacing them when profile or credential settings change.
+
+### Fixed
+
+- Preserve column headers and render an empty table when MySQL, MariaDB, or PostgreSQL return a zero-row result.
+- Keep `Ctrl-c` and other configured shortcuts working when NumLock or CapsLock is enabled in terminals that support the Kitty keyboard protocol ([#55](https://github.com/yelog/lazydb/pull/55)).
+
+### Internal
+
+- Split reducer and runtime responsibilities and adopt shared `Arc` snapshots, `RowValues`, and `LoadRelationPreviewAfter`; these are breaking changes for internal Rust callers.
+- Add regression, performance, and database-backed coverage for paging, streaming previews, query plans, completion caches, and MCP session reuse.
+- Update the Alpine 3.22 OpenSSH fixture to r12 and document the lock-modifier shortcut fix.
+
+### Commits
+
+- [`91926e3`](https://github.com/yelog/lazydb/commit/91926e3) docs(changelog): note lock modifier shortcut fix (#55)
+- [`84eb8d7`](https://github.com/yelog/lazydb/commit/84eb8d7) perf: stream query previews and speed up composite key paging
+- [`1114c3a`](https://github.com/yelog/lazydb/commit/1114c3a) perf!: share grid snapshots and streamline database and TUI work
+- [`6d30dc9`](https://github.com/yelog/lazydb/commit/6d30dc9) Merge remote-tracking branch 'origin/main'
+- [`7d4c98b`](https://github.com/yelog/lazydb/commit/7d4c98b) perf: reduce grid, editor and catalog overhead in LazyDB
+- [`3374c09`](https://github.com/yelog/lazydb/commit/3374c09) fix(input): ignore lock modifier state in key bindings (#55)
+- [`32bc1d2`](https://github.com/yelog/lazydb/commit/32bc1d2) fix(ci): update the Alpine 3.22 OpenSSH fixture to r12
+- [`0b0ede1`](https://github.com/yelog/lazydb/commit/0b0ede1) fix(query): preserve columns for zero-row results
+
 ## Unreleased
 
 ### Fixed
 
-- Keep `Ctrl-c` and other configured shortcuts working when NumLock or CapsLock is on in terminals that support the Kitty keyboard protocol ([#55](https://github.com/yelog/lazydb/pull/55)).
 - Restore SQL Server table and view DATA previews by accepting relation identities returned by the catalog ([#17](https://github.com/yelog/lazydb/pull/17), fixes [#16](https://github.com/yelog/lazydb/issues/16)).
 
 ## [0.1.0] - 2026-09-04
@@ -2699,7 +2733,8 @@ Changes that are not part of a tagged release go here.
   lazy shells without persisting result data across restarts, and profile
   deletion removes the workspace.
 
-[unreleased]: https://github.com/yelog/lazydb/compare/v0.3.6...HEAD
+[unreleased]: https://github.com/yelog/lazydb/compare/v0.3.7...HEAD
+[0.3.7]: https://github.com/yelog/lazydb/compare/v0.3.6...v0.3.7
 [0.3.6]: https://github.com/yelog/lazydb/compare/v0.3.5...v0.3.6
 [0.3.5]: https://github.com/yelog/lazydb/compare/v0.3.4...v0.3.5
 [0.3.4]: https://github.com/yelog/lazydb/compare/v0.3.3...v0.3.4
