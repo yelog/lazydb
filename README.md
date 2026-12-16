@@ -65,6 +65,17 @@ curl -fsSL https://lazydb.yelog.org/install.sh | sh
 powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "irm https://lazydb.yelog.org/install.ps1.txt -ErrorAction Stop | iex"
 ```
 
+**Arch Linux and Arch-based distributions**
+
+Install [`lazydb-bin`](https://aur.archlinux.org/packages/lazydb-bin) from the
+Arch User Repository (AUR) using `yay` or `paru`:
+
+```sh
+yay -S lazydb-bin
+# or
+paru -S lazydb-bin
+```
+
 **Homebrew (macOS)**
 
 ```sh
