@@ -34,6 +34,23 @@ impl ElasticsearchAdapter {
         &self,
         request: &CatalogRequest,
     ) -> Result<CatalogPage, DatabaseError> {
+        self.catalog_page(request, true).await
+    }
+
+    pub(crate) async fn load_explorer_page(
+        &self,
+        request: &CatalogRequest,
+    ) -> Result<CatalogPage, DatabaseError> {
+        // The explorer immediately requests the index page, which reports
+        // the exact count from the same list it uses to populate the tree.
+        self.catalog_page(request, false).await
+    }
+
+    async fn catalog_page(
+        &self,
+        request: &CatalogRequest,
+        count_indices: bool,
+    ) -> Result<CatalogPage, DatabaseError> {
         request
             .validate_for_profile(self.profile_id)
             .map_err(catalog_error)?;
@@ -64,7 +81,6 @@ impl ElasticsearchAdapter {
             }
             CatalogTarget::Groups { schema } => {
                 validate_identity(self.profile_id, &self.database, schema, CatalogKind::Schema)?;
-                let count = self.index_names().await?.len() as u64;
                 let include = request.key.cursor.as_ref().is_none_or(|cursor| {
                     cursor
                         .keyset_parts()
@@ -75,7 +91,11 @@ impl ElasticsearchAdapter {
                     if include {
                         vec![CatalogGroupSummary {
                             group: ObjectGroup::Tables,
-                            object_count: CatalogCount::Exact(count),
+                            object_count: if count_indices {
+                                CatalogCount::Exact(self.index_names().await?.len() as u64)
+                            } else {
+                                CatalogCount::Unknown
+                            },
                         }]
                     } else {
                         Vec::new()
@@ -467,6 +487,53 @@ mod tests {
                 databases: CatalogSelection::All,
             },
             page_size: 1,
+        }
+    }
+
+    #[tokio::test]
+    async fn explorer_groups_are_local_and_still_validate_the_virtual_namespace() {
+        use crate::profile::DatabaseKind;
+        for kind in [DatabaseKind::Elasticsearch, DatabaseKind::OpenSearch] {
+            let profile_id = Uuid::new_v4();
+            let adapter = ElasticsearchAdapter {
+                client: reqwest::Client::new(),
+                kind,
+                endpoint: "http://127.0.0.1:1/".parse().unwrap(),
+                user: None,
+                password: None,
+                api_key: None,
+                read_only: true,
+                profile_id,
+                database: "virtual".into(),
+                route: crate::db::transport::ConnectionRoute::direct(),
+            };
+            let groups = |name| {
+                let schema = schema_entry(profile_id, name).unwrap().id;
+                request(profile_id, CatalogTarget::Groups { schema })
+            };
+            let mut query = groups("virtual");
+            let page = adapter.load_explorer_page(&query).await.unwrap();
+            page.validate_for(&query).unwrap();
+            assert_eq!(page.total_count, CatalogCount::Exact(1));
+            assert_eq!(page.group_summaries.len(), 1);
+            assert_eq!(page.group_summaries[0].group, ObjectGroup::Tables);
+            assert_eq!(page.group_summaries[0].object_count, CatalogCount::Unknown);
+            query.key.cursor =
+                Some(crate::db::catalog::CatalogCursor::from_keyset("tables", "tables").unwrap());
+            assert!(
+                adapter
+                    .load_explorer_page(&query)
+                    .await
+                    .unwrap()
+                    .group_summaries
+                    .is_empty()
+            );
+            assert!(
+                adapter
+                    .load_explorer_page(&groups("foreign"))
+                    .await
+                    .is_err()
+            );
         }
     }
 

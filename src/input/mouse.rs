@@ -52,6 +52,80 @@ fn input_position_clamped(
     line.source_at_horizontal_clamped(column)
 }
 
+fn editor_scrollbar_action(target: HitTarget, event: MouseEvent, ui: &UiState) -> Option<Action> {
+    match target {
+        HitTarget::EditorScrollbarPage {
+            session_id,
+            rows,
+            columns,
+        } => Some(Action::EditorScrollBy {
+            session_id,
+            rows,
+            columns,
+        }),
+        HitTarget::EditorScrollbarThumb {
+            session_id,
+            vertical,
+            track_start,
+            track_length,
+            thumb_start,
+            thumb_length,
+            offset,
+            max_offset,
+        } => {
+            *ui.editor_scrollbar_drag.borrow_mut() = Some(crate::ui::EditorScrollbarDrag {
+                session_id,
+                vertical,
+                track_start,
+                track_length,
+                thumb_length,
+                pointer_offset: if vertical {
+                    event.row.saturating_sub(thumb_start)
+                } else {
+                    event.column.saturating_sub(thumb_start)
+                },
+                max_offset,
+            });
+            *ui.mouse_gesture.borrow_mut() =
+                Some(crate::ui::text_selection::GestureOwner::GridScrollbar);
+            Some(Action::EditorSetScrollAxis {
+                session_id,
+                vertical,
+                offset,
+            })
+        }
+        _ => None,
+    }
+}
+
+fn begin_input_selection(
+    ui: &UiState,
+    input_target: &crate::ui::text_selection::InputSelectionTarget,
+    cursor: usize,
+) -> Option<Action> {
+    let input_target = input_target.clone();
+    ui.input_gesture
+        .borrow_mut()
+        .replace(crate::ui::text_selection::InputGesture {
+            target: input_target.clone(),
+            hit_map: ui
+                .input_selection_targets
+                .iter()
+                .find(|(target, _)| target == &input_target)
+                .map(|(_, map)| map.clone())?,
+            start: cursor,
+            end: cursor,
+            has_dragged: false,
+        });
+    ui.mouse_gesture
+        .borrow_mut()
+        .replace(crate::ui::text_selection::GestureOwner::Input);
+    Some(Action::BeginMouseInputSelection {
+        target: input_target,
+        cursor,
+    })
+}
+
 pub fn map_mouse(event: MouseEvent, ui: &UiState, app: &App) -> Option<Action> {
     // Toasts own their visible cells, even above modal inputs and selection targets.
     if let Some(
@@ -78,6 +152,38 @@ pub fn map_mouse(event: MouseEvent, ui: &UiState, app: &App) -> Option<Action> {
         } else {
             None
         };
+    }
+    // The SQL cell modal overlays the editor, filters and grid. Don't let
+    // clicks or scrolling change the underlying result while typing.
+    if app.overlay.is_none()
+        && app.omni.is_none()
+        && app
+            .active_console_opt()
+            .and_then(|tab| tab.result_edit.as_ref())
+            .is_some_and(|session| session.edit.has_unfinished_cell_edit())
+    {
+        use crate::ui::text_selection::{GestureOwner, InputSelectionTarget};
+        match event.kind {
+            MouseEventKind::Down(MouseButton::Left) => {
+                if let Some((
+                    target @ (InputSelectionTarget::RelationText { .. }
+                    | InputSelectionTarget::RelationTemporal { .. }
+                    | InputSelectionTarget::RelationJson { .. }),
+                    cursor,
+                )) = ui.input_selection_target_at(event.column, event.row)
+                {
+                    ui.cancel_mouse_gesture();
+                    return begin_input_selection(ui, target, cursor);
+                }
+                if let Some(HitTarget::Shortcut(keys)) = ui.target_at(event.column, event.row) {
+                    return crate::input::keymap::map_shortcut(keys, app);
+                }
+                return None;
+            }
+            MouseEventKind::Drag(MouseButton::Left) | MouseEventKind::Up(MouseButton::Left)
+                if *ui.mouse_gesture.borrow() == Some(GestureOwner::Input) => {}
+            _ => return None,
+        }
     }
     if app.omni.is_none()
         && matches!(
@@ -184,6 +290,8 @@ pub fn map_mouse(event: MouseEvent, ui: &UiState, app: &App) -> Option<Action> {
             }
             if app.overlay.is_some()
                 && !matches!(app.overlay, Some(Overlay::RelationTransactionConfirm(_)))
+                && !matches!(&app.overlay, Some(Overlay::TextDetail(view))
+                    if ui.editor_scrollbar_drag.borrow().is_some_and(|drag| drag.session_id == view.session_id))
             {
                 ui.relation_resize.borrow_mut().take();
                 ui.grid_scrollbar_drag.borrow_mut().take();
@@ -482,23 +590,27 @@ pub fn map_mouse(event: MouseEvent, ui: &UiState, app: &App) -> Option<Action> {
                     _ => None,
                 }
             {
-                if source != crate::ui::text_selection::TextGestureSource::TransactionReview
-                    && let Some(target) = ui.target_at(event.column, event.row).cloned()
+                if source == crate::ui::text_selection::TextGestureSource::TextDetail {
+                    match ui.target_at(event.column, event.row) {
+                        Some(HitTarget::TextDetailCopyAll) => {
+                            return Some(Action::CopyTextDetailAll { session_id });
+                        }
+                        Some(HitTarget::TextDetailClose) => return Some(Action::CloseTextDetail),
+                        Some(
+                            target @ (HitTarget::EditorScrollbarPage { session_id: id, .. }
+                            | HitTarget::EditorScrollbarThumb { session_id: id, .. }),
+                        ) if *id == session_id => {
+                            return editor_scrollbar_action(target.clone(), event, ui);
+                        }
+                        _ => {}
+                    }
+                } else if source == crate::ui::text_selection::TextGestureSource::SqlHistory
+                    && let Some(target) = ui.target_at(event.column, event.row)
                 {
                     return match target {
-                        HitTarget::TextDetailCopyAll
-                            if source
-                                == crate::ui::text_selection::TextGestureSource::TextDetail =>
-                        {
-                            Some(Action::CopyTextDetailAll { session_id })
+                        HitTarget::OpenTextDetail(request) => {
+                            Some(Action::OpenTextDetail(request.clone()))
                         }
-                        HitTarget::TextDetailClose
-                            if source
-                                == crate::ui::text_selection::TextGestureSource::TextDetail =>
-                        {
-                            Some(Action::CloseTextDetail)
-                        }
-                        HitTarget::OpenTextDetail(request) => Some(Action::OpenTextDetail(request)),
                         _ => None,
                     };
                 }
@@ -583,27 +695,7 @@ pub fn map_mouse(event: MouseEvent, ui: &UiState, app: &App) -> Option<Action> {
             if let Some((input_target, cursor)) =
                 ui.input_selection_target_at(event.column, event.row)
             {
-                let input_target = input_target.clone();
-                ui.input_gesture
-                    .borrow_mut()
-                    .replace(crate::ui::text_selection::InputGesture {
-                        target: input_target.clone(),
-                        hit_map: ui
-                            .input_selection_targets
-                            .iter()
-                            .find(|(target, _)| target == &input_target)
-                            .map(|(_, map)| map.clone())?,
-                        start: cursor,
-                        end: cursor,
-                        has_dragged: false,
-                    });
-                ui.mouse_gesture
-                    .borrow_mut()
-                    .replace(crate::ui::text_selection::GestureOwner::Input);
-                return Some(Action::BeginMouseInputSelection {
-                    target: input_target,
-                    cursor,
-                });
+                return begin_input_selection(ui, input_target, cursor);
             }
             if let HitTarget::ProfileField(field) = target
                 && let Some((_, cursor)) = ui.profile_input_at(event.column, event.row)
@@ -1099,45 +1191,9 @@ pub fn map_mouse(event: MouseEvent, ui: &UiState, app: &App) -> Option<Action> {
                         .offset_at(event.row, event.row.saturating_sub(thumb_start)),
                     ))
                 }
-                HitTarget::EditorScrollbarPage {
-                    session_id,
-                    rows,
-                    columns,
-                } => Some(Action::EditorScrollBy {
-                    session_id,
-                    rows,
-                    columns,
-                }),
-                HitTarget::EditorScrollbarThumb {
-                    session_id,
-                    vertical,
-                    track_start,
-                    track_length,
-                    thumb_start,
-                    thumb_length,
-                    offset,
-                    max_offset,
-                } => {
-                    *ui.editor_scrollbar_drag.borrow_mut() = Some(crate::ui::EditorScrollbarDrag {
-                        session_id,
-                        vertical,
-                        track_start,
-                        track_length,
-                        thumb_length,
-                        pointer_offset: if vertical {
-                            event.row.saturating_sub(thumb_start)
-                        } else {
-                            event.column.saturating_sub(thumb_start)
-                        },
-                        max_offset,
-                    });
-                    *ui.mouse_gesture.borrow_mut() =
-                        Some(crate::ui::text_selection::GestureOwner::GridScrollbar);
-                    Some(Action::EditorSetScrollAxis {
-                        session_id,
-                        vertical,
-                        offset,
-                    })
+                target @ (HitTarget::EditorScrollbarPage { .. }
+                | HitTarget::EditorScrollbarThumb { .. }) => {
+                    editor_scrollbar_action(target, event, ui)
                 }
                 HitTarget::ProfileField(field) => Some(Action::ProfileFocusField(field)),
                 HitTarget::ProfileDriver(kind) => Some(Action::ProfileSelectDriver(kind)),

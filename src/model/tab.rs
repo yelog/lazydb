@@ -14,8 +14,10 @@ use super::dashboard::DashboardTab;
 use super::data_query::DataQueryOptions;
 use super::data_query::DataQueryState;
 use super::pagination::{PageRequest, PageSize, ResultPagination};
+use super::query_result_edit::QueryResultEditSession;
 use super::redis_browser::RedisBrowserTab;
 use super::relation::RelationTab;
+use super::relation_edit::RelationEditSession;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum TabKind {
@@ -92,6 +94,22 @@ pub enum WorkspaceTab {
 }
 
 impl WorkspaceTab {
+    pub fn grid_edit(&self) -> Option<&RelationEditSession> {
+        match self {
+            Self::Sql(tab) => tab.result_edit.as_ref().map(|session| &session.edit),
+            Self::Relation(tab) => tab.edit.as_ref(),
+            _ => None,
+        }
+    }
+
+    pub fn grid_edit_mut(&mut self) -> Option<&mut RelationEditSession> {
+        match self {
+            Self::Sql(tab) => tab.result_edit.as_mut().map(|session| &mut session.edit),
+            Self::Relation(tab) => tab.edit.as_mut(),
+            _ => None,
+        }
+    }
+
     pub fn id(&self) -> Uuid {
         match self {
             Self::Sql(tab) => tab.id,
@@ -233,6 +251,15 @@ impl OutputEntry {
     }
 }
 
+/// A reviewed AUTO-mode write uses the grid transaction worker, independently
+/// of the console's manual transaction and its pinned connection.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum ResultWrite {
+    Updating,
+    Committing,
+    RollingBack,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct ConsoleTab {
     pub id: Uuid,
@@ -241,6 +268,8 @@ pub struct ConsoleTab {
     pub generation: u64,
     pub query_status: QueryStatus,
     pub outcome: Option<QueryOutcome>,
+    pub result_edit: Option<Box<QueryResultEditSession>>,
+    pub(crate) result_write: Option<ResultWrite>,
     pub output: Vec<OutputEntry>,
     pub result_view: ResultView,
     pub grid: DataGridState,
@@ -315,6 +344,13 @@ pub struct CompletionRequest {
 }
 
 impl ConsoleTab {
+    pub(crate) fn has_result_changes(&self) -> bool {
+        self.result_write.is_some()
+            || self.result_edit.as_ref().is_some_and(|session| {
+                session.edit.has_unfinished_cell_edit() || session.edit.has_dirty_rows()
+            })
+    }
+
     pub fn query_running(&self) -> bool {
         self.query_status == QueryStatus::Running
             || self.derived.as_ref().is_some_and(|derived| derived.running)
@@ -344,6 +380,8 @@ impl ConsoleTab {
             generation: 0,
             query_status: QueryStatus::Idle,
             outcome: None,
+            result_edit: None,
+            result_write: None,
             output: Vec::new(),
             result_view: ResultView::Data,
             grid: DataGridState::default(),

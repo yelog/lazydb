@@ -69,12 +69,16 @@ impl App {
                     self.catalog_session_can_serve_database(*catalog_identity, &target)
                 });
             if catalog_session.is_none() {
-                self.explorer.catalog_sessions.insert(profile_id, identity);
+                self.bind_catalog_session(identity);
             }
             if let Some(state) = self.explorer.normalized.profiles.get_mut(&profile_id) {
                 state.status = ExplorerConnectionStatus::Online;
             }
             let mut commands = self.activate_profile_workspace(profile_id);
+            if catalog_session.is_none() {
+                commands.extend(self.rebind_principal_list(profile_id));
+                commands.extend(self.dispatch_catalog_prefetch(identity));
+            }
             commands.extend(self.dashboard_metadata_commands(identity));
             if self.is_active_relation_tab() {
                 commands.extend(self.load_active_relation(false));
@@ -255,6 +259,14 @@ impl App {
         if tab.execution_target == target {
             return Vec::new();
         }
+        if tab.has_result_changes() {
+            self.notify_warning(
+                "Result set",
+                "Review result changes with Ctrl-S before changing the target",
+            );
+            return Vec::new();
+        }
+        tab.result_edit = None;
         tab.execution_target = target.clone();
         tab.execution_connection = None;
         tab.query_status = QueryStatus::Idle;
@@ -614,7 +626,9 @@ impl App {
                 .iter()
                 .find(|tab| tab.id() == tab_id)
                 .and_then(WorkspaceTab::as_console)
-                .is_some_and(|tab| tab.query_status != QueryStatus::Cancelled)
+                .is_some_and(|tab| {
+                    tab.query_status != QueryStatus::Cancelled && !tab.has_result_changes()
+                })
     }
 
     pub(super) fn console_query_owner_matches(

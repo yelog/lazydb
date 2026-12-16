@@ -15,7 +15,7 @@ pub(super) fn sync(app: &mut App, runtime: &mut Runtime, state: &UiState) {
     sync_ddl_viewport(app, runtime, state);
 }
 
-pub(super) fn draw_with_ddl_viewport_sync(
+pub(super) fn draw_with_editor_viewport_sync(
     app: &mut App,
     runtime: &mut Runtime,
     state: &mut UiState,
@@ -25,7 +25,10 @@ pub(super) fn draw_with_ddl_viewport_sync(
         draw(app, state)?;
         // Recording a new viewport can move the cursor's scroll window. Draw
         // again immediately so the screen and mouse targets use that window.
-        if !sync_ddl_editor_viewport(app, runtime, state) {
+        let detail_changed = state
+            .text_detail_viewport
+            .is_some_and(|(id, viewport)| app.sync_text_detail_viewport(id, viewport));
+        if !sync_ddl_editor_viewport(app, runtime, state) && !detail_changed {
             return Ok(());
         }
     }
@@ -331,7 +334,7 @@ mod ddl_viewport_sync_tests {
         );
         let mut terminal = Terminal::new(TestBackend::new(120, 40)).unwrap();
         let mut state = UiState::new();
-        draw_with_ddl_viewport_sync(&mut app, &mut runtime, &mut state, |app, state| {
+        draw_with_editor_viewport_sync(&mut app, &mut runtime, &mut state, |app, state| {
             terminal
                 .draw(|frame| ui::render_with_state(frame, app, state))
                 .unwrap();
@@ -348,7 +351,7 @@ mod ddl_viewport_sync_tests {
         for (width, height) in [(80, 20), (140, 45)] {
             terminal.backend_mut().resize(width, height);
             let mut frames = Vec::new();
-            draw_with_ddl_viewport_sync(&mut app, &mut runtime, &mut state, |app, state| {
+            draw_with_editor_viewport_sync(&mut app, &mut runtime, &mut state, |app, state| {
                 terminal
                     .draw(|frame| ui::render_with_state(frame, app, state))
                     .unwrap();
@@ -389,7 +392,7 @@ mod ddl_viewport_sync_tests {
         app.tabs.push(WorkspaceTab::Relation(tab));
         app.active_tab = app.tabs.len() - 1;
         let mut draws = 0;
-        draw_with_ddl_viewport_sync(&mut app, &mut runtime, &mut state, |app, state| {
+        draw_with_editor_viewport_sync(&mut app, &mut runtime, &mut state, |app, state| {
             terminal
                 .draw(|frame| ui::render_with_state(frame, app, state))
                 .unwrap();

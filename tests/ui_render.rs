@@ -3120,6 +3120,68 @@ fn record_view_value_detail_displays_complete_value_without_query_io() {
 }
 
 #[test]
+fn record_view_value_detail_supports_read_only_vim_and_returns_to_the_selected_field() {
+    use lazydb::{action::Command, input::keymap::Keymap};
+
+    let mut app = fixture();
+    let text = "first\nquick\nq? match\nlast line";
+    let outcome = app.active_console_mut().outcome.as_mut().unwrap();
+    outcome.result_sets[0].rows[0][1] = CellValue::Text(text.into());
+    app.focus = Focus::Results;
+    app.update(Action::OpenRecordView);
+    app.update(Action::RecordViewViewportChanged {
+        tab_id: app.active_console().id,
+        visible_fields: 1,
+    });
+    let mut keymap = Keymap::default();
+    let mut press = |app: &mut App, code| {
+        keymap
+            .map(KeyEvent::new(code, KeyModifiers::NONE), app)
+            .map(|action| app.update(action))
+            .unwrap_or_default()
+    };
+    press(&mut app, KeyCode::Char('j'));
+    let record = app.overlay.clone();
+    press(&mut app, KeyCode::Enter);
+    let Some(Overlay::TextDetail(detail)) = &app.overlay else {
+        panic!("expected a value preview");
+    };
+    let session_id = detail.session_id;
+    assert_eq!(app.editor_text(session_id).unwrap(), text);
+
+    for c in "iXGve".chars() {
+        press(&mut app, KeyCode::Char(c));
+    }
+    assert!(matches!(
+        press(&mut app, KeyCode::Char('y')).as_slice(),
+        [Command::WriteClipboard(payload)] if payload.text == "last"
+    ));
+    for c in "gg/q?".chars() {
+        press(&mut app, KeyCode::Char(c));
+    }
+    press(&mut app, KeyCode::Enter);
+    press(&mut app, KeyCode::Char('v'));
+    press(&mut app, KeyCode::Char('l'));
+    assert!(matches!(
+        press(&mut app, KeyCode::Char('y')).as_slice(),
+        [Command::WriteClipboard(payload)] if payload.text == "q?"
+    ));
+
+    for c in ['/', 'V'] {
+        press(&mut app, KeyCode::Char(c));
+        press(&mut app, KeyCode::Esc);
+        assert!(matches!(app.overlay, Some(Overlay::TextDetail(_))));
+    }
+    assert_eq!(app.editor_text(session_id).unwrap(), text);
+    press(&mut app, KeyCode::Esc);
+    assert_eq!(app.overlay, record);
+    assert!(app.editor_text(session_id).is_err());
+    press(&mut app, KeyCode::Enter);
+    press(&mut app, KeyCode::Char('q'));
+    assert_eq!(app.overlay, record);
+}
+
+#[test]
 fn grid_value_detail_uses_complete_value_without_query_io() {
     let mut app = fixture();
     let long_value = "grid-value-".repeat(20);
@@ -3196,7 +3258,8 @@ fn explorer_search_renders_inline_empty_and_loading_states_at_compact_size() {
     app.update(Action::ExplorerSearchInsert('u'));
     let loading = render(&app, 80, 24);
     assert!(loading.contains("/ u"));
-    assert!(loading.contains("No objects match \"u\""));
+    assert!(loading.contains("Indexing catalog..."));
+    assert!(!loading.contains("No objects match"));
 }
 
 #[test]
@@ -3205,9 +3268,18 @@ fn frontend_search_shows_no_match_state_without_server_loading() {
     app.focus = Focus::Explorer;
     app.update(Action::ExplorerSearchOpen);
     assert!(app.update(Action::ExplorerSearchInsert('u')).is_empty());
+    assert!(render(&app, 100, 24).contains("Indexing catalog..."));
+
+    // Finish the initial catalog request without editing the search query again.
+    let id = app.profiles[0].id;
+    let request =
+        &app.explorer.normalized.profiles[&id].pending_requests[&ExplorerOwnerId::Profile(id)];
+    let page = CatalogPage::new(request, vec![], CatalogCount::Exact(0), None).unwrap();
+    app.update(Action::CatalogPageLoaded(page));
 
     let output = render(&app, 100, 24);
     assert!(output.contains("No objects match \"u\""));
+    assert!(!output.contains("Indexing catalog..."));
 }
 
 #[test]
@@ -4891,6 +4963,111 @@ fn explorer_width_is_adaptive_and_clamped_in_split_layouts() {
 }
 
 #[test]
+fn explorer_scrolling_keeps_wide_comments_out_of_the_scrollbar() {
+    let mut app = ready_relation_ddl_fixture();
+    app.focus = Focus::Explorer;
+    let id = app.profiles[0].id;
+    let catalog = &mut app
+        .explorer
+        .normalized
+        .profiles
+        .get_mut(&id)
+        .unwrap()
+        .catalog;
+    for i in 0..36 {
+        let name = format!("db{i:02}");
+        // Alternate which half of a wide character would land on the last column.
+        let comment = match i % 3 {
+            0 => "界".repeat(20),
+            1 => format!("a{}", "界".repeat(20)),
+            _ => "short".to_owned(),
+        };
+        let entry = CatalogEntry::database(
+            CatalogId::new(id, CatalogKind::Database, [name.as_str()]),
+            QualifiedName {
+                database: Some(name.clone()),
+                schema: None,
+                object: name,
+            },
+            "database",
+            OptionalMetadata::Supported(Some(comment)),
+            true,
+        )
+        .unwrap();
+        catalog.insert(entry).unwrap();
+    }
+    app.explorer
+        .normalized
+        .expanded
+        .insert(ExplorerNodeId::Profile(id));
+    app.explorer.rebuild_projection(id);
+
+    let (full, state) = render_buffer_with_icons(&app, 120, 50, IconSet::default());
+    let (_, y) = find_text_cell(&full, "db00").unwrap();
+    let x = state.pane_layout.explorer_width.unwrap() - 2;
+    assert_eq!(full[(x - 1, y)].symbol(), "界");
+    assert!(matches!(
+        state.target_at(x, y),
+        Some(HitTarget::ExplorerRow(_))
+    ));
+
+    for actions in [
+        vec![],
+        vec![Action::ExplorerFindOpen, Action::ExplorerFindInsert('d')],
+        vec![
+            Action::ExplorerSearchOpen,
+            Action::ExplorerSearchInsert('d'),
+        ],
+    ] {
+        for action in actions {
+            app.update(action);
+        }
+        let mut terminal = Terminal::new(TestBackend::new(120, 24)).unwrap();
+        let mut state = UiState::new();
+        for offset in [0, 3, 4, 5, 0] {
+            app.update(Action::ExplorerSetScrollOffset(offset));
+            terminal
+                .draw(|frame| ui::render_with_state(frame, &app, &mut state))
+                .unwrap();
+            app.update(Action::ExplorerViewportChanged(
+                state.explorer_viewport_rows.unwrap(),
+            ));
+            let (start, len) = state
+                .hit_regions
+                .iter()
+                .find_map(|region| match region.target {
+                    HitTarget::ExplorerScrollbarThumb {
+                        track_start,
+                        track_length,
+                        ..
+                    } => Some((track_start, track_length)),
+                    _ => None,
+                })
+                .expect("scrollable Explorer");
+            // The frame can contain a rail symbol that the terminal diff skipped.
+            let screen = terminal.backend().buffer();
+            for y in start..start + len {
+                assert!(
+                    matches!(screen[(x, y)].symbol(), "│" | "┃"),
+                    "offset {offset}, row {y}"
+                );
+                assert_eq!(screen[(x + 1, y)].symbol(), "│");
+            }
+            assert!(
+                state
+                    .hit_regions
+                    .iter()
+                    .filter(|region| matches!(
+                        region.target,
+                        HitTarget::ExplorerRow(_) | HitTarget::ExplorerToggle(_)
+                    ))
+                    .all(|region| region.area.right() <= x)
+            );
+        }
+    }
+}
+
+#[test]
 fn explorer_hostile_metadata_is_sanitized_and_name_type_stay_first() {
     let profile = import_connection_url("sqlite::memory:", Some("safe\x1b[31m-name"))
         .unwrap()
@@ -5066,6 +5243,169 @@ fn relation_footer_does_not_overlap_data_or_pagination_targets() {
             );
         }
     }
+}
+
+#[test]
+fn sql_result_edit_uses_the_cell_modal_and_only_exposes_update_shortcuts() {
+    use lazydb::{
+        db::{
+            mutation::MetadataFingerprint,
+            query::{QueryEditColumn, QueryEditMetadata, QueryEditTable},
+        },
+        input::keymap::{Keymap, map_paste},
+        ui::text_selection::InputSelectionTarget,
+    };
+    let profile = import_connection_url("postgres://localhost/app", None)
+        .unwrap()
+        .profile;
+    let profile_id = profile.id;
+    let mut app = App::new(vec![profile]);
+    app.update(Action::NewConsole);
+    app.update(Action::RequestConnect(profile_id));
+    app.update(Action::ConnectionSucceeded {
+        profile_id,
+        generation: app.connection.pending_generation.unwrap(),
+        server: ServerInfo {
+            kind: DatabaseKind::Postgres,
+            version: "16".into(),
+            database: "app".into(),
+            current_user: None,
+        },
+        mutation_capabilities: Default::default(),
+    });
+    app.update(Action::ReplaceEditor(
+        "SELECT id, name AS label FROM users".into(),
+    ));
+    app.update(Action::RunActiveSql);
+    let mut stats = QueryStats::new(Duration::ZERO, Duration::ZERO, 1);
+    stats.edit = Some(Box::new(QueryEditMetadata {
+        tables: vec![QueryEditTable {
+            relation: CatalogId::new(
+                profile_id,
+                CatalogKind::Table,
+                ["app", "public", "users", "42"],
+            ),
+            metadata: MetadataFingerprint {
+                relation: "users".into(),
+                columns: vec![
+                    ("id".into(), "integer".into(), false),
+                    ("name".into(), "text".into(), true),
+                ],
+                primary_key: vec!["id".into()],
+            },
+            key_columns: vec![0],
+        }],
+        columns: vec![
+            Some(QueryEditColumn {
+                table: 0,
+                column: 0,
+                editable: false,
+            }),
+            Some(QueryEditColumn {
+                table: 0,
+                column: 1,
+                editable: true,
+            }),
+        ],
+    }));
+    app.update(Action::QueryFinished {
+        tab_id: app.active_console().id,
+        generation: app.active_console().generation,
+        connection: app.connection.active_identity().unwrap(),
+        outcome: QueryOutcome {
+            result_sets: vec![ResultSet {
+                columns: vec![
+                    ColumnMeta {
+                        name: "id".into(),
+                        type_name: "INT4".into(),
+                    },
+                    ColumnMeta {
+                        name: "label".into(),
+                        type_name: "TEXT".into(),
+                    },
+                ],
+                rows: vec![vec![CellValue::Integer(42), CellValue::Text("Ada".into())]],
+                affected_rows: 0,
+            }],
+            stats,
+        },
+    });
+    app.focus = Focus::Results;
+    let mut keys = Keymap::default();
+    let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+    let ctrl = |ch| KeyEvent::new(KeyCode::Char(ch), KeyModifiers::CONTROL);
+    assert_eq!(keys.map(key(KeyCode::Backspace), &app), None);
+    app.active_console_mut().grid.selected_column = 1;
+    let ready = render(&app, 140, 34);
+    assert!(ready.contains("EDITABLE 1/2"), "{ready}");
+    assert!(ready.contains("edit selected cell"), "{ready}");
+    assert_eq!(
+        keys.map(key(KeyCode::Backspace), &app),
+        Some(Action::RelationClearCell)
+    );
+    for ch in ['a', 'd', 'd', 'V', 'p'] {
+        assert_eq!(keys.map(key(KeyCode::Char(ch)), &app), None);
+    }
+    assert!(map_paste("not a new row".into(), &app).is_empty());
+    let edit = keys.map(key(KeyCode::Char('e')), &app).unwrap();
+    assert_eq!(edit, Action::RelationEditCell);
+    assert!(app.update(edit).is_empty());
+    let (modal, state) = render_with_state(&app, 140, 34);
+    for expected in [
+        "EDIT · label",
+        "public.users",
+        "Column  name",
+        "Enter apply",
+    ] {
+        assert!(modal.contains(expected), "{expected}: {modal}");
+    }
+    assert!(!modal.contains("Alt-D DEFAULT"));
+    let input = state
+        .input_selection_targets
+        .iter()
+        .find(|(target, _)| matches!(target, InputSelectionTarget::RelationText { column: 1, .. }))
+        .unwrap()
+        .1
+        .area;
+    let click = |column, row| MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column,
+        row,
+        modifiers: KeyModifiers::NONE,
+    };
+    assert!(map_mouse(click(3, 3), &state, &app).is_none());
+    assert!(matches!(
+        map_mouse(click(input.x, input.y), &state, &app),
+        Some(Action::BeginMouseInputSelection { .. })
+    ));
+    for action in map_paste("!".into(), &app) {
+        assert!(matches!(action, Action::RelationEditPaste(_)));
+        assert!(app.update(action).is_empty());
+    }
+    let apply = keys.map(key(KeyCode::Enter), &app).unwrap();
+    assert_eq!(apply, Action::RelationEditConfirm);
+    assert!(app.update(apply).is_empty());
+    let pending = render(&app, 140, 34);
+    assert!(
+        pending.contains("1 CHANGE") && pending.contains("Ada!"),
+        "{pending}"
+    );
+    app.update(keys.map(key(KeyCode::Char('u')), &app).unwrap());
+    assert!(!render(&app, 140, 34).contains("1 CHANGE"));
+    app.update(keys.map(ctrl('r'), &app).unwrap());
+    assert!(render(&app, 140, 34).contains("1 CHANGE"));
+    assert_eq!(
+        keys.map(key(KeyCode::Char('s')), &app),
+        Some(Action::FocusDataQueryInput(DataQueryInput::OrderBy))
+    );
+    let review = keys.map(ctrl('s'), &app).unwrap();
+    assert_eq!(review, Action::OpenTransactionControl);
+    assert!(app.update(review).is_empty());
+    let preview = render(&app, 140, 34);
+    assert!(
+        preview.contains("CONSOLE  [") && preview.contains("UPDATE"),
+        "{preview}"
+    );
 }
 
 #[test]

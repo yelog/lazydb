@@ -770,7 +770,7 @@ impl EditableRow {
     }
 
     pub fn update_cell(&mut self, column: usize, value: CellValue) -> bool {
-        self.edit_cell(column, Some(value)).is_some()
+        self.edit_cell(column, Some(Arc::new(value))).is_some()
     }
 
     pub fn restore_unprovided(&mut self, column: usize) -> bool {
@@ -778,7 +778,7 @@ impl EditableRow {
     }
 
     /// None omits a draft column. Some(Null) explicitly supplies SQL NULL.
-    fn edit_cell(&mut self, column: usize, value: Option<CellValue>) -> Option<LocalEdit> {
+    fn edit_cell(&mut self, column: usize, value: Option<Arc<CellValue>>) -> Option<LocalEdit> {
         let supplied = self.supplied_columns.contains(&column);
         if matches!(self.state, EditableRowState::Deleted)
             || (value.is_none()
@@ -789,7 +789,7 @@ impl EditableRow {
         let provide = value.is_some();
         let previous = self
             .current
-            .edit(column, value.unwrap_or(CellValue::Null))?;
+            .edit(column, value.unwrap_or_else(|| Arc::new(CellValue::Null)))?;
         let state = if matches!(
             self.state,
             EditableRowState::InsertDraft | EditableRowState::Inserted
@@ -866,6 +866,7 @@ impl EditableRow {
 /// Transaction undo/redo uses separate, server-confirmed mutation requests.
 #[derive(Clone, Debug, PartialEq)]
 enum LocalEdit {
+    LinkedCells(Vec<LocalEdit>),
     Cell {
         id: EditableRowId,
         column: usize,
@@ -886,6 +887,14 @@ enum RowEdit {
 impl LocalEdit {
     fn swap(&mut self, rows: &mut Vec<EditableRow>) {
         match self {
+            Self::LinkedCells(changes) => {
+                // Aliases can appear in the same row. Each change swaps that
+                // row's dirty-column set, so replay them in reverse order.
+                changes.reverse();
+                for change in changes {
+                    change.swap(rows);
+                }
+            }
             Self::Cell {
                 id,
                 column,
@@ -1023,6 +1032,35 @@ impl RelationEditSession {
         self.edit_cell(row, column, Some(value))
     }
 
+    /// Multiple result positions may display the same underlying cell.
+    pub(super) fn update_linked_cells(
+        &mut self,
+        cells: &[(usize, usize)],
+        value: CellValue,
+    ) -> bool {
+        if let [(row, column)] = cells {
+            return self.update_cell(*row, *column, value);
+        }
+        if cells.is_empty() {
+            return false;
+        }
+        let value = Arc::new(value);
+        let mut changes = Vec::with_capacity(cells.len());
+        for &(row, column) in cells {
+            let Some(change) = self
+                .rows
+                .get_mut(row)
+                .and_then(|row| row.edit_cell(column, Some(Arc::clone(&value))))
+            else {
+                LocalEdit::LinkedCells(changes).swap(&mut self.rows);
+                return false;
+            };
+            changes.push(change);
+        }
+        self.record_change(LocalEdit::LinkedCells(changes));
+        true
+    }
+
     pub fn restore_unprovided(&mut self, row: usize, column: usize) -> bool {
         self.edit_cell(row, column, None)
     }
@@ -1031,7 +1069,7 @@ impl RelationEditSession {
         let Some(change) = self
             .rows
             .get_mut(row)
-            .and_then(|row| row.edit_cell(column, value))
+            .and_then(|row| row.edit_cell(column, value.map(Arc::new)))
         else {
             return false;
         };

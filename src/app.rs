@@ -9,6 +9,7 @@ mod explorer;
 mod leave;
 mod persistence;
 mod query_preview;
+mod query_result_edit;
 mod relation_edit;
 mod relations;
 mod transactions;
@@ -339,7 +340,8 @@ pub struct App {
     pub(crate) key_bindings: crate::config::KeyBindings,
     pending_identity_refreshes: HashMap<u64, IdentityRefresh>,
     pending_parent_recoveries: HashMap<CatalogTarget, crate::db::catalog::CatalogId>,
-    catalog_sync_pending: bool,
+    pub(crate) catalog_cache: crate::catalog_cache::CatalogCache,
+    catalog_sync_pending: Option<ConnectionIdentity>,
     redis_preview_schedulers: HashMap<
         Uuid,
         crate::db::redis::preview_scheduler::PreviewScheduler<crate::db::redis::types::RedisKeyId>,
@@ -1166,7 +1168,8 @@ impl App {
                 .expect("embedded default keybindings must be valid"),
             pending_identity_refreshes: HashMap::new(),
             pending_parent_recoveries: HashMap::new(),
-            catalog_sync_pending: false,
+            catalog_cache: Default::default(),
+            catalog_sync_pending: None,
             redis_preview_schedulers: HashMap::new(),
             redis_initial_scan_requests: HashMap::new(),
         }
@@ -1724,6 +1727,9 @@ impl App {
     }
 
     fn active_read_only_session_id(&self) -> Option<Uuid> {
+        if let Some(Overlay::TextDetail(view)) = &self.overlay {
+            return Some(view.session_id);
+        }
         match self.tabs.get(self.active_tab) {
             Some(WorkspaceTab::RedisBrowser(tab))
                 if self.focus == Focus::Results
@@ -1772,6 +1778,10 @@ impl App {
 
     pub(crate) fn editor_prompt_active(&self, session_id: Uuid) -> bool {
         self.editor.prompt_active(session_id)
+    }
+
+    pub(crate) fn editor_has_pending_interaction(&self, session_id: Uuid) -> bool {
+        self.editor.has_pending_interaction(session_id)
     }
 
     pub(crate) fn active_redis_preview_prompt_active(&self) -> bool {
@@ -2082,37 +2092,42 @@ impl App {
             .cloned()
             .collect::<Vec<crate::db::catalog::CatalogEntry>>();
         let namespace = context.default_namespace();
-        let coverage = profile
-            .load_states
-            .iter()
-            .filter_map(|(owner, state)| {
-                let ExplorerOwnerId::Group { parent, group } = owner else {
-                    return None;
-                };
-                if parent.native_path.as_slice()
-                    != [
-                        self.target_catalog_database(target),
-                        target.schema.as_deref().unwrap_or_default(),
-                    ]
-                {
-                    return None;
-                }
-                if !group.contains_kind(crate::db::catalog::CatalogKind::Table)
-                    && !group.contains_kind(crate::db::catalog::CatalogKind::View)
-                    && !group.contains_kind(crate::db::catalog::CatalogKind::MaterializedView)
-                {
-                    return None;
-                }
-                let coverage = match state {
-                    ExplorerLoadState::Loaded { next_cursor: None } => CatalogCoverage::Complete,
-                    ExplorerLoadState::Loading { .. } => CatalogCoverage::Loading,
-                    ExplorerLoadState::Failed { .. }
-                    | ExplorerLoadState::PermissionDenied { .. } => CatalogCoverage::Failed,
+        use crate::db::catalog::{CatalogId, ObjectGroup};
+        let parent = CatalogId::new(
+            target.profile_id,
+            CatalogKind::Schema,
+            [
+                self.target_catalog_database(target),
+                target.schema.as_deref().unwrap_or_default(),
+            ],
+        );
+        // A table page may arrive before view counts. Unknown placeholders
+        // cannot prove that a relation is missing. A verified empty group can.
+        let coverage = [
+            ObjectGroup::Tables,
+            ObjectGroup::Views,
+            ObjectGroup::MaterializedViews,
+        ]
+        .into_iter()
+        .filter_map(|group| {
+            let owner = ExplorerOwnerId::Group {
+                parent: parent.clone(),
+                group,
+            };
+            let coverage = match profile.load_states.get(&owner) {
+                Some(ExplorerLoadState::Loaded { next_cursor: None }) => CatalogCoverage::Complete,
+                Some(ExplorerLoadState::Loading { .. }) => CatalogCoverage::Loading,
+                Some(
+                    ExplorerLoadState::Failed { .. } | ExplorerLoadState::PermissionDenied { .. },
+                ) => CatalogCoverage::Failed,
+                None => match profile.catalog.group_state(&parent, group)?.count {
+                    CatalogCount::Exact(0) => CatalogCoverage::Complete,
                     _ => CatalogCoverage::NotLoaded,
-                };
-                Some((namespace.clone(), coverage))
-            })
-            .collect::<Vec<_>>();
+                },
+                _ => CatalogCoverage::NotLoaded,
+            };
+            Some((namespace.clone(), coverage))
+        });
         let column_coverage = entries
             .iter()
             .filter(|entry| entry.kind.is_relation())
@@ -2246,17 +2261,33 @@ impl App {
         self.editor.viewport(tab.editor_id)
     }
 
+    pub(crate) fn editor_line_count(&self, session_id: Uuid) -> Result<usize, EditorError> {
+        self.editor.line_count(session_id)
+    }
+
     pub(crate) fn text_detail_snapshot(
         &self,
         session_id: Uuid,
         viewport: EditorViewport,
     ) -> Result<EditorRenderSnapshot, EditorError> {
-        self.editor.render_snapshot_with_dialect_and_ranges(
-            session_id,
-            viewport,
-            self.sql_dialect(),
-            &[],
-        )
+        self.editor.render_plain_snapshot(session_id, viewport)
+    }
+
+    pub(crate) fn sync_text_detail_viewport(
+        &mut self,
+        session_id: Uuid,
+        viewport: EditorViewport,
+    ) -> bool {
+        matches!(&self.overlay, Some(Overlay::TextDetail(view)) if view.session_id == session_id)
+            && self
+                .editor
+                .viewport(session_id)
+                .is_ok_and(|current| current != viewport)
+            && self.editor.set_viewport(session_id, viewport).is_ok()
+    }
+
+    fn text_detail_source_current(&self, id: Uuid, revision: u64) -> bool {
+        (id.is_nil() && revision == 0) || self.editor.revision(id).ok() == Some(revision)
     }
 
     pub(crate) fn sql_history_editor_snapshot(
@@ -2372,10 +2403,6 @@ impl App {
             Id::RelationOrderBy => {
                 self.focus_data_query_input(crate::model::data_query::DataQueryInput::OrderBy);
                 return Vec::new();
-            }
-            Id::RelationApplyInputs => {
-                self.finish_active_data_query_edit_group();
-                return self.submit_data_query();
             }
             _ => {}
         }
@@ -2583,7 +2610,7 @@ impl App {
             Id::ResultsAlignBottom => vec![Action::GridAlignSelectedRow(
                 crate::model::tab::GridRowAlignment::Bottom,
             )],
-            Id::ResultsOpenRecordView => vec![Action::OpenRecordView],
+            Id::ResultsOpenRecordView | Id::RelationOpenRecordView => vec![Action::OpenRecordView],
             Id::ResultsCopyCell | Id::RelationCopyCell => vec![Action::CopyGridCell],
             Id::ResultsCopyRow => vec![Action::CopyGridRow {
                 include_headers: false,
@@ -4169,6 +4196,7 @@ impl App {
                         .into_iter()
                         .flat_map(|tab_id| self.close_tab(tab_id))
                         .collect::<Vec<_>>();
+                    commands.extend(self.refresh_catalog_permissions(plan.request.connection));
                     commands
                         .extend(self.request_principals(plan.request.connection.profile_id, true));
                     return commands;
@@ -4206,6 +4234,7 @@ impl App {
                 vec![Command::ExecutePrincipalMutation(plan)]
             }
             Action::PrincipalMutationSucceeded { plan } => {
+                let mut commands = self.refresh_catalog_permissions(plan.connection);
                 self.notify_success("Principal", "Permission change applied");
                 let Some(index) = self.tabs.iter().position(|tab| {
                     matches!(
@@ -4215,9 +4244,9 @@ impl App {
                                 && tab.entry.id.profile_id == plan.connection.profile_id
                     )
                 }) else {
-                    return Vec::new();
+                    return commands;
                 };
-                let mut commands = self.load_principal_ddl(index, true);
+                commands.extend(self.load_principal_ddl(index, true));
                 commands.extend(self.load_principal_details(index, true));
                 commands
             }
@@ -4722,12 +4751,7 @@ impl App {
                         if let Some(input) =
                             self.tabs
                                 .get_mut(self.active_tab)
-                                .and_then(|tab| match tab {
-                                    WorkspaceTab::Relation(tab) if tab.id == tab_id => {
-                                        tab.edit.as_mut()
-                                    }
-                                    _ => None,
-                                })
+                                .filter(|tab| tab.id() == tab_id).and_then(WorkspaceTab::grid_edit_mut)
                                 .and_then(|edit| {
                                     match &mut edit.mode {
                                 RelationGridMode::EditCell(state)
@@ -4765,12 +4789,8 @@ impl App {
                         if let Some(input) = self
                             .tabs
                             .get_mut(self.active_tab)
-                            .and_then(|tab| match tab {
-                                WorkspaceTab::Relation(tab) if tab.id == tab_id => {
-                                    tab.edit.as_mut()
-                                }
-                                _ => None,
-                            })
+                            .filter(|tab| tab.id() == tab_id)
+                            .and_then(WorkspaceTab::grid_edit_mut)
                             .and_then(|edit| match &mut edit.mode {
                                 RelationGridMode::EditCell(state)
                                     if edit.rows.get(state.row).is_some_and(|row| {
@@ -4889,12 +4909,7 @@ impl App {
                         if let Some(input) =
                             self.tabs
                                 .get_mut(self.active_tab)
-                                .and_then(|tab| match tab {
-                                    WorkspaceTab::Relation(tab) if tab.id == tab_id => {
-                                        tab.edit.as_mut()
-                                    }
-                                    _ => None,
-                                })
+                                .filter(|tab| tab.id() == tab_id).and_then(WorkspaceTab::grid_edit_mut)
                                 .and_then(|edit| {
                                     match &mut edit.mode {
                                 RelationGridMode::EditCell(state)
@@ -4932,12 +4947,8 @@ impl App {
                         if let Some(input) = self
                             .tabs
                             .get_mut(self.active_tab)
-                            .and_then(|tab| match tab {
-                                WorkspaceTab::Relation(tab) if tab.id == tab_id => {
-                                    tab.edit.as_mut()
-                                }
-                                _ => None,
-                            })
+                            .filter(|tab| tab.id() == tab_id)
+                            .and_then(WorkspaceTab::grid_edit_mut)
                             .and_then(|edit| match &mut edit.mode {
                                 RelationGridMode::EditCell(state)
                                     if edit.rows.get(state.row).is_some_and(|row| {
@@ -5130,12 +5141,8 @@ impl App {
                         let text = self
                             .tabs
                             .get(self.active_tab)
-                            .and_then(|tab| match tab {
-                                WorkspaceTab::Relation(tab) if tab.id == tab_id => {
-                                    tab.edit.as_ref()
-                                }
-                                _ => None,
-                            })
+                            .filter(|tab| tab.id() == tab_id)
+                            .and_then(WorkspaceTab::grid_edit)
                             .and_then(|edit| match &edit.mode {
                                 RelationGridMode::EditCell(state)
                                     if edit.rows.get(state.row).is_some_and(|row| {
@@ -5186,12 +5193,8 @@ impl App {
                         let text = self
                             .tabs
                             .get(self.active_tab)
-                            .and_then(|tab| match tab {
-                                WorkspaceTab::Relation(tab) if tab.id == tab_id => {
-                                    tab.edit.as_ref()
-                                }
-                                _ => None,
-                            })
+                            .filter(|tab| tab.id() == tab_id)
+                            .and_then(WorkspaceTab::grid_edit)
                             .and_then(|edit| match &edit.mode {
                                 RelationGridMode::EditCell(state)
                                     if edit.rows.get(state.row).is_some_and(|row| {
@@ -6109,6 +6112,9 @@ impl App {
                     return Vec::new();
                 };
                 let id = tab.id;
+                if self.guard_result_changes(id) {
+                    return Vec::new();
+                }
                 if self.transaction_needs_exit(id) {
                     return self.defer_intent(
                         DeferredIntent::DeleteConsole {
@@ -6208,6 +6214,9 @@ impl App {
                     return Vec::new();
                 };
                 if !self.sql_editors.iter().any(|record| record.id == id) {
+                    return Vec::new();
+                }
+                if self.guard_result_changes(id) {
                     return Vec::new();
                 }
                 if self.transaction_needs_exit(id) {
@@ -7177,9 +7186,8 @@ impl App {
                 Vec::new()
             }
             Action::OpenTextDetail(request) => {
-                if !(request.source_session_id == Uuid::nil() && request.source_revision == 0)
-                    && self.editor.revision(request.source_session_id).ok()
-                        != Some(request.source_revision)
+                if !self
+                    .text_detail_source_current(request.source_session_id, request.source_revision)
                 {
                     return Vec::new();
                 }
@@ -7197,6 +7205,14 @@ impl App {
                         return_overlay: request.return_overlay,
                     },
                 ));
+                Vec::new()
+            }
+            Action::TextDetailPromptPaste { session_id, text } => {
+                if matches!(&self.overlay, Some(Overlay::TextDetail(view)) if view.session_id == session_id)
+                    && self.editor.prompt_active(session_id)
+                {
+                    let _ = self.editor.paste(session_id, &text);
+                }
                 Vec::new()
             }
             Action::ViewGridCell => {
@@ -7227,9 +7243,10 @@ impl App {
                         return Vec::new();
                     };
                     if view.session_id != session_id
-                        || (!(view.source_session_id == Uuid::nil() && view.source_revision == 0)
-                            && self.editor.revision(view.source_session_id).ok()
-                                != Some(view.source_revision))
+                        || !self.text_detail_source_current(
+                            view.source_session_id,
+                            view.source_revision,
+                        )
                         || self.editor.revision(session_id).ok() != Some(revision)
                     {
                         return Vec::new();
@@ -7297,9 +7314,8 @@ impl App {
                     return Vec::new();
                 };
                 if view.session_id != session_id
-                    || (!(view.source_session_id == Uuid::nil() && view.source_revision == 0)
-                        && self.editor.revision(view.source_session_id).ok()
-                            != Some(view.source_revision))
+                    || !self
+                        .text_detail_source_current(view.source_session_id, view.source_revision)
                 {
                     return Vec::new();
                 }
@@ -9824,6 +9840,8 @@ impl App {
                 Vec::new()
             }
             Action::CatalogMutationSucceeded { plan, .. } => {
+                self.catalog_cache
+                    .invalidate(plan.request.connection.profile_id);
                 let valid = self.catalog_editor.as_ref().is_some_and(|editor| {
                     editor.plan.as_ref() == Some(&plan)
                         && editor.operation
@@ -10228,6 +10246,8 @@ impl App {
                 Vec::new()
             }
             Action::CatalogDropSucceeded { plan, .. } => {
+                self.catalog_cache
+                    .invalidate(plan.request.connection.profile_id);
                 let Some(Overlay::CatalogDropConfirm { plan: expected, .. }) =
                     self.overlay.as_ref()
                 else {
@@ -10954,10 +10974,9 @@ impl App {
                 self.sessions.retire_identity(connection);
                 let pending_matches = self.connection.pending_identity() == Some(connection);
                 let active_matches = self.connection.active_identity() == Some(connection);
-                let newer_same_profile_session = self.sessions.iter().any(|session| {
+                let other_session = self.sessions.iter().any(|session| {
                     session.identity.profile_id == connection.profile_id
                         && session.status == crate::model::session::SessionStatus::Connected
-                        && session.identity.generation > connection.generation
                 });
                 if !pending_matches && !active_matches && !session_was_registered {
                     return Vec::new();
@@ -10972,7 +10991,8 @@ impl App {
                     self.pending_editor_target_switch = None;
                     self.connect_started_at = None;
                 }
-                if active_matches && !newer_same_profile_session {
+                let mut resumed = self.retire_catalog_session(connection);
+                if active_matches && !other_session {
                     let profile_id = connection.profile_id;
                     self.connection.profile_id = None;
                     self.connection.generation = 0;
@@ -10983,27 +11003,7 @@ impl App {
                     self.clear_active_catalog(profile_id);
                     self.select_nearest_profile(profile_id);
                 }
-                if !active_matches
-                    && self.explorer.catalog_sessions.get(&connection.profile_id)
-                        == Some(&connection)
-                {
-                    self.explorer
-                        .catalog_sessions
-                        .remove(&connection.profile_id);
-                    self.clear_profile_catalog(
-                        connection.profile_id,
-                        if self
-                            .sessions
-                            .identities_for_profile(connection.profile_id)
-                            .is_empty()
-                        {
-                            ExplorerConnectionStatus::Offline
-                        } else {
-                            ExplorerConnectionStatus::Online
-                        },
-                    );
-                }
-                if active_matches && newer_same_profile_session {
+                if active_matches && other_session {
                     if let Some(session) = self.sessions.iter().find(|session| {
                         session.identity.profile_id == connection.profile_id
                             && session.status == crate::model::session::SessionStatus::Connected
@@ -11024,10 +11024,9 @@ impl App {
                     ConnectionStatus::Disconnected
                 };
                 if active_matches {
-                    vec![self.persist_workspace_command()]
-                } else {
-                    Vec::new()
+                    resumed.push(self.persist_workspace_command());
                 }
+                resumed
             }
             Action::EditorKey(key) => {
                 let id = self.active_console_opt().map(|tab| tab.id).or_else(|| {
@@ -11079,6 +11078,11 @@ impl App {
                 self.apply_editor_effects(CompletionAfterEdit::Schedule)
             }
             Action::ReadOnlyEditorKey { session_id, event } => {
+                if let Some(Overlay::TextDetail(view)) = &self.overlay
+                    && view.session_id != session_id
+                {
+                    return Vec::new();
+                }
                 if self.review_preview_session_id().is_some()
                     && self.review_preview_session_id() != Some(session_id)
                 {
@@ -11152,6 +11156,12 @@ impl App {
                 Vec::new()
             }
             Action::CopyEditorYank(text) => {
+                if let Some(Overlay::TextDetail(view)) = &self.overlay
+                    && !self
+                        .text_detail_source_current(view.source_session_id, view.source_revision)
+                {
+                    return Vec::new();
+                }
                 let description = if self.active_read_only_session_id().is_some() {
                     format!("Preview selection: {} chars", text.chars().count())
                 } else {
@@ -11174,6 +11184,13 @@ impl App {
                 position,
                 revision,
             } => {
+                if let Some(Overlay::TextDetail(view)) = &self.overlay {
+                    if view.session_id == session_id && view.revision == revision {
+                        let _ = self.editor.reset_interaction(session_id);
+                        let _ = self.editor.set_mouse_cursor(session_id, position);
+                    }
+                    return Vec::new();
+                }
                 let previous_focus = self.focus;
                 if matches!(
                     self.editor.mode(session_id),
@@ -11526,14 +11543,7 @@ impl App {
             }
             Action::CancelTransactionExit => {
                 if matches!(self.overlay, Some(Overlay::RelationTransactionConfirm(_))) {
-                    let prompt = match self.overlay.take() {
-                        Some(Overlay::RelationTransactionConfirm(review)) => review.prompt,
-                        _ => None,
-                    };
-                    if let Some(prompt) = prompt {
-                        self.cancel_deferred(prompt.intent);
-                    }
-                    return Vec::new();
+                    return self.resolve_relation_review(TransactionExitChoice::Cancel);
                 }
                 self.resolve_transaction_exit(TransactionExitChoice::Cancel)
             }
@@ -12215,8 +12225,10 @@ impl App {
                 })
             }
             Action::RefreshCatalog => {
-                if let Some(ExplorerNodeId::PrincipalGroup { profile_id }) =
-                    self.explorer.selected_id().cloned()
+                if let Some(
+                    ExplorerNodeId::PrincipalGroup { profile_id }
+                    | ExplorerNodeId::PrincipalNotice { profile_id },
+                ) = self.explorer.selected_id().cloned()
                 {
                     return self.request_principals(profile_id, true);
                 }
@@ -12462,9 +12474,6 @@ impl App {
                 if expected != Some(page.connection) {
                     return Vec::new();
                 }
-                profile.principals_pending = None;
-                profile.principals_error = None;
-                profile.principals_unsupported = None;
                 profile.set_principals(page);
                 self.reconcile_principal_selection(profile_id);
                 Vec::new()
@@ -12722,6 +12731,9 @@ impl App {
                 self.submit_data_query()
             }
             Action::CycleDataColumnSort(column) => {
+                if self.guard_active_result_changes() {
+                    return Vec::new();
+                }
                 let Some((order_by, columns, dialect)) =
                     self.tabs.get(self.active_tab).and_then(|tab| match tab {
                         WorkspaceTab::Relation(tab) if tab.view == RelationView::Data => {
@@ -13137,16 +13149,6 @@ impl App {
                     self.pending_dashboard_target = None;
                     return commands;
                 }
-                let interrupted_catalog_targets = if editor_target_switch.is_some() {
-                    self.explorer
-                        .normalized
-                        .profiles
-                        .get_mut(&profile_id)
-                        .map(|state| state.recover_pending_requests())
-                        .unwrap_or_default()
-                } else {
-                    Vec::new()
-                };
                 let Some(state) = self.explorer.normalized.profiles.get_mut(&profile_id) else {
                     return Vec::new();
                 };
@@ -13213,44 +13215,33 @@ impl App {
                     .filter(|catalog_identity| {
                         self.catalog_session_can_serve_database(*catalog_identity, &target)
                     });
-                if catalog_session.is_none() {
-                    self.explorer.catalog_sessions.insert(profile_id, identity);
-                }
-                let commands_for_catalog = if profile_kind.is_redis_compatible() {
+                let catalog_identity = catalog_session.unwrap_or(identity);
+                self.bind_catalog_session(catalog_identity);
+                let restored = catalog_session.is_none()
+                    && editor_target_switch.is_none()
+                    && self.restore_verified_catalog(identity, &profile, &target);
+                let mut commands_for_catalog = if profile_kind.is_redis_compatible()
+                    || profile_kind == DatabaseKind::MongoDb
+                {
                     Vec::new()
                 } else if editor_target_switch.is_none() {
-                    catalog_session
-                        .or_else(|| self.explorer.catalog_sessions.get(&profile_id).copied())
-                        .map(|catalog_identity| {
-                            self.start_catalog_request_for_connection(
-                                catalog_identity,
-                                CatalogTarget::Databases,
-                                None,
-                                if workspace_database_switch
-                                    && profile_kind == DatabaseKind::CockroachDb
-                                {
-                                    CatalogRequestIntent::Refresh
-                                } else {
-                                    CatalogRequestIntent::Automatic
-                                },
-                            )
-                        })
-                        .unwrap_or_default()
+                    self.start_catalog_request_for_connection(
+                        catalog_identity,
+                        CatalogTarget::Databases,
+                        None,
+                        if restored
+                            || (workspace_database_switch
+                                && profile_kind == DatabaseKind::CockroachDb)
+                        {
+                            CatalogRequestIntent::Refresh
+                        } else {
+                            CatalogRequestIntent::Automatic
+                        },
+                    )
                 } else {
-                    let mut commands = interrupted_catalog_targets
-                        .into_iter()
-                        .flat_map(|target| {
-                            self.start_catalog_request_for_connection(
-                                identity,
-                                target,
-                                None,
-                                CatalogRequestIntent::Refresh,
-                            )
-                        })
-                        .collect::<Vec<_>>();
-                    commands.extend(self.ensure_editor_target_catalog(&target));
-                    commands
+                    self.ensure_editor_target_catalog(&target)
                 };
+                commands_for_catalog.extend(self.dispatch_catalog_prefetch(catalog_identity));
                 let mut commands_for_redis = Vec::new();
                 if profile_kind.is_redis_compatible() && editor_target_switch.is_none() {
                     commands_for_redis.push(Command::DiscoverRedisDatabases {
@@ -13288,15 +13279,11 @@ impl App {
                     commands.extend(self.open_redis_object_create());
                 }
                 commands.extend(commands_for_catalog);
-                // Connection-scoped principal (user/role) refresh:
-                //  * if the `Users & Roles` group is expanded, reload its list
-                //  * rebind and reload any open principal DDL tab so late
-                //    responses from the previous connection cannot win
+                // A new editor session can reuse the existing catalog session.
+                // Only discard the principal list when its owner changes.
                 if !profile_kind.is_redis_compatible() {
-                    let group =
-                        crate::model::explorer::ExplorerNodeId::PrincipalGroup { profile_id };
-                    if self.explorer.normalized.expanded.contains(&group) {
-                        commands.extend(self.request_principals(profile_id, true));
+                    if catalog_session.is_none() {
+                        commands.extend(self.rebind_principal_list(profile_id));
                     }
                     let principal_tabs = self
                         .tabs
@@ -13479,6 +13466,7 @@ impl App {
                 {
                     return Vec::new();
                 }
+                self.catalog_cache.invalidate(profile_id);
                 if self
                     .pending_redis_browser_target
                     .as_ref()
@@ -13580,6 +13568,7 @@ impl App {
                     return Vec::new();
                 }
                 self.sessions.retire_identity(connection);
+                let resumed = self.retire_catalog_session(connection);
                 for tab in &mut self.tabs {
                     if let Some(console) = tab.as_console_mut()
                         && console.execution_connection == Some(connection)
@@ -13596,22 +13585,7 @@ impl App {
                     }
                 }
                 if self.connection.active_identity() != Some(connection) {
-                    if self.explorer.catalog_sessions.get(&connection.profile_id)
-                        == Some(&connection)
-                    {
-                        self.explorer
-                            .catalog_sessions
-                            .remove(&connection.profile_id);
-                        if let Some(replacement) = self.sessions.iter().find(|session| {
-                            session.identity.profile_id == connection.profile_id
-                                && session.status == crate::model::session::SessionStatus::Connected
-                        }) {
-                            self.explorer
-                                .catalog_sessions
-                                .insert(connection.profile_id, replacement.identity);
-                        }
-                    }
-                    return Vec::new();
+                    return resumed;
                 }
                 if let Some(replacement) = self
                     .sessions
@@ -13643,7 +13617,7 @@ impl App {
                         .catalog_sessions
                         .entry(replacement.identity.profile_id)
                         .or_insert(replacement.identity);
-                    return Vec::new();
+                    return resumed;
                 }
                 self.connection_terminal_generation = self
                     .connection_terminal_generation
@@ -13724,9 +13698,14 @@ impl App {
                 vec![self.persist_workspace_command()]
             }
             Action::CatalogPageLoaded(page) => {
+                if !self.catalog_request_is_current(&page.key) {
+                    return Vec::new();
+                }
                 let target = page.key.target.clone();
-                let profile_id = page.key.connection.profile_id;
+                let connection = page.key.connection;
+                let profile_id = connection.profile_id;
                 let mut commands = self.accept_catalog_page(page);
+                commands.extend(self.dispatch_catalog_prefetch(connection));
                 if self
                     .active_console_opt()
                     .and_then(|tab| tab.execution_target.as_ref())
@@ -13747,7 +13726,7 @@ impl App {
                 {
                     self.refresh_active_data_query_completion();
                 }
-                if self.catalog_sync_pending
+                if self.catalog_sync_pending == Some(connection)
                     && self
                         .explorer
                         .normalized
@@ -13755,7 +13734,7 @@ impl App {
                         .get(&profile_id)
                         .is_some_and(|state| state.pending_requests.is_empty())
                 {
-                    self.catalog_sync_pending = false;
+                    self.catalog_sync_pending = None;
                     self.notify_success("Catalog", "Catalog synchronized");
                 }
                 if let Some(relation) = self.pending_parent_recoveries.remove(&target) {
@@ -13783,16 +13762,19 @@ impl App {
                 category,
                 message,
             } => {
+                if !self.catalog_request_is_current(&key) {
+                    return Vec::new();
+                }
                 self.pending_parent_recoveries.remove(&key.target);
                 self.fail_catalog_page(&key, category, message);
-                if self.catalog_sync_pending {
-                    self.catalog_sync_pending = false;
+                if self.catalog_sync_pending == Some(key.connection) {
+                    self.catalog_sync_pending = None;
                     self.notify_warning(
                         "Catalog",
                         "SQL succeeded, but catalog synchronization failed; refresh to retry",
                     );
                 }
-                Vec::new()
+                self.dispatch_catalog_prefetch(key.connection)
             }
             Action::CatalogRelationResolved {
                 connection,
@@ -13836,10 +13818,18 @@ impl App {
                     kind: entry.kind,
                     title: entry.qualified_name.object.clone(),
                 };
-                let _ = self.explorer.replace_catalog_entry(&relation, entry);
-                self.explorer.catalog_generation =
-                    self.explorer.catalog_generation.saturating_add(1);
-                self.explorer.refresh_frontend_search();
+                if let Ok(removed) = self.explorer.replace_catalog_entry(&relation, entry) {
+                    self.catalog_cache.invalidate(connection.profile_id);
+                    if let Some(state) = self
+                        .explorer
+                        .normalized
+                        .profiles
+                        .get_mut(&connection.profile_id)
+                    {
+                        state.remove_catalog_state_for(&removed.into_iter().collect());
+                    }
+                    self.sync_catalog_consumers(connection.profile_id);
+                }
                 let mut commands = self.rebind_relation_tabs(&relation, descriptor, connection);
                 self.notify_success(
                     "Catalog",
@@ -13873,33 +13863,32 @@ impl App {
                 connection,
                 catalog_epoch,
                 request_id,
-                relation: _,
+                relation,
                 entry: None,
-            } => {
-                self.notify_warning(
-                    "Catalog",
-                    "Object is no longer available; refresh the catalog",
-                );
-                self.catalog_relation_resolution_failed(connection, catalog_epoch, request_id)
-            }
+            } => self.catalog_relation_resolution_failed(
+                connection,
+                catalog_epoch,
+                request_id,
+                relation,
+                false,
+            ),
             Action::CatalogRelationResolutionFailed {
                 connection,
                 catalog_epoch,
                 request_id,
-                relation: _,
+                relation,
                 category,
                 message: _,
-            } => {
-                self.notify_warning(
-                    "Catalog",
-                    if category == crate::db::ErrorCategory::Permission {
-                        "Object is inaccessible; check permissions or refresh the catalog"
-                    } else {
-                        "Object is no longer available; refresh the catalog"
-                    },
-                );
-                self.catalog_relation_resolution_failed(connection, catalog_epoch, request_id)
-            }
+            } => self.catalog_relation_resolution_failed(
+                connection,
+                catalog_epoch,
+                request_id,
+                relation,
+                matches!(
+                    category,
+                    ErrorCategory::Permission | ErrorCategory::Authentication
+                ),
+            ),
             Action::CatalogSearchSucceeded { owner, page } => {
                 match owner {
                     crate::action::CatalogSearchOwner::Explorer => {
@@ -14358,14 +14347,10 @@ impl App {
                             },
                         )
                     {
-                        let impact = if event == TransactionEvent::OutcomeUnknown {
-                            std::mem::replace(
-                                &mut tab.pending_catalog_change_impact,
-                                sql::CatalogChangeImpact::None,
-                            )
-                        } else {
-                            sql::CatalogChangeImpact::None
-                        };
+                        let impact = std::mem::replace(
+                            &mut tab.pending_catalog_change_impact,
+                            sql::CatalogChangeImpact::None,
+                        );
                         apply_transaction_snapshot(tab, next);
                         if event == TransactionEvent::RolledBack
                             && let Ok(next) = transaction::transition(
@@ -18053,36 +18038,48 @@ impl App {
                 tab_id,
                 generation,
                 connection,
-            } => self.relation_transaction_finished(tab_id, generation, connection, true, None),
+            } => self.grid_transaction_finished(
+                tab_id,
+                generation,
+                connection,
+                crate::model::tab::ResultWrite::Committing,
+                None,
+            ),
             Action::RelationCommitFailed {
                 tab_id,
                 generation,
                 connection,
                 message,
                 unknown,
-            } => self.relation_transaction_finished(
+            } => self.grid_transaction_finished(
                 tab_id,
                 generation,
                 connection,
-                false,
+                crate::model::tab::ResultWrite::Committing,
                 Some((message, unknown)),
             ),
             Action::RelationRolledBack {
                 tab_id,
                 generation,
                 connection,
-            } => self.relation_transaction_finished(tab_id, generation, connection, true, None),
+            } => self.grid_transaction_finished(
+                tab_id,
+                generation,
+                connection,
+                crate::model::tab::ResultWrite::RollingBack,
+                None,
+            ),
             Action::RelationRollbackFailed {
                 tab_id,
                 generation,
                 connection,
                 message,
                 unknown,
-            } => self.relation_transaction_finished(
+            } => self.grid_transaction_finished(
                 tab_id,
                 generation,
                 connection,
-                false,
+                crate::model::tab::ResultWrite::RollingBack,
                 Some((message, unknown)),
             ),
             Action::Quit => {
@@ -18850,6 +18847,9 @@ impl App {
     }
 
     fn delete_console(&mut self, id: Uuid) -> Vec<Command> {
+        if self.guard_result_changes(id) {
+            return Vec::new();
+        }
         if !self.sql_editors.iter().any(|record| record.id == id) {
             return Vec::new();
         }
@@ -19288,19 +19288,16 @@ impl App {
             ProfileProvenance::Saved,
             profile_placement(&profile, Some(&self.project.root)),
         );
-        if scope_changed && let Some(state) = self.explorer.normalized.profiles.get_mut(&profile_id)
-        {
-            if state.advance_catalog_epoch().is_none() {
-                state.last_error = Some("catalog epoch exhausted".to_owned());
-                return Vec::new();
+        if scope_changed || change.connection_settings_changed || change.credentials_changed {
+            self.catalog_cache.invalidate(profile_id);
+            if let Some(state) = self.explorer.normalized.profiles.get_mut(&profile_id) {
+                if state.advance_catalog_epoch().is_none() {
+                    state.last_error = Some("catalog epoch exhausted".to_owned());
+                    return Vec::new();
+                }
+                let status = state.status;
+                self.clear_profile_catalog(profile_id, status);
             }
-            state.load_states.clear();
-            state.pending_requests.clear();
-            state.previous_load_states.clear();
-            state.refresh_staged_entries.clear();
-            state.refresh_staged_groups.clear();
-            state.refresh_shallow_owners.clear();
-            state.load_errors.clear();
         }
         if let Some(existing) = self
             .profiles
@@ -19322,17 +19319,10 @@ impl App {
             && scope_changed
             && profile_has_session
         {
-            self.explorer.completion_indexes.remove(&profile_id);
-            if let Some(tab) = self.active_console_opt_mut() {
-                tab.completion = None;
-            }
             self.profile_manager = None;
             self.overlay = None;
-            commands.extend(self.start_catalog_request(
-                CatalogTarget::Databases,
-                None,
-                CatalogRequestIntent::Refresh,
-            ));
+            commands
+                .extend(self.commands_for_catalog_targets(profile_id, &[CatalogTarget::Databases]));
             return commands;
         }
         if !connect
@@ -19422,6 +19412,8 @@ impl App {
         if !self.profile_operation_matches(request_id, &[ProfileOperation::Deleting]) {
             return Vec::new();
         }
+        self.catalog_cache.invalidate(profile_id);
+        self.explorer.catalog_sessions.remove(&profile_id);
         let deleted_console_ids = self.remove_profile_workspace(profile_id);
         self.explorer.normalized.remove_profile(profile_id);
         self.explorer.completion_indexes.remove(&profile_id);
@@ -19792,6 +19784,9 @@ impl App {
         else {
             return Vec::new();
         };
+        if intent == CatalogRequestIntent::Refresh {
+            self.catalog_cache.invalidate(profile_id);
+        }
         self.start_catalog_request_for_connection(connection, target, cursor, intent)
     }
 
@@ -19824,12 +19819,22 @@ impl App {
         else {
             return Vec::new();
         };
-        if state.pending_requests.contains_key(&owner)
+        if let Some(pending) = state.pending_requests.get(&owner)
             && !matches!(
                 intent,
                 CatalogRequestIntent::Refresh | CatalogRequestIntent::RefreshShallow
             )
         {
+            // An explicit expansion takes the existing reservation out of the
+            // indexing queue. Never restart a live request or lose its cursor.
+            if matches!(
+                intent,
+                CatalogRequestIntent::Explicit | CatalogRequestIntent::Completion
+            ) && pending.key.connection == connection
+                && state.queued_catalog.remove(&owner)
+            {
+                return vec![Command::LoadCatalogPage(pending.clone())];
+            }
             return Vec::new();
         }
         let current = state
@@ -19896,13 +19901,30 @@ impl App {
         }
         if intent == CatalogRequestIntent::RefreshShallow {
             state.refresh_shallow_owners.insert(owner.clone());
+        } else if request.key.cursor.is_none() {
+            state.refresh_shallow_owners.remove(&owner);
         }
         state
             .load_states
             .insert(owner.clone(), ExplorerLoadState::Loading { request_id });
+        state.queued_catalog.remove(&owner);
         state.pending_requests.insert(owner, request.clone());
         state.status = ExplorerConnectionStatus::Syncing;
         vec![Command::LoadCatalogPage(request)]
+    }
+
+    fn rebind_principal_list(&mut self, profile_id: Uuid) -> Vec<Command> {
+        let Some(state) = self.explorer.normalized.profiles.get_mut(&profile_id) else {
+            return Vec::new();
+        };
+        state.clear_principals();
+        self.reconcile_principal_selection(profile_id);
+        let group = ExplorerNodeId::PrincipalGroup { profile_id };
+        if self.explorer.normalized.expanded.contains(&group) {
+            self.request_principals(profile_id, false)
+        } else {
+            Vec::new()
+        }
     }
 
     fn request_principals(&mut self, profile_id: Uuid, force: bool) -> Vec<Command> {
@@ -19921,7 +19943,8 @@ impl App {
             }
             return Vec::new();
         }
-        if profile.principals_loaded && !force {
+        // A mutation can force a new snapshot even while the old one is in flight.
+        if !force && (profile.principals_pending.is_some() || profile.principals_loaded) {
             return Vec::new();
         }
         let Some(connection) = self.explorer.catalog_sessions.get(&profile_id).copied() else {
@@ -19937,6 +19960,7 @@ impl App {
             return Vec::new();
         };
         profile.principals_pending = Some(request_id);
+        profile.principals_error = None;
         profile.principals_unsupported = None;
         vec![Command::LoadPrincipals(
             crate::model::principal::PrincipalListRequest {
@@ -20046,23 +20070,21 @@ impl App {
     }
 
     fn reconcile_principal_selection(&mut self, profile_id: Uuid) {
-        let Some(crate::model::explorer::ExplorerNodeId::Principal { entry }) =
-            self.explorer.selected_id().cloned()
-        else {
+        let Some(profile) = self.explorer.normalized.profiles.get(&profile_id) else {
             return;
         };
-        if entry.profile_id != profile_id {
-            return;
-        }
-        let exists = self
-            .explorer
-            .normalized
-            .profiles
-            .get(&profile_id)
-            .is_some_and(|profile| profile.principals.iter().any(|p| p.id == entry));
-        if !exists {
+        let disappeared = match self.explorer.selected_id() {
+            Some(ExplorerNodeId::Principal { entry }) if entry.profile_id == profile_id => {
+                !profile.principals.iter().any(|p| p.id == *entry)
+            }
+            Some(ExplorerNodeId::PrincipalNotice { profile_id: id }) if *id == profile_id => {
+                profile.principal_notice().is_none()
+            }
+            _ => false,
+        };
+        if disappeared {
             self.explorer
-                .select_id(crate::model::explorer::ExplorerNodeId::PrincipalGroup { profile_id });
+                .select_id(ExplorerNodeId::PrincipalGroup { profile_id });
         }
     }
 
@@ -20145,10 +20167,8 @@ impl App {
                 if let Some(input) =
                     self.tabs
                         .get_mut(self.active_tab)
-                        .and_then(|tab| match tab {
-                            WorkspaceTab::Relation(tab) if tab.id == *tab_id => tab.edit.as_mut(),
-                            _ => None,
-                        })
+                        .filter(|tab| tab.id() == *tab_id)
+                        .and_then(WorkspaceTab::grid_edit_mut)
                         .and_then(|edit| match &mut edit.mode {
                             RelationGridMode::EditCell(state)
                                 if edit.rows.get(state.row).is_some_and(|row| {
@@ -20193,10 +20213,8 @@ impl App {
                 if let Some(input) = self
                     .tabs
                     .get_mut(self.active_tab)
-                    .and_then(|tab| match tab {
-                        WorkspaceTab::Relation(tab) if tab.id == *tab_id => tab.edit.as_mut(),
-                        _ => None,
-                    })
+                    .filter(|tab| tab.id() == *tab_id)
+                    .and_then(WorkspaceTab::grid_edit_mut)
                     .and_then(|edit| match &mut edit.mode {
                         RelationGridMode::EditCell(state)
                             if edit.rows.get(state.row).is_some_and(|row| {
@@ -20294,37 +20312,6 @@ impl App {
         commands
     }
 
-    fn reconcile_catalog_change(
-        &mut self,
-        tab_id: Uuid,
-        impact: sql::CatalogChangeImpact,
-    ) -> Vec<Command> {
-        if impact.is_none() {
-            return Vec::new();
-        }
-        let Some(connection) = self.database_command_identity() else {
-            return Vec::new();
-        };
-        let Some(tab) = self
-            .tabs
-            .iter()
-            .find(|tab| tab.id() == tab_id)
-            .and_then(WorkspaceTab::as_console)
-        else {
-            return Vec::new();
-        };
-        if tab.execution_target.as_ref().is_none_or(|target| {
-            self.sessions
-                .get(target)
-                .is_none_or(|session| session.identity != connection)
-        }) {
-            return Vec::new();
-        }
-        self.catalog_sync_pending = true;
-        self.notify_info("Catalog", "Syncing catalog after SQL change");
-        self.commands_for_catalog_targets(connection.profile_id, &[CatalogTarget::Databases])
-    }
-
     pub fn command_for_catalog_relation_resolution(
         &mut self,
         relation: crate::db::catalog::CatalogId,
@@ -20372,6 +20359,8 @@ impl App {
         connection: ConnectionIdentity,
         catalog_epoch: u64,
         request_id: u64,
+        relation: crate::db::catalog::CatalogId,
+        denied: bool,
     ) -> Vec<Command> {
         let current = self
             .explorer
@@ -20395,7 +20384,36 @@ impl App {
         else {
             return Vec::new();
         };
+        if state.pending_identity_requests.get(&request_id) != Some(&relation) {
+            return Vec::new();
+        }
         state.pending_identity_requests.remove(&request_id);
+        if denied {
+            self.pending_identity_refreshes.remove(&request_id);
+            self.catalog_cache.invalidate(connection.profile_id);
+            if let Ok(removed) = self.explorer.normalized.remove_subtree(&relation) {
+                if let Some(state) = self
+                    .explorer
+                    .normalized
+                    .profiles
+                    .get_mut(&connection.profile_id)
+                {
+                    state.remove_catalog_state_for(&removed.into_iter().collect());
+                }
+                self.sync_catalog_consumers(connection.profile_id);
+            }
+            self.notify_warning(
+                "Catalog",
+                "Object is inaccessible. Check permissions or refresh the catalog.",
+            );
+            return Vec::new();
+        }
+        // Several drivers cannot resolve native relation identities. Keep
+        // their normal bounded recovery path for an inconclusive result.
+        self.notify_warning(
+            "Catalog",
+            "Object is no longer available. Refresh the catalog.",
+        );
         if let Some(IdentityRefresh::Explorer {
             parent,
             retry_identity,
@@ -22561,6 +22579,13 @@ impl App {
         let Some(selected) = self.explorer.selected_id().cloned() else {
             return Vec::new();
         };
+        if let ExplorerNodeId::PrincipalGroup { profile_id } = selected {
+            self.explorer.normalized.expand();
+            return self.request_principals(profile_id, false);
+        }
+        if let ExplorerNodeId::PrincipalNotice { .. } = selected {
+            return self.toggle_explorer_selected();
+        }
         if let ExplorerNodeId::Profile(profile_id) = selected {
             let status = self
                 .explorer
@@ -22672,6 +22697,12 @@ impl App {
         let Some(profile_id) = selected.profile_id() else {
             return Vec::new();
         };
+        if matches!(
+            selected,
+            ExplorerNodeId::PrincipalGroup { .. } | ExplorerNodeId::PrincipalNotice { .. }
+        ) {
+            return self.request_principals(profile_id, true);
+        }
         let relation = match &selected {
             ExplorerNodeId::Catalog(id) if id.kind.is_relation() => Some(id.clone()),
             ExplorerNodeId::Catalog(id) => self
@@ -22745,15 +22776,40 @@ impl App {
             .normalized
             .profiles
             .get(&profile_id)
-            .and_then(|state| state.load_states.get(&owner))
-            .is_none_or(|state| {
-                matches!(
-                    state,
-                    ExplorerLoadState::NotLoaded
-                        | ExplorerLoadState::Stale { .. }
-                        | ExplorerLoadState::Failed { .. }
-                        | ExplorerLoadState::PermissionDenied { .. }
-                )
+            .is_none_or(|profile| {
+                // A verified first page is already usable. Its parent refresh
+                // will request the authoritative stream, including any tail.
+                // Do not mark a partial page as completely loaded.
+                if let CatalogTarget::Objects {
+                    schema,
+                    group: crate::db::catalog::ObjectGroup::Tables,
+                } = target
+                    && !profile.load_states.contains_key(&owner)
+                    && profile.has_catalog_snapshot(&owner)
+                    && profile
+                        .pending_requests
+                        .values()
+                        .any(|request| match &request.key.target {
+                            CatalogTarget::Databases => true,
+                            CatalogTarget::Schemas { database } => {
+                                database.native_path.first() == schema.native_path.first()
+                            }
+                            CatalogTarget::Groups { schema: pending } => pending == schema,
+                            _ => false,
+                        })
+                {
+                    return false;
+                }
+                profile.queued_catalog.contains(&owner)
+                    || matches!(
+                        profile.load_states.get(&owner),
+                        None | Some(
+                            ExplorerLoadState::NotLoaded
+                                | ExplorerLoadState::Stale { .. }
+                                | ExplorerLoadState::Failed { .. }
+                                | ExplorerLoadState::PermissionDenied { .. }
+                        )
+                    )
             })
     }
 
@@ -22786,8 +22842,8 @@ impl App {
                     .catalog
                     .roots()
                     .iter()
-                    .find_map(|id| state.catalog.get(id))
-                    .filter(|entry| {
+                    .filter_map(|id| state.catalog.get(id))
+                    .find(|entry| {
                         entry.kind == CatalogKind::Database
                             && entry
                                 .qualified_name
@@ -22811,7 +22867,7 @@ impl App {
                         connection,
                         schemas,
                         None,
-                        CatalogRequestIntent::Automatic,
+                        CatalogRequestIntent::Explicit,
                     );
                 };
                 let schema_id =
@@ -22824,8 +22880,8 @@ impl App {
                                 .catalog
                                 .children(&database)
                                 .iter()
-                                .find_map(|id| state.catalog.get(id))
-                                .filter(|entry| {
+                                .filter_map(|id| state.catalog.get(id))
+                                .find(|entry| {
                                     entry.kind == CatalogKind::Schema
                                         && entry
                                             .qualified_name
@@ -22849,7 +22905,7 @@ impl App {
             connection,
             catalog_target,
             None,
-            CatalogRequestIntent::Automatic,
+            CatalogRequestIntent::Explicit,
         )
     }
 
@@ -22874,6 +22930,35 @@ impl App {
         self.start_catalog_request_for_connection(connection, target, None, intent)
     }
 
+    fn retire_catalog_session(&mut self, connection: ConnectionIdentity) -> Vec<Command> {
+        let mut resumed = Vec::new();
+        if self.explorer.catalog_sessions.get(&connection.profile_id) == Some(&connection) {
+            let replacement = self
+                .sessions
+                .iter()
+                .find(|session| {
+                    session.identity.profile_id == connection.profile_id
+                        && session.status == crate::model::session::SessionStatus::Connected
+                })
+                .map(|session| session.identity);
+            if let Some(identity) = replacement {
+                self.bind_catalog_session(identity);
+                resumed.extend(self.rebind_principal_list(identity.profile_id));
+                resumed.extend(self.dispatch_catalog_prefetch(identity));
+            } else {
+                self.explorer
+                    .catalog_sessions
+                    .remove(&connection.profile_id);
+                self.clear_profile_catalog(
+                    connection.profile_id,
+                    ExplorerConnectionStatus::Offline,
+                );
+                self.reconcile_principal_selection(connection.profile_id);
+            }
+        }
+        resumed
+    }
+
     fn clear_active_catalog(&mut self, profile_id: Uuid) {
         let another_session_online = self.sessions.iter().any(|session| {
             session.identity.profile_id != profile_id
@@ -22886,21 +22971,44 @@ impl App {
     }
 
     fn clear_profile_catalog(&mut self, profile_id: Uuid, status: ExplorerConnectionStatus) {
-        self.explorer
-            .normalized
-            .expanded
-            .retain(|node| node.profile_id() != Some(profile_id));
+        if self
+            .catalog_sync_pending
+            .is_some_and(|c| c.profile_id == profile_id)
+        {
+            self.catalog_sync_pending = None;
+        }
+        self.explorer.normalized.expanded.retain(|node| {
+            node.profile_id() != Some(profile_id)
+                || (status == ExplorerConnectionStatus::Online
+                    && matches!(node, ExplorerNodeId::Profile(_)))
+        });
         if let Some(state) = self.explorer.normalized.profiles.get_mut(&profile_id) {
+            state.clear_principals();
             state.status = status;
             state.catalog = crate::model::explorer::CatalogTree::new(profile_id);
             state.load_states.clear();
             state.pending_requests.clear();
+            state.queued_catalog.clear();
             state.previous_load_states.clear();
             state.refresh_staged_entries.clear();
             state.refresh_staged_groups.clear();
             state.refresh_shallow_owners.clear();
             state.load_errors.clear();
+            state.pending_identity_requests.clear();
         }
+        // A refresh can arrive before the new database page. Do not issue a
+        // child request against a selection whose parent was just removed.
+        if self
+            .explorer
+            .selected_id()
+            .and_then(ExplorerNodeId::profile_id)
+            == Some(profile_id)
+        {
+            self.explorer
+                .normalized
+                .reconcile_after_catalog_change(vec![ExplorerNodeId::Profile(profile_id)]);
+        }
+        self.sync_catalog_consumers(profile_id);
     }
 
     fn select_nearest_profile(&mut self, removed_profile_id: Uuid) {
@@ -23085,6 +23193,9 @@ impl App {
         &mut self,
         input: crate::model::data_query::DataQueryInput,
     ) -> Vec<Command> {
+        if self.guard_active_result_changes() {
+            return Vec::new();
+        }
         if let Some(query) = self.active_data_query_mut()
             && matches!(
                 query.capability,
@@ -23280,7 +23391,7 @@ impl App {
             }
         }
         if clear_derived {
-            self.active_console_mut().derived = None;
+            self.restore_cached_result();
         }
     }
 
@@ -23314,7 +23425,7 @@ impl App {
             clear_derived = matches!(query.capability, DataQueryCapability::Sql);
         }
         if clear_derived {
-            self.active_console_mut().derived = None;
+            self.restore_cached_result();
         }
     }
 
@@ -23330,6 +23441,9 @@ impl App {
     }
 
     fn submit_sql_query(&mut self) -> Vec<Command> {
+        if self.guard_active_result_changes() {
+            return Vec::new();
+        }
         let tab = self.active_console();
         if tab.query_running() || !matches!(tab.query.capability, DataQueryCapability::Sql) {
             return Vec::new();
@@ -23350,7 +23464,11 @@ impl App {
             console.query.error = None;
             console.query.focus = None;
             console.query.completion = None;
-            console.derived = None;
+            if console.outcome.is_none() {
+                console.derived = None;
+                return console.reload_result_page();
+            }
+            self.restore_cached_result();
             return Vec::new();
         }
         if let Err(error) = sql::build_derived_paginated_query(
@@ -23376,10 +23494,11 @@ impl App {
                 .then_some(order_by_clause.clone()),
         };
         let target = tab.execution_target.clone().unwrap();
-        let Some(connection) = self.database_command_identity() else {
+        let Some(connection) = self.result_page_connection(tab) else {
             return Vec::new();
         };
         let console = self.active_console_mut();
+        console.result_edit = None;
         console.query.submitted = options.clone();
         console.query.focus = None;
         console.query.completion = None;
@@ -23512,10 +23631,15 @@ impl App {
             Some(WorkspaceTab::Sql(tab)) if tab.result_view == ResultView::Data => {
                 let result = self.active_sql_result()?;
                 let selected_row = self.active_sql_grid()?.selected_row;
-                let row = result.rows.get(selected_row)?;
+                let row = match &tab.result_edit {
+                    Some(session) => {
+                        RecordValues::Edited(&session.edit.rows.get(selected_row)?.current)
+                    }
+                    None => RecordValues::Borrowed(result.rows.get(selected_row)?),
+                };
                 Some((
                     Cow::Borrowed(&result.columns),
-                    RecordValues::Borrowed(row),
+                    row,
                     selected_row,
                     result.rows.len(),
                 ))
@@ -23875,20 +23999,6 @@ fn relation_has_pending_edits(tab: &RelationTab) -> bool {
     tab.edit.as_ref().is_some_and(|edit| {
         edit.has_dirty_rows() || edit.has_unfinished_cell_edit() || edit.has_pending_work()
     })
-}
-
-fn search_preload_group(group: crate::db::catalog::ObjectGroup) -> bool {
-    matches!(
-        group,
-        crate::db::catalog::ObjectGroup::Tables
-            | crate::db::catalog::ObjectGroup::Views
-            | crate::db::catalog::ObjectGroup::MaterializedViews
-            | crate::db::catalog::ObjectGroup::Functions
-            | crate::db::catalog::ObjectGroup::Procedures
-            | crate::db::catalog::ObjectGroup::Sequences
-            | crate::db::catalog::ObjectGroup::Types
-            | crate::db::catalog::ObjectGroup::Triggers
-    )
 }
 
 fn add_explorer_profile(
@@ -25621,7 +25731,7 @@ mod tests {
         assert!(tab.error.is_none());
     }
 
-    fn connected_query_app(sql: &str) -> (App, Uuid, u64) {
+    pub(super) fn connected_query_app(sql: &str) -> (App, Uuid, u64) {
         let profile = import_connection_url("postgres://localhost/kms", Some("kms"))
             .unwrap()
             .profile;

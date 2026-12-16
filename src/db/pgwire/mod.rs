@@ -10,8 +10,8 @@ use crate::profile::{ConnectionProfile, SslMode};
 use futures_util::TryStreamExt;
 use secrecy::{ExposeSecret, SecretString};
 use sqlx::{
-    AssertSqlSafe, Column, Connection, Either, Executor, PgPool, Postgres, SqlSafeStr, Statement,
-    TypeInfo,
+    AssertSqlSafe, Column, Connection, Either, Executor, PgPool, Postgres, Row, SqlSafeStr,
+    Statement, TypeInfo,
     pool::PoolConnection,
     postgres::{PgConnectOptions, PgConnection, PgRow, PgSslMode},
 };
@@ -139,8 +139,9 @@ fn validate_root_certificate(pem: &[u8]) -> Result<(), DatabaseError> {
 }
 
 #[derive(Clone, Copy)]
-pub(crate) enum Server {
+pub(crate) enum Server<'a> {
     Postgres,
+    PostgresConsole(&'a super::postgres::PostgresAdapter),
     Cockroach,
 }
 
@@ -217,7 +218,7 @@ async fn cancel_backend(
 
 pub(crate) async fn execute_pool(
     pool: &PgPool,
-    server: Server,
+    server: Server<'_>,
     sql: &str,
     budget: impl Into<crate::db::query::QueryOptions>,
     route: &ConnectionRoute,
@@ -234,7 +235,7 @@ pub(crate) async fn execute_pool(
     };
     let connection = session.connection.as_mut().expect("executing session");
     session.cancel_sql = Some(match server {
-        Server::Postgres => {
+        Server::Postgres | Server::PostgresConsole(_) => {
             let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
                 .fetch_one(&mut **connection)
                 .await
@@ -249,7 +250,25 @@ pub(crate) async fn execute_pool(
             format!("CANCEL SESSION IF EXISTS '{}'", id.replace('\'', "''"))
         }
     });
-    let result = execute_connection(connection, sql, budget).await;
+    let result = if let Server::PostgresConsole(adapter) = server {
+        let mut origins = Vec::new();
+        let mut result = execute_statement(connection, sql, budget, Some(&mut origins)).await;
+        if let Ok(outcome) = &mut result
+            && let [set] = outcome.result_sets.as_slice()
+            && !set.rows.is_empty()
+            && !outcome.stats.truncated
+        {
+            // A catalog lookup is optional. Never turn a successful query into
+            // an error when edit metadata is unavailable.
+            outcome.stats.edit = adapter
+                .query_edit_metadata(connection, sql, &origins, set)
+                .await
+                .map(Box::new);
+        }
+        result
+    } else {
+        execute_connection(connection, sql, budget).await
+    };
     session.cancel_sql = None;
     if result.is_ok() {
         // Fully drained results can safely return this session to its pool.
@@ -263,8 +282,17 @@ pub(crate) async fn execute_connection(
     sql: &str,
     budget: impl Into<crate::db::query::QueryOptions>,
 ) -> Result<QueryOutcome, DatabaseError> {
+    execute_statement(connection, sql, budget, None).await
+}
+
+async fn execute_statement(
+    connection: &mut PgConnection,
+    sql: &str,
+    budget: impl Into<crate::db::query::QueryOptions>,
+    origins: Option<&mut Vec<Option<(u32, i16)>>>,
+) -> Result<QueryOutcome, DatabaseError> {
     let mut stream = sqlx::raw_sql(AssertSqlSafe(sql)).fetch_many(&mut *connection);
-    let mut outcome = collect_stream(&mut stream, budget).await?;
+    let mut outcome = collect_stream(&mut stream, budget, origins).await?;
     drop(stream);
     backfill_zero_row_columns(connection, sql, &mut outcome).await;
     Ok(outcome)
@@ -313,6 +341,7 @@ async fn backfill_zero_row_columns(
 async fn collect_stream<E>(
     stream: &mut E,
     budget: impl Into<crate::db::query::QueryOptions>,
+    mut origins: Option<&mut Vec<Option<(u32, i16)>>>,
 ) -> Result<QueryOutcome, DatabaseError>
 where
     E: futures_util::TryStream<
@@ -328,6 +357,11 @@ where
     {
         match event {
             Either::Right(row) => {
+                if let Some(origins) = origins.take() {
+                    origins.extend(row.columns().iter().map(|column| {
+                        Some((column.relation_id()?.0, column.relation_attribute_no()?))
+                    }));
+                }
                 accumulator.row_with(|| decode::columns(&row), || decode::decode_row(&row))
             }
             Either::Left(done) => accumulator.done(done.rows_affected()),

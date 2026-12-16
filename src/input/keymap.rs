@@ -169,6 +169,27 @@ impl Keymap {
             return None;
         }
         if app.omni.is_none()
+            && let Some(Overlay::TextDetail(view)) = &app.overlay
+        {
+            self.pending = None;
+            let session_id = view.session_id;
+            if !app.editor_prompt_active(session_id) {
+                if self.bindings.matches("quit", event) {
+                    return Some(Action::Quit);
+                }
+                if self.bindings.matches("terminal-selection", event) {
+                    return Some(Action::ToggleTerminalSelection);
+                }
+                if matches!(event.code, KeyCode::Esc | KeyCode::Char('q'))
+                    && event.modifiers.is_empty()
+                    && !app.editor_has_pending_interaction(session_id)
+                {
+                    return Some(Action::CloseTextDetail);
+                }
+            }
+            return Some(Action::ReadOnlyEditorKey { session_id, event });
+        }
+        if app.omni.is_none()
             && matches!(
                 app.overlay,
                 Some(Overlay::DataOperation | Overlay::DataTasks)
@@ -597,9 +618,9 @@ impl Keymap {
         if matches!(app.overlay, Some(Overlay::CatalogEditor)) {
             return map_catalog_editor_with_pending(self, event, app);
         }
-        if is_relation_cell_editor(app) {
+        if is_grid_cell_editor(app) {
             self.pending = None;
-            return map_relation_data(event, app);
+            return map_grid_editor(event, app);
         }
         if matches!(app.overlay, Some(Overlay::ProfileAccess { .. })) {
             self.pending = None;
@@ -687,53 +708,6 @@ impl Keymap {
                 KeyCode::Enter => Some(Action::ViewRecordViewValue),
                 KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('v') => {
                     Some(Action::CloseRecordView)
-                }
-                _ => None,
-            };
-        }
-        if matches!(app.overlay, Some(Overlay::TextDetail(_))) {
-            self.pending = None;
-            return match event.code {
-                KeyCode::Esc | KeyCode::Char('q') => Some(Action::CloseTextDetail),
-                KeyCode::Up | KeyCode::Char('k') => {
-                    app.overlay.as_ref().and_then(|overlay| match overlay {
-                        Overlay::TextDetail(view) => Some(Action::ReadOnlyEditorScroll {
-                            session_id: view.session_id,
-                            rows: -1,
-                            columns: 0,
-                        }),
-                        _ => None,
-                    })
-                }
-                KeyCode::Down | KeyCode::Char('j') => {
-                    app.overlay.as_ref().and_then(|overlay| match overlay {
-                        Overlay::TextDetail(view) => Some(Action::ReadOnlyEditorScroll {
-                            session_id: view.session_id,
-                            rows: 1,
-                            columns: 0,
-                        }),
-                        _ => None,
-                    })
-                }
-                KeyCode::Left | KeyCode::Char('h') => {
-                    app.overlay.as_ref().and_then(|overlay| match overlay {
-                        Overlay::TextDetail(view) => Some(Action::ReadOnlyEditorScroll {
-                            session_id: view.session_id,
-                            rows: 0,
-                            columns: -1,
-                        }),
-                        _ => None,
-                    })
-                }
-                KeyCode::Right | KeyCode::Char('l') => {
-                    app.overlay.as_ref().and_then(|overlay| match overlay {
-                        Overlay::TextDetail(view) => Some(Action::ReadOnlyEditorScroll {
-                            session_id: view.session_id,
-                            rows: 0,
-                            columns: 1,
-                        }),
-                        _ => None,
-                    })
                 }
                 _ => None,
             };
@@ -2564,7 +2538,7 @@ impl Keymap {
                     _ => {}
                 }
             }
-            if let Some(action) = map_relation_data(event, app) {
+            if let Some(action) = map_grid_editor(event, app) {
                 return Some(action);
             }
         }
@@ -3584,6 +3558,13 @@ fn map_configured_navigation(
                 columns: 1,
             });
         }
+        // Custom navigation takes precedence over the cell editing shortcuts.
+        if is_sql_grid_focus(app)
+            && !active_data_query_has_focus(app)
+            && app.active_sql_result().is_some()
+        {
+            return map_grid_editor(event, app);
+        }
     }
     if app.focus == Focus::Results
         && app.is_active_relation_tab()
@@ -4511,6 +4492,16 @@ pub fn map_paste(value: String, app: &App) -> Vec<Action> {
     }) {
         return vec![Action::SqlHistorySearchPaste(value)];
     }
+    if let Some(Overlay::TextDetail(view)) = &app.overlay {
+        return app
+            .editor_prompt_active(view.session_id)
+            .then_some(Action::TextDetailPromptPaste {
+                session_id: view.session_id,
+                text: value,
+            })
+            .into_iter()
+            .collect();
+    }
     if let Some(Overlay::RelationTransactionConfirm(review)) = app.overlay.as_ref()
         && review.focus == crate::model::transaction_review::TransactionReviewFocus::SqlPreview
         && app.editor_prompt_active(review.editor_session_id)
@@ -4633,16 +4624,10 @@ pub fn map_paste(value: String, app: &App) -> Vec<Action> {
     {
         return vec![Action::DataQueryPaste(value)];
     }
-    if app.focus == Focus::Results
-        && let Some(crate::model::tab::WorkspaceTab::Relation(tab)) = app.tabs.get(app.active_tab)
-        && tab.view == crate::model::relation::RelationView::Data
-    {
+    if app.focus == Focus::Results {
         use crate::model::relation_edit::RelationGridMode;
-        match tab.edit.as_ref().map(|edit| &edit.mode) {
-            Some(RelationGridMode::EditCell(_)) => {
-                return vec![Action::RelationEditPaste(value)];
-            }
-            Some(RelationGridMode::EditDocument(_)) => {
+        match grid_mode(app) {
+            Some(RelationGridMode::EditCell(_) | RelationGridMode::EditDocument(_)) => {
                 return vec![Action::RelationEditPaste(value)];
             }
             Some(RelationGridMode::Busy) => return Vec::new(),
@@ -4752,29 +4737,22 @@ fn is_ddl_only_focus(app: &App) -> bool {
 fn relation_grid_is_browse(app: &App) -> bool {
     use crate::model::relation_edit::RelationGridMode;
 
-    app.tabs
-        .get(app.active_tab)
-        .and_then(|tab| match tab {
-            crate::model::tab::WorkspaceTab::Relation(tab) => tab.edit.as_ref(),
-            _ => None,
-        })
-        .is_none_or(|edit| matches!(edit.mode, RelationGridMode::Browse))
+    matches!(grid_mode(app), None | Some(RelationGridMode::Browse))
 }
 
-fn is_relation_cell_editor(app: &App) -> bool {
+fn grid_mode(app: &App) -> Option<&crate::model::relation_edit::RelationGridMode> {
     app.tabs
-        .get(app.active_tab)
-        .and_then(|tab| match tab {
-            crate::model::tab::WorkspaceTab::Relation(tab) => tab.edit.as_ref(),
-            _ => None,
-        })
-        .is_some_and(|edit| {
-            matches!(
-                edit.mode,
-                crate::model::relation_edit::RelationGridMode::EditCell(_)
-                    | crate::model::relation_edit::RelationGridMode::EditDocument(_)
-            )
-        })
+        .get(app.active_tab)?
+        .grid_edit()
+        .map(|edit| &edit.mode)
+}
+
+fn is_grid_cell_editor(app: &App) -> bool {
+    use crate::model::relation_edit::RelationGridMode;
+    matches!(
+        grid_mode(app),
+        Some(RelationGridMode::EditCell(_) | RelationGridMode::EditDocument(_))
+    )
 }
 
 fn is_grid_navigation_focus(app: &App) -> bool {
@@ -4836,13 +4814,10 @@ fn is_redis_table_grid_focus(app: &App) -> bool {
         )
 }
 
-fn map_relation_data(event: KeyEvent, app: &App) -> Option<Action> {
+fn map_grid_editor(event: KeyEvent, app: &App) -> Option<Action> {
     use crate::model::relation_edit::RelationGridMode;
 
-    let mode = app.tabs.get(app.active_tab).and_then(|tab| match tab {
-        crate::model::tab::WorkspaceTab::Relation(tab) => tab.edit.as_ref().map(|edit| &edit.mode),
-        _ => None,
-    });
+    let mode = grid_mode(app);
     if matches!(mode, Some(RelationGridMode::Busy)) {
         return None;
     }
@@ -4864,7 +4839,9 @@ fn map_relation_data(event: KeyEvent, app: &App) -> Option<Action> {
     if let Some(RelationGridMode::EditCell(_)) = mode {
         if event.modifiers == KeyModifiers::ALT {
             return match event.code {
-                KeyCode::Char('d') => Some(Action::RelationEditRestoreDefault),
+                KeyCode::Char('d') if app.is_active_relation_tab() => {
+                    Some(Action::RelationEditRestoreDefault)
+                }
                 KeyCode::Char('n') => Some(Action::RelationEditSetNull),
                 KeyCode::Char('v') => Some(Action::RelationEditUseValue),
                 _ => None,
@@ -4968,6 +4945,17 @@ fn map_relation_data(event: KeyEvent, app: &App) -> Option<Action> {
         };
     }
 
+    // A query may project columns from multiple rows or tables. Use only
+    // cell operations, never the relation-specific row commands.
+    if app.active_console_opt().is_some() {
+        match (event.modifiers, event.code) {
+            (KeyModifiers::NONE, KeyCode::Char('e') | KeyCode::Enter) => {}
+            (KeyModifiers::NONE, KeyCode::Backspace | KeyCode::Char('u'))
+            | (KeyModifiers::CONTROL, KeyCode::Char('r' | 's'))
+                if mode.is_some() => {}
+            _ => return None,
+        }
+    }
     if !event.modifiers.is_empty() && event.modifiers != KeyModifiers::SHIFT {
         return match (event.modifiers, event.code) {
             (KeyModifiers::CONTROL, KeyCode::Char('s')) => Some(Action::OpenTransactionControl),
@@ -4992,6 +4980,10 @@ fn map_relation_data(event: KeyEvent, app: &App) -> Option<Action> {
             _ => None,
         },
         _ => match event.code {
+            KeyCode::Enter if event.modifiers.is_empty() => {
+                let (rows, columns) = app.active_grid_dimensions_for_input();
+                (rows > 0 && columns > 0).then_some(Action::OpenRecordView)
+            }
             KeyCode::Char('e') => Some(Action::RelationEditCell),
             KeyCode::Backspace if event.modifiers.is_empty() => app
                 .relation_cell_clear_available()
@@ -5672,7 +5664,7 @@ fn is_read_only_editor_key(event: KeyEvent) -> bool {
     }
 }
 
-fn map_results(code: KeyCode, _app: &App) -> Option<Action> {
+fn map_results(code: KeyCode, app: &App) -> Option<Action> {
     match code {
         KeyCode::Char('0' | '^') => Some(Action::GridSelectColumn(
             crate::model::tab::GridColumnTarget::First,
@@ -5683,7 +5675,7 @@ fn map_results(code: KeyCode, _app: &App) -> Option<Action> {
         KeyCode::Char('[') => Some(Action::GridResizeColumn(-1)),
         KeyCode::Char(']') => Some(Action::GridResizeColumn(1)),
         KeyCode::Char('=') => Some(Action::GridResetColumnWidth),
-        KeyCode::Char('v') => Some(Action::OpenRecordView),
+        KeyCode::Char('v') if !app.is_active_relation_tab() => Some(Action::OpenRecordView),
         KeyCode::Char('h') => Some(Action::GridMove {
             rows: 0,
             columns: -1,
@@ -5728,7 +5720,7 @@ fn map_results(code: KeyCode, _app: &App) -> Option<Action> {
         KeyCode::Char('L') => Some(Action::GridSelectRow(
             crate::model::tab::GridRowTarget::ViewBottom,
         )),
-        KeyCode::Char('o') => match _app.tabs.get(_app.active_tab) {
+        KeyCode::Char('o') => match app.tabs.get(app.active_tab) {
             Some(crate::model::tab::WorkspaceTab::Relation(tab)) => {
                 Some(Action::SetRelationView(match tab.view {
                     crate::model::relation::RelationView::Data => {
@@ -5845,7 +5837,7 @@ fn map_data_query(event: KeyEvent, app: &App) -> Option<Action> {
             }),
         };
     }
-    if app.focus == Focus::Results {
+    if app.focus == Focus::Results && event.modifiers.is_empty() {
         return match event.code {
             KeyCode::Char('/') => Some(Action::FocusDataQueryInput(
                 crate::model::data_query::DataQueryInput::Where,

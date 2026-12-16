@@ -1760,6 +1760,10 @@ pub enum Action {
     RecordViewMoveRow(isize),
     CloseRecordView,
     OpenTextDetail(crate::model::text_detail::TextDetailRequest),
+    TextDetailPromptPaste {
+        session_id: Uuid,
+        text: String,
+    },
     CopyTextDetailAll {
         session_id: Uuid,
     },

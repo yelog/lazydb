@@ -582,6 +582,23 @@ expands it across additional lines.
 | `0` / `^` | Select first column |
 | `$` | Select last column |
 | `/` / `s` | Focus WHERE/ORDER BY when Data Query is available |
+| `e` | Edit the selected writable PostgreSQL cell |
+| `Backspace` | Set a nullable cell to SQL NULL |
+| `u` / `Ctrl-r` | Undo / redo a local result edit |
+| `Ctrl-s` | Review pending updates, then commit, discard or cancel |
+
+In `TX AUTO`, a PostgreSQL result shows `EDITABLE` and a column count when
+the query selects writable fields and the complete primary key of their
+table. This works with aliases, `*` and inner joins between distinct tables.
+Each table qualifies separately. Keys, computed expressions, generated
+columns and fields without a reliable source stay read-only.
+
+Press `Enter` to apply a cell draft, `Ctrl-s` to apply a multiline JSON draft,
+or `Esc` to cancel. All visible copies of a shared field change together.
+Review changes before running another query, sorting, filtering or paging.
+Commit applies the updates in one transaction and refreshes the current
+page. A conflict rolls back the batch and keeps the drafts for review.
+Row insertion and deletion remain available in Relation Data only.
 
 When the Result set comes from a successful, read-only, single-query SQL
 execution that supports derived queries, clicking a column header uses the
@@ -639,6 +656,7 @@ cannot be parsed.
 | --- | --- |
 | `h/j/k/l`, arrows | Move through cells |
 | `gg/G`, `H/M/L`, page controls | Move rows and viewport |
+| `Enter` | Open Record View for the selected row |
 | `y` | Copy current cell to the clipboard |
 | `Y` | Copy current row as TSV |
 | `dd` | Mark the current row for deletion |
@@ -657,8 +675,7 @@ Grid `Backspace` skips the editor. Use `u` to undo the change or `Ctrl-s` to
 review it before committing. This shortcut is unavailable in MongoDB collections.
 
 `y` copies the current cell immediately. `Y` copies the current row as TSV.
-`Enter`, `[` and `]` are not executable Relation Data bindings in the current
-mapper and are not documented as actions.
+`[` and `]` are prefixes for tab navigation.
 
 MongoDB collections use the same staged deletion controls: `dd` marks one
 document, or `V` followed by `d` marks a range. `Ctrl-s` opens the deletion
@@ -811,13 +828,29 @@ return to, so `p` is not bound; everything else matches Relation DDL.
 | `h/l`, Left/Right | Move through records |
 | `gg`, `Home` | First field |
 | `G`, `End` | Last field |
+| `Enter` | View the complete value of the selected field |
 | `Esc`, `q`, `v` | Close Record View |
 
-Record View is read-only and is only available when the active result has at
-least one row and one column. Its mouse buttons copy the selected cell or row;
-the `Enter view value` button opens the complete value in a text-detail view.
-That view provides separate `Copy selection` and `Copy all` buttons. `Copy all`
-copies the complete value, while dragging selects text in the displayed detail.
+Record View is read-only and requires at least one row and one column.
+Press `Enter` on a field to open its complete value in a read-only Vim view.
+
+### Value preview
+
+| Keys | Behavior |
+| --- | --- |
+| `h/j/k/l`, arrows | Move the cursor |
+| `w/b/e`, `0/$` | Move by word or to the start/end of a line |
+| `gg/G` | Jump to the first/last line |
+| `Ctrl-d/u`, `Ctrl-f/b`, PageDown/PageUp | Move by half a page or a full page |
+| `/`, `?` | Search forward or backward. Type or paste a search term and press `Enter` |
+| `n/N` | Repeat the search in the same or opposite direction |
+| `v`, `V`, `Ctrl-v` | Select characters, lines, or a block |
+| `y`, `yy` | Copy the selection or the current line |
+| `Esc` | Cancel a search or selection. In Normal mode, return to the same field |
+| `q` | Close the preview in Normal mode |
+
+Dragging copies the displayed selection. Click `Copy all` to copy the complete
+original value, including any characters escaped for display.
 
 ## Data Query Inputs and Completion
 

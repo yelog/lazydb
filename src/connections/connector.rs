@@ -4,9 +4,12 @@ use secrecy::SecretString;
 
 use crate::{
     config::{AppConfig, SshConfig},
-    db::{DatabaseConnection, DatabaseError, ErrorCategory, transport::ConnectionRoute},
+    db::{
+        DatabaseConnection, DatabaseError, ErrorCategory, ExplorerLogin, mysql::MySqlAdapter,
+        postgres::PostgresAdapter, transport::ConnectionRoute,
+    },
     model::execution_target::ExecutionTarget,
-    profile::ConnectionProfile,
+    profile::{ConnectionProfile, DatabaseKind},
     ssh::{SshError, TunnelManager},
 };
 
@@ -79,19 +82,8 @@ impl DatabaseConnector {
         if profile.ssh.is_none() {
             return DatabaseConnection::connect(profile, password).await;
         }
-        profile
-            .validate_ssh()
-            .map_err(DatabaseError::configuration)?;
         let connect = async {
-            let lease = self
-                .tunnels
-                .acquire(profile)
-                .await
-                .map_err(SshError::into_database_error)?;
-            let route = ConnectionRoute {
-                endpoint: lease.endpoint().map_err(SshError::into_database_error)?,
-                lease: Some(lease),
-            };
+            let route = self.database_route(profile).await?;
             DatabaseConnection::connect_routed(profile, password, route).await
         };
         tokio::time::timeout(self.connect_timeout(profile), connect)
@@ -102,6 +94,71 @@ impl DatabaseConnector {
                 message: "SSH and database connection exceeded the connection timeout".to_owned(),
                 diagnostic: None,
             })?
+    }
+
+    async fn database_route(
+        &self,
+        profile: &ConnectionProfile,
+    ) -> Result<ConnectionRoute, DatabaseError> {
+        if profile.ssh.is_none() {
+            return ConnectionRoute::require_direct(profile);
+        }
+        profile
+            .validate_ssh()
+            .map_err(DatabaseError::configuration)?;
+        let lease = self
+            .tunnels
+            .acquire(profile)
+            .await
+            .map_err(SshError::into_database_error)?;
+        Ok(ConnectionRoute {
+            endpoint: lease.endpoint().map_err(SshError::into_database_error)?,
+            lease: Some(lease),
+        })
+    }
+
+    /// Called under the same connection deadline as connect_target. Other
+    /// consumers (queries, CLI, tests of credentials) do not fetch metadata.
+    pub(crate) async fn connect_explorer_target(
+        &self,
+        profile: &ConnectionProfile,
+        password: Option<&SecretString>,
+        target: &ExecutionTarget,
+        schema: &str,
+    ) -> Result<(DatabaseConnection, ExplorerLogin), DatabaseError> {
+        let profile = target.apply_to_profile(profile).ok_or_else(|| {
+            DatabaseError::configuration("execution target is invalid for this profile")
+        })?;
+        if !profile
+            .catalog_scope
+            .allows_schema(&target.database, schema)
+        {
+            return Err(DatabaseError::configuration(
+                "schema outside connection scope",
+            ));
+        }
+        let route = self.database_route(&profile).await?;
+        route.ensure_alive()?;
+        match profile.kind {
+            DatabaseKind::Postgres => {
+                let (adapter, login) =
+                    PostgresAdapter::connect_explorer_routed(&profile, password, route, schema)
+                        .await?;
+                Ok((DatabaseConnection::Postgres(adapter), login))
+            }
+            DatabaseKind::MySql | DatabaseKind::MariaDb | DatabaseKind::TiDb => {
+                let (adapter, login) =
+                    MySqlAdapter::connect_explorer_routed(&profile, password, route, schema)
+                        .await?;
+                let db = match profile.kind {
+                    DatabaseKind::MariaDb => DatabaseConnection::MariaDb(adapter),
+                    DatabaseKind::TiDb => DatabaseConnection::TiDb(adapter),
+                    _ => DatabaseConnection::MySql(adapter),
+                };
+                Ok((db, login))
+            }
+            _ => Err(DatabaseError::configuration("unsupported Explorer login")),
+        }
     }
 
     pub async fn connect_target(

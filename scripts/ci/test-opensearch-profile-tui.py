@@ -183,7 +183,7 @@ def run(args, report):
                 tui.send(b"$")  # Title follows metadata and nested source columns.
                 tui.wait(lambda: tui.contains("OpenSearch profile preview"),
                          "preview document value after terminal resize")
-            tui.send(b"v")
+            tui.send(b"\r")
             tui.wait(lambda: tui.contains("Enter view value"), "record inspector")
             tui.send(b"jjj")  # Record view starts at _index; select complete _source.
             tui.send(b"\r")

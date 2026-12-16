@@ -1,4 +1,7 @@
-use sqlparser::{ast::Statement, parser::Parser};
+use sqlparser::{
+    ast::{GroupByExpr, JoinOperator, SelectItem, SetExpr, Statement, TableFactor},
+    parser::Parser,
+};
 
 use super::{
     SqlDialect, dialect::parser_dialect, relation_filter::validate_relation_preview_options,
@@ -24,6 +27,79 @@ pub struct PaginatedSql {
 
 pub fn derived_query_capable(source: &str, dialect: SqlDialect) -> bool {
     parse_source(source, dialect).is_ok()
+}
+
+/// The wire protocol identifies a table and column but cannot distinguish two
+/// aliases of the same table. Check the row-producing FROM, not nested EXISTS
+/// dependencies. Only peel the transparent wrappers produced below.
+pub(crate) fn postgres_editable_query(sql: &str) -> bool {
+    let Ok(statements) = Parser::parse_sql(parser_dialect(SqlDialect::Postgres), sql) else {
+        return false;
+    };
+    let [Statement::Query(query)] = statements.as_slice() else {
+        return false;
+    };
+    let mut query = query.as_ref();
+    loop {
+        let SetExpr::Select(select) = query.body.as_ref() else {
+            return false;
+        };
+        let [from] = select.from.as_slice() else {
+            return false;
+        };
+        if query.with.is_some()
+            || !query.locks.is_empty()
+            || select.into.is_some()
+            || select.distinct.is_some()
+            || select.having.is_some()
+            || !matches!(&select.group_by, GroupByExpr::Expressions(exprs, _) if exprs.is_empty())
+        {
+            return false;
+        }
+        if let TableFactor::Derived {
+            subquery,
+            alias: Some(alias),
+            ..
+        } = &from.relation
+            && matches!(
+                alias.name.value.as_str(),
+                "__lazydb_page" | "__lazydb_result"
+            )
+            && matches!(select.projection.as_slice(), [SelectItem::Wildcard(_)])
+            && from.joins.is_empty()
+        {
+            query = subquery;
+            continue;
+        }
+        if from.joins.iter().any(|join| {
+            !matches!(
+                join.join_operator,
+                JoinOperator::Join(_) | JoinOperator::Inner(_)
+            )
+        }) {
+            return false;
+        }
+        let mut names = std::collections::HashSet::new();
+        return std::iter::once(&from.relation)
+            .chain(from.joins.iter().map(|join| &join.relation))
+            .all(|table| {
+                let TableFactor::Table {
+                    name, args: None, ..
+                } = table
+                else {
+                    return false;
+                };
+                // Conservatively reject a repeated terminal name even if only
+                // one reference is schema-qualified. PostgreSQL truncates long
+                // identifiers, so those cannot prove distinctness either.
+                name.0
+                    .last()
+                    .and_then(|part| part.as_ident())
+                    .is_some_and(|ident| {
+                        ident.value.len() <= 63 && names.insert(ident.value.to_ascii_lowercase())
+                    })
+            });
+    }
 }
 
 /// Builds the default page query for a single read-only SELECT.
@@ -198,6 +274,45 @@ fn parse_source(source: &str, dialect: SqlDialect) -> Result<String, DerivedQuer
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn editable_postgres_projection_survives_console_wrappers() {
+        for sql in [
+            "SELECT * FROM users",
+            "SELECT u.id AS key, u.name AS label, 1 FROM users u WHERE u.id > 1 ORDER BY key",
+            "SELECT j.*, t.id AS config_id, t.mail_sql, EXISTS (SELECT 1 FROM mail_job other WHERE other.id <> j.id) AS shared FROM mail_job j JOIN mail_config t ON t.id = j.cfg",
+            "SELECT t.*, e.* FROM tools.tasks t INNER JOIN events e ON t.id = e.task_id",
+        ] {
+            let page = PageRequest::first(Default::default());
+            let dialect = SqlDialect::Postgres;
+            let paged = build_paginated_query(sql, dialect, page).unwrap();
+            let filtered =
+                build_derived_paginated_query(sql, "id > 2", "id DESC", dialect, page).unwrap();
+            for source in [sql, &paged.page_sql, &filtered.page_sql] {
+                assert!(postgres_editable_query(source), "{source}");
+            }
+        }
+    }
+
+    #[test]
+    fn postgres_editability_rejects_ambiguous_sources_and_non_row_queries() {
+        for sql in [
+            "SELECT a.id, b.name FROM users a JOIN public.users b ON a.boss = b.id",
+            "SELECT * FROM (SELECT a.id, b.name FROM USERS a JOIN users b ON true) AS __lazydb_page",
+            "SELECT * FROM a LEFT JOIN b ON a.id = b.id",
+            "SELECT * FROM a, b",
+            "SELECT DISTINCT * FROM a",
+            "SELECT id, name FROM a GROUP BY id",
+            "SELECT * FROM a UNION ALL SELECT * FROM b",
+            "WITH t AS (SELECT * FROM a) SELECT * FROM t",
+            "SELECT * FROM (SELECT * FROM a) t",
+            "SELECT * FROM a FOR UPDATE",
+            "SELECT * FROM a; SELECT * FROM b",
+            "DELETE FROM a RETURNING *",
+        ] {
+            assert!(!postgres_editable_query(sql), "{sql}");
+        }
+    }
 
     #[test]
     fn wraps_source_and_fragments_with_limit() {

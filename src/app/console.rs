@@ -6,6 +6,9 @@ impl App {
             self.notify_warning("Query", "No active SQL console");
             return Vec::new();
         };
+        if self.guard_result_changes(tab_id) {
+            return Vec::new();
+        }
         self.normalize_tidb_console_mode(tab_id);
         let target = self
             .active_console_opt()
@@ -186,6 +189,9 @@ impl App {
         scope: sql::ResolvedScope,
         dialect: SqlDialect,
     ) -> Vec<Command> {
+        if self.guard_result_changes(tab_id) {
+            return Vec::new();
+        }
         if self
             .profiles
             .iter()
@@ -586,6 +592,9 @@ impl App {
     }
 
     fn dispatch_draft(&mut self, draft: sql::ExecutionDraft) -> Vec<Command> {
+        if self.guard_result_changes(draft.console_id) {
+            return Vec::new();
+        }
         if let Err(message) = self.validate_draft(&draft) {
             self.notify_error("Query", &message);
             return Vec::new();
@@ -705,6 +714,9 @@ impl App {
     }
 
     pub(super) fn result_page(&mut self, action: Action) -> Vec<Command> {
+        if self.guard_active_result_changes() {
+            return Vec::new();
+        }
         let Some(WorkspaceTab::Sql(tab)) = self.tabs.get(self.active_tab) else {
             return Vec::new();
         };
@@ -733,7 +745,7 @@ impl App {
             let Some(target) = tab.execution_target.clone() else {
                 return Vec::new();
             };
-            let Some(connection) = self.database_command_identity() else {
+            let Some(connection) = self.result_page_connection(tab) else {
                 return Vec::new();
             };
             let tab_id = tab.id;
@@ -743,6 +755,7 @@ impl App {
             let where_clause = derived.query.where_clause.clone().unwrap_or_default();
             let order_by_clause = derived.query.order_by_clause.clone().unwrap_or_default();
             let tab = self.active_console_mut();
+            tab.result_edit = None;
             let derived_generation = tab.next_derived_generation();
             let derived = tab.derived.as_mut().unwrap();
             derived.generation = derived_generation;
@@ -787,7 +800,7 @@ impl App {
             let Some(target) = tab.execution_target.clone() else {
                 return Vec::new();
             };
-            let Some(connection) = self.database_command_identity() else {
+            let Some(connection) = self.result_page_connection(tab) else {
                 return Vec::new();
             };
             let tab_id = tab.id;
@@ -830,7 +843,7 @@ impl App {
         let Some(target) = tab.execution_target.clone() else {
             return Vec::new();
         };
-        let Some(connection) = self.database_command_identity() else {
+        let Some(connection) = self.result_page_connection(tab) else {
             return Vec::new();
         };
         let tab_id = tab.id;
@@ -845,6 +858,7 @@ impl App {
             return Vec::new();
         };
         tab.generation = generation;
+        tab.result_edit = None;
         tab.query_status = QueryStatus::Running;
         vec![Command::RunQueryPage {
             connection,
@@ -859,6 +873,7 @@ impl App {
     }
 
     fn reset_sql_filter_for_base_execution(tab: &mut ConsoleTab) {
+        tab.result_edit = None;
         tab.query.where_input.set("");
         tab.query.order_by_input.set("");
         tab.query.submitted = DataQueryOptions::default();
@@ -977,6 +992,7 @@ impl App {
             }
             _ => unavailable_sql_filter_after_unsuccessful_execution(),
         };
+        self.reset_result_edit(tab_id);
     }
 
     pub(super) fn cancel_active_query(&mut self) -> Vec<Command> {
@@ -997,6 +1013,7 @@ impl App {
                 tab.derived = None;
                 tab.query.submitted = DataQueryOptions::default();
             }
+            self.reset_result_edit(tab_id);
             self.append_console_output(
                 tab_id,
                 OutputEntry::plain(OutputKind::Cancelled, "Result query cancellation requested"),
@@ -1062,6 +1079,7 @@ impl App {
         // Success, failure and paged responses share the same ownership check.
         // Cancellation invalidates running before a late response can arrive.
         if tab.generation != source_generation
+            || tab.has_result_changes()
             || self
                 .sessions
                 .get(&target)
@@ -1091,6 +1109,7 @@ impl App {
                 }
                 tab.query.error = None;
                 tab.result_view = ResultView::Data;
+                self.reset_result_edit(tab_id);
             }
             Err(message) => {
                 let message = crate::security::sanitize_terminal_text(&message);

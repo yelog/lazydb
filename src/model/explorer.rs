@@ -1110,6 +1110,9 @@ pub struct ExplorerProfileState {
     pub next_request_id: u64,
     pub load_states: HashMap<ExplorerOwnerId, ExplorerLoadState>,
     pub pending_requests: HashMap<ExplorerOwnerId, CatalogRequest>,
+    // Requests reserved for automatic indexing but not yet sent to Runtime.
+    // Keep only owner IDs here. The canonical key, scope and cursor stay in pending_requests.
+    pub(crate) queued_catalog: HashSet<ExplorerOwnerId>,
     pub pending_identity_requests: HashMap<u64, CatalogId>,
     pub previous_load_states: HashMap<ExplorerOwnerId, ExplorerLoadState>,
     pub refresh_staged_entries: HashMap<ExplorerOwnerId, Vec<CatalogEntry>>,
@@ -1161,6 +1164,7 @@ impl ExplorerProfileState {
             next_request_id: 1,
             load_states: HashMap::new(),
             pending_requests: HashMap::new(),
+            queued_catalog: HashSet::new(),
             pending_identity_requests: HashMap::new(),
             previous_load_states: HashMap::new(),
             refresh_staged_entries: HashMap::new(),
@@ -1218,7 +1222,34 @@ impl ExplorerProfileState {
         self.principals = page.entries;
         self.principals_loaded = true;
         self.principals_complete = page.complete;
+        self.principals_pending = None;
+        self.principals_unsupported = None;
         self.principals_error = None;
+    }
+
+    pub(crate) fn clear_principals(&mut self) {
+        self.principals.clear();
+        self.principals_loaded = false;
+        self.principals_complete = false;
+        self.principals_pending = None;
+        self.principals_unsupported = None;
+        self.principals_error = None;
+    }
+
+    pub(crate) fn principal_notice(&self) -> Option<&str> {
+        if self.principals_pending.is_some() {
+            Some("Loading...")
+        } else if let Some(reason) = self.principals_unsupported.as_deref() {
+            Some(reason)
+        } else if let Some(error) = self.principals_error.as_deref() {
+            Some(error)
+        } else if self.principals_loaded && !self.principals_complete {
+            Some("Only visible users and roles are shown; this list is incomplete.")
+        } else if self.principals_loaded && self.principals.is_empty() {
+            Some("No users or roles")
+        } else {
+            None
+        }
     }
 
     pub fn invalidate_catalog_target(&mut self, target: &CatalogTarget) {
@@ -1232,6 +1263,7 @@ impl ExplorerProfileState {
             | Some(ExplorerLoadState::Stale { next_cursor }) => next_cursor.clone(),
             _ => None,
         };
+        self.queued_catalog.remove(&owner);
         self.pending_requests.remove(&owner);
         self.previous_load_states.remove(&owner);
         self.refresh_staged_entries.remove(&owner);
@@ -1255,6 +1287,7 @@ impl ExplorerProfileState {
                 | Some(ExplorerLoadState::Stale { next_cursor }) => next_cursor.clone(),
                 _ => None,
             };
+            self.queued_catalog.remove(&projection_owner);
             self.pending_requests.remove(&projection_owner);
             self.previous_load_states.remove(&projection_owner);
             self.refresh_staged_entries.remove(&projection_owner);
@@ -1304,6 +1337,8 @@ impl ExplorerProfileState {
         };
         self.load_states
             .retain(|owner, _| !references_removed(owner));
+        self.queued_catalog
+            .retain(|owner| !references_removed(owner));
         self.pending_requests
             .retain(|owner, _| !references_removed(owner));
         self.previous_load_states
@@ -1333,6 +1368,7 @@ impl ExplorerProfileState {
             )
         };
         self.load_states.retain(|owner, _| !removed_owner(owner));
+        self.queued_catalog.retain(|owner| !removed_owner(owner));
         self.pending_requests
             .retain(|owner, _| !removed_owner(owner));
         self.previous_load_states
@@ -1371,6 +1407,7 @@ impl ExplorerProfileState {
     }
 
     pub fn recover_pending_requests(&mut self) -> Vec<CatalogTarget> {
+        self.queued_catalog.clear();
         let pending = std::mem::take(&mut self.pending_requests);
         let mut targets = Vec::with_capacity(pending.len());
         for (owner, request) in pending {
@@ -1474,21 +1511,6 @@ impl Default for ExplorerTreeState {
             scroll: 0,
             viewport_height: 0,
         }
-    }
-}
-
-fn search_group(kind: CatalogKind) -> Option<ObjectGroup> {
-    match kind {
-        CatalogKind::Table => Some(ObjectGroup::Tables),
-        CatalogKind::View => Some(ObjectGroup::Views),
-        CatalogKind::MaterializedView => Some(ObjectGroup::MaterializedViews),
-        CatalogKind::Dictionary => Some(ObjectGroup::Dictionaries),
-        CatalogKind::Sequence => Some(ObjectGroup::Sequences),
-        CatalogKind::Function => Some(ObjectGroup::Functions),
-        CatalogKind::Procedure => Some(ObjectGroup::Procedures),
-        CatalogKind::Type => Some(ObjectGroup::Types),
-        CatalogKind::Trigger => Some(ObjectGroup::Triggers),
-        _ => None,
     }
 }
 
@@ -1652,7 +1674,7 @@ impl ExplorerTreeState {
             while let Some(parent) = profile.catalog.parent(&current).cloned() {
                 included.insert(ExplorerNodeId::Catalog(parent.clone()));
                 if parent.kind == CatalogKind::Schema
-                    && let Some(group) = search_group(entry.kind)
+                    && let Some(group) = object_group(entry.kind)
                 {
                     included.insert(ExplorerNodeId::Group {
                         parent: parent.clone(),
@@ -2126,11 +2148,7 @@ impl ExplorerTreeState {
         let principal_group = ExplorerNodeId::PrincipalGroup { profile_id };
         projection.push(principal_group.clone(), child_depth);
         if self.expanded.contains(&principal_group) {
-            if profile.principals_error.is_some()
-                || profile.principals_unsupported.is_some()
-                || (profile.principals_loaded
-                    && (!profile.principals_complete || profile.principals.is_empty()))
-            {
+            if profile.principal_notice().is_some() {
                 projection.push(
                     ExplorerNodeId::PrincipalNotice { profile_id },
                     child_depth + 1,
@@ -3403,7 +3421,7 @@ fn valid_parent(child: CatalogKind, parent: CatalogKind) -> bool {
     }
 }
 
-fn object_group(kind: CatalogKind) -> Option<ObjectGroup> {
+pub(super) fn object_group(kind: CatalogKind) -> Option<ObjectGroup> {
     match kind {
         CatalogKind::Table => Some(ObjectGroup::Tables),
         CatalogKind::View => Some(ObjectGroup::Views),

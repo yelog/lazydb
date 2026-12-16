@@ -22,7 +22,7 @@ use crate::{
 };
 
 use super::{
-    DatabaseError, ErrorCategory, ServerInfo,
+    DatabaseError, ErrorCategory, ExplorerLogin, ServerInfo,
     catalog::{
         CatalogCapabilities, CatalogCount, CatalogDiscovery, CatalogEntry, CatalogGroupSummary,
         CatalogId, CatalogKind, CatalogMetadata, CatalogPage, CatalogRequest, CatalogRequestKey,
@@ -58,6 +58,9 @@ use super::{
 };
 use crate::model::dashboard::MetricKey;
 
+mod explorer;
+use explorer::CatalogListing;
+pub(crate) use explorer::explorer_groups;
 mod geometry;
 mod tidb;
 
@@ -200,7 +203,8 @@ fn index_metadata_sql(kind: DatabaseKind, server_version: &str) -> &'static str 
     }
 }
 
-const PROBE_SQL: &str = "SELECT VERSION() AS version, DATABASE() AS current_database";
+const PROBE_SQL: &str =
+    "SELECT VERSION() AS version, DATABASE() AS current_database, CURRENT_USER() AS account_name";
 
 pub const CATALOG_PAGE_BEGIN_SQL: &str = "START TRANSACTION WITH CONSISTENT SNAPSHOT, READ ONLY";
 
@@ -584,13 +588,7 @@ impl MySqlAdapter {
     pub fn catalog_capabilities() -> CatalogCapabilities {
         CatalogCapabilities {
             namespace_model: NamespaceModel::DatabaseIsSchema,
-            top_level_groups: vec![
-                ObjectGroup::Tables,
-                ObjectGroup::Views,
-                ObjectGroup::Functions,
-                ObjectGroup::Procedures,
-                ObjectGroup::Triggers,
-            ],
+            top_level_groups: explorer_groups(DatabaseKind::MySql).to_vec(),
             column_metadata: ColumnMetadataCapabilities {
                 type_family: true,
                 default_expression: true,
@@ -609,7 +607,7 @@ impl MySqlAdapter {
 
     pub fn mariadb_catalog_capabilities() -> CatalogCapabilities {
         let mut capabilities = Self::catalog_capabilities();
-        capabilities.top_level_groups.push(ObjectGroup::Sequences);
+        capabilities.top_level_groups = explorer_groups(DatabaseKind::MariaDb).to_vec();
         capabilities
     }
 
@@ -1272,6 +1270,30 @@ impl MySqlAdapter {
         password: Option<&SecretString>,
         route: ConnectionRoute,
     ) -> Result<Self, DatabaseError> {
+        Self::open(profile, password, route, None)
+            .await
+            .map(|(adapter, _)| adapter)
+    }
+
+    pub(crate) async fn connect_explorer_routed(
+        profile: &ConnectionProfile,
+        password: Option<&SecretString>,
+        route: ConnectionRoute,
+        schema: &str,
+    ) -> Result<(Self, ExplorerLogin), DatabaseError> {
+        let preview = profile.database.as_deref() == Some(schema)
+            && !schema.is_empty()
+            && profile.catalog_scope.allows_schema(schema, schema)
+            && validate_catalog_scope(&profile.catalog_scope).is_ok();
+        Self::open(profile, password, route, preview.then_some(schema)).await
+    }
+
+    async fn open(
+        profile: &ConnectionProfile,
+        password: Option<&SecretString>,
+        route: ConnectionRoute,
+        schema: Option<&str>,
+    ) -> Result<(Self, ExplorerLogin), DatabaseError> {
         let options = connect_options_routed(profile, password, &route)?;
 
         let mut pool_options = MySqlPoolOptions::new()
@@ -1287,24 +1309,59 @@ impl MySqlAdapter {
                 })
             });
         }
-        let pool = pool_options
-            .connect_with(options)
-            .await
-            .map_err(|error| DatabaseError::from_sqlx(error, ErrorCategory::Network))?;
-        // Driver options use the MySQL wire protocol while the native product
-        // identity remains TiDB. Reject mislabelled TiDB profiles immediately.
-        if let Err(error) = Self::probe_pool(&pool, profile.kind).await {
-            pool.close().await;
-            return Err(error);
-        }
+        // The first acquisition authenticates and checks the server in one go.
+        // Returning to the pool before the probe would add a health ping.
+        let pool = pool_options.connect_lazy_with(options);
+        let login = match Self::login(&pool, profile.kind, schema).await {
+            Ok(login) => login,
+            Err(error) => {
+                pool.close().await;
+                return Err(error);
+            }
+        };
         close_pool_on_tunnel_failure(&route, pool.clone());
-        Ok(Self {
-            pool,
-            kind: profile.kind,
-            connection_id: profile.id,
-            catalog_scope: profile.catalog_scope.clone(),
-            read_only: profile.read_only,
-            _route: route,
+        Ok((
+            Self {
+                pool,
+                kind: profile.kind,
+                connection_id: profile.id,
+                catalog_scope: profile.catalog_scope.clone(),
+                read_only: profile.read_only,
+                _route: route,
+            },
+            login,
+        ))
+    }
+
+    async fn login(
+        pool: &MySqlPool,
+        kind: DatabaseKind,
+        schema: Option<&str>,
+    ) -> Result<ExplorerLogin, DatabaseError> {
+        if let Some(schema) = schema {
+            let mut connection = pool
+                .acquire()
+                .await
+                .map_err(|error| DatabaseError::from_sqlx(error, ErrorCategory::Network))?;
+            // Catalog access and CURRENT_ROLE() are optional. Budget only the
+            // metadata query, never authentication or read-only setup.
+            let rows = connection.fetch_all(explorer::login_sql());
+            match tokio::time::timeout(Duration::from_secs(2), rows).await {
+                Ok(Ok(rows)) if !rows.is_empty() => {
+                    let server = Self::probe_info(&rows[0], kind)?;
+                    if let Ok(login) = explorer::login_page(server, schema, &rows) {
+                        return Ok(login);
+                    }
+                }
+                Ok(_) => {}
+                // A cancelled query may still have unread packets.
+                Err(_) => connection.close_on_drop(),
+            }
+        }
+        Ok(ExplorerLogin {
+            server: Self::probe_pool(pool, kind).await?,
+            tables: None,
+            allow_cache: false,
         })
     }
 
@@ -1317,6 +1374,10 @@ impl MySqlAdapter {
             .fetch_one(pool)
             .await
             .map_err(|error| DatabaseError::from_sqlx(error, ErrorCategory::Network))?;
+        Self::probe_info(&row, kind)
+    }
+
+    fn probe_info(row: &MySqlRow, kind: DatabaseKind) -> Result<ServerInfo, DatabaseError> {
         let version: String = row.try_get("version").map_err(decode_error)?;
         let is_tidb = version.to_ascii_lowercase().contains("tidb");
         if (kind == DatabaseKind::TiDb) != is_tidb {
@@ -1336,7 +1397,7 @@ impl MySqlAdapter {
                 .try_get::<Option<String>, _>("current_database")
                 .map_err(decode_error)?
                 .unwrap_or_default(),
-            current_user: None,
+            current_user: Some(row.try_get("account_name").map_err(decode_error)?),
         })
     }
 
@@ -1496,44 +1557,27 @@ impl MySqlAdapter {
         Ok(())
     }
 
-    pub async fn load_catalog_page(
-        &self,
-        request: &CatalogRequest,
-    ) -> Result<CatalogPage, DatabaseError> {
+    fn validate_page_request(&self, request: &CatalogRequest) -> Result<(), DatabaseError> {
         request
             .validate_for_profile(self.connection_id)
             .map_err(DatabaseError::invalid_catalog_request)?;
         validate_catalog_scope(&request.scope)?;
-        if self.kind == DatabaseKind::TiDb
-            && matches!(&request.key.target, CatalogTarget::Objects { group, .. }
-                if !matches!(group, ObjectGroup::Tables | ObjectGroup::Views))
+        if let CatalogTarget::Objects { group, .. } = &request.key.target
+            && !explorer_groups(self.kind).contains(group)
         {
             return Err(DatabaseError::unsupported_catalog_target(
                 self.kind,
                 &request.key.target,
             ));
         }
-        if matches!(
-            request.key.target,
-            CatalogTarget::Objects {
-                group: ObjectGroup::MaterializedViews | ObjectGroup::Types,
-                ..
-            }
-        ) || (self.kind != DatabaseKind::MariaDb
-            && matches!(
-                request.key.target,
-                CatalogTarget::Objects {
-                    group: ObjectGroup::Sequences,
-                    ..
-                }
-            ))
-        {
-            return Err(DatabaseError::unsupported_catalog_target(
-                self.kind,
-                &request.key.target,
-            ));
-        }
+        Ok(())
+    }
 
+    pub async fn load_catalog_page(
+        &self,
+        request: &CatalogRequest,
+    ) -> Result<CatalogPage, DatabaseError> {
+        self.validate_page_request(request)?;
         let mut connection = self
             .pool
             .acquire()
@@ -1564,40 +1608,73 @@ impl MySqlAdapter {
                 "MySQL returned unsupported lower_case_table_names value {lower_case_table_names}"
             )));
         }
-        let page = match &request.key.target {
-            CatalogTarget::Databases => self.load_database_page(&mut transaction, request).await,
-            CatalogTarget::Schemas { database } => {
-                self.load_schema_page(&mut transaction, request, database, lower_case_table_names)
+        let page = async {
+            let listing = CatalogListing::Snapshot {
+                lower_case_table_names,
+            };
+            match &request.key.target {
+                CatalogTarget::Databases => {
+                    self.load_database_page(&mut transaction, request, listing)
+                        .await
+                }
+                CatalogTarget::Schemas { database } => {
+                    let database = self
+                        .verify_database(
+                            &mut transaction,
+                            database,
+                            &request.key.target,
+                            lower_case_table_names,
+                        )
+                        .await?;
+                    self.mirrored_schema_page(request, database)
+                }
+                CatalogTarget::Groups { schema } => {
+                    let database = self
+                        .verify_schema(
+                            &mut transaction,
+                            schema,
+                            &request.key.target,
+                            lower_case_table_names,
+                        )
+                        .await?;
+                    self.load_group_page(&mut transaction, request, database)
+                        .await
+                }
+                CatalogTarget::Objects { schema, group } => {
+                    let database = self
+                        .verify_schema(
+                            &mut transaction,
+                            schema,
+                            &request.key.target,
+                            lower_case_table_names,
+                        )
+                        .await?;
+                    self.load_object_page(
+                        &mut transaction,
+                        request,
+                        schema,
+                        *group,
+                        database,
+                        listing,
+                    )
                     .await
-            }
-            CatalogTarget::Groups { schema } => {
-                self.load_group_page(&mut transaction, request, schema, lower_case_table_names)
+                }
+                CatalogTarget::ProjectionChildren { .. } => Err(DatabaseError::unsupported(
+                    "projection catalog target is not supported by MySQL",
+                )),
+                CatalogTarget::RelationChildren { relation } => {
+                    self.load_relation_children_page(
+                        &mut transaction,
+                        request,
+                        relation,
+                        lower_case_table_names,
+                        index_metadata_sql(self.kind, &version),
+                    )
                     .await
+                }
             }
-            CatalogTarget::Objects { schema, group } => {
-                self.load_object_page(
-                    &mut transaction,
-                    request,
-                    schema,
-                    *group,
-                    lower_case_table_names,
-                )
-                .await
-            }
-            CatalogTarget::ProjectionChildren { .. } => Err(DatabaseError::unsupported(
-                "projection catalog target is not supported by MySQL",
-            )),
-            CatalogTarget::RelationChildren { relation } => {
-                self.load_relation_children_page(
-                    &mut transaction,
-                    request,
-                    relation,
-                    lower_case_table_names,
-                    index_metadata_sql(self.kind, &version),
-                )
-                .await
-            }
-        };
+        }
+        .await;
         match page {
             Ok(page) => {
                 transaction.commit().await.map_err(sql_error)?;
@@ -1884,6 +1961,7 @@ impl MySqlAdapter {
         &self,
         connection: &mut MySqlConnection,
         request: &CatalogRequest,
+        listing: CatalogListing,
     ) -> Result<CatalogPage, DatabaseError> {
         let selected = selected_databases(request);
         let scope_predicate = selected
@@ -1899,22 +1977,26 @@ impl MySqlAdapter {
                 }
             })
             .unwrap_or_default();
-        let count_sql = format!(
-            "SELECT CAST(COUNT(*) AS SIGNED) FROM information_schema.schemata \
+        let total_count = if matches!(listing, CatalogListing::Snapshot { .. }) {
+            let count_sql = format!(
+                "SELECT CAST(COUNT(*) AS SIGNED) FROM information_schema.schemata \
              WHERE schema_name NOT IN ('information_schema','mysql','performance_schema','sys'){scope_predicate}"
-        );
-        let mut count_query = sqlx::query_scalar::<_, i64>(AssertSqlSafe(count_sql));
-        if let Some(databases) = selected.as_ref() {
-            for database in databases {
-                count_query = count_query.bind(database);
+            );
+            let mut count_query = sqlx::query_scalar::<_, i64>(AssertSqlSafe(count_sql));
+            if let Some(databases) = selected.as_ref() {
+                for database in databases {
+                    count_query = count_query.bind(database);
+                }
             }
-        }
-        let total_count = CatalogCount::Exact(non_negative_count(
-            count_query
-                .fetch_one(&mut *connection)
-                .await
-                .map_err(sql_error)?,
-        )?);
+            Some(non_negative_count(
+                count_query
+                    .fetch_one(&mut *connection)
+                    .await
+                    .map_err(sql_error)?,
+            )?)
+        } else {
+            None
+        };
         let cursor = request_cursor(request)?;
         let cursor_predicate = if cursor.is_some() {
             " AND (BINARY schema_name > BINARY ? OR (BINARY schema_name = BINARY ? AND BINARY schema_name > BINARY ?))"
@@ -1961,24 +2043,20 @@ impl MySqlAdapter {
             |entry| entry.qualified_name.object.clone(),
         )
         .map_err(catalog_invariant)?;
+        let total_count = explorer::listing_count(
+            total_count,
+            request.key.cursor.is_some(),
+            entries.len(),
+            next_cursor.is_some(),
+        )?;
         CatalogPage::new(request, entries, total_count, next_cursor).map_err(catalog_invariant)
     }
 
-    async fn load_schema_page(
+    fn mirrored_schema_page(
         &self,
-        connection: &mut MySqlConnection,
         request: &CatalogRequest,
-        database_id: &CatalogId,
-        lower_case_table_names: i64,
+        database: String,
     ) -> Result<CatalogPage, DatabaseError> {
-        let database = self
-            .verify_database(
-                connection,
-                database_id,
-                &request.key.target,
-                lower_case_table_names,
-            )
-            .await?;
         let mut entries = vec![
             CatalogEntry::schema(
                 CatalogId::new(
@@ -2012,17 +2090,8 @@ impl MySqlAdapter {
         &self,
         connection: &mut MySqlConnection,
         request: &CatalogRequest,
-        schema_id: &CatalogId,
-        lower_case_table_names: i64,
+        database: String,
     ) -> Result<CatalogPage, DatabaseError> {
-        let database = self
-            .verify_schema(
-                connection,
-                schema_id,
-                &request.key.target,
-                lower_case_table_names,
-            )
-            .await?;
         let count_sql = if self.kind == DatabaseKind::TiDb {
             tidb::GROUP_COUNTS_SQL
         } else if self.kind == DatabaseKind::MariaDb {
@@ -2103,16 +2172,9 @@ impl MySqlAdapter {
         request: &CatalogRequest,
         schema_id: &CatalogId,
         group: ObjectGroup,
-        lower_case_table_names: i64,
+        database: String,
+        listing: CatalogListing,
     ) -> Result<CatalogPage, DatabaseError> {
-        let database = self
-            .verify_schema(
-                connection,
-                schema_id,
-                &request.key.target,
-                lower_case_table_names,
-            )
-            .await?;
         let (source, schema_column, name_column, predicate, kind, native_kind, tie_column) =
             match group {
                 ObjectGroup::Tables => (
@@ -2176,15 +2238,19 @@ impl MySqlAdapter {
                     ));
                 }
             };
-        let count_sql = format!(
-            "SELECT CAST(COUNT(*) AS SIGNED) FROM {source} WHERE BINARY {schema_column}=BINARY ? AND {predicate}"
-        );
-        let count: i64 = sqlx::query_scalar(AssertSqlSafe(count_sql))
-            .bind(&database)
-            .fetch_one(&mut *connection)
-            .await
-            .map_err(sql_error)?;
-        let total_count = CatalogCount::Exact(non_negative_count(count)?);
+        let total_count = if matches!(listing, CatalogListing::Snapshot { .. }) {
+            let count_sql = format!(
+                "SELECT CAST(COUNT(*) AS SIGNED) FROM {source} WHERE BINARY {schema_column}=BINARY ? AND {predicate}"
+            );
+            let count: i64 = sqlx::query_scalar(AssertSqlSafe(count_sql))
+                .bind(&database)
+                .fetch_one(&mut *connection)
+                .await
+                .map_err(sql_error)?;
+            Some(non_negative_count(count)?)
+        } else {
+            None
+        };
         let cursor = request_cursor(request)?;
         let extra_columns = match group {
             ObjectGroup::Tables | ObjectGroup::Views => {
@@ -2233,6 +2299,14 @@ impl MySqlAdapter {
             }
             let id = CatalogId::new(self.connection_id, kind, path);
             let entry = if kind == CatalogKind::Trigger {
+                let CatalogListing::Snapshot {
+                    lower_case_table_names,
+                } = listing
+                else {
+                    return Err(catalog_internal(
+                        "trigger ownership requires a catalog snapshot",
+                    ));
+                };
                 let owner: String = row.try_get(3).map_err(decode_error)?;
                 let (owner_name, owner_kind) = self
                     .verify_relation_name(connection, &database, &owner, lower_case_table_names)
@@ -2278,6 +2352,12 @@ impl MySqlAdapter {
             |entry| entry.id.native_path.last().cloned().unwrap_or_default(),
         )
         .map_err(catalog_invariant)?;
+        let total_count = explorer::listing_count(
+            total_count,
+            request.key.cursor.is_some(),
+            entries.len(),
+            next_cursor.is_some(),
+        )?;
         CatalogPage::new(request, entries, total_count, next_cursor).map_err(catalog_invariant)
     }
 
@@ -3150,43 +3230,46 @@ impl MySqlAdapter {
     ///    native-kind note.
     pub async fn list_principals(&self) -> Result<PrincipalPage, DatabaseError> {
         self.reject_tidb_operation("principal metadata")?;
+        // These fixed statements have no parameters. Use the text protocol
+        // on one connection to avoid extra prepare and pool round trips.
+        let mut connection = self.pool.acquire().await.map_err(sql_error)?;
         let rows = if self.kind == DatabaseKind::MariaDb {
-            match sqlx::query(
+            match sqlx::raw_sql(
                 "SELECT User AS user_name, Host AS host_name, \
                  CASE WHEN is_role = 'Y' THEN 1 ELSE 0 END AS is_role \
                  FROM mysql.user \
                  ORDER BY CASE WHEN is_role = 'Y' THEN 1 ELSE 0 END, User, Host",
             )
-            .fetch_all(&self.pool)
+            .fetch_all(&mut *connection)
             .await
             {
                 Ok(rows) => rows,
                 Err(error) if is_mysql_privilege_error(&error) => {
+                    drop(connection);
                     return self.list_visible_mariadb_principals().await;
                 }
                 Err(error) => return Err(sql_error(error)),
             }
         } else {
-            sqlx::query(
+            sqlx::raw_sql(
                 "SELECT User AS user_name, Host AS host_name, 0 AS is_role FROM mysql.user \
                  ORDER BY User, Host",
             )
-            .fetch_all(&self.pool)
+            .fetch_all(&mut *connection)
             .await
             .map_err(sql_error)?
         };
-        let mysql_roles = if self.kind == DatabaseKind::MariaDb {
+        let mysql_roles: Vec<(String, String)> = if self.kind == DatabaseKind::MariaDb {
             Vec::new()
         } else {
-            sqlx::query_as::<_, (String, String)>(
-                "SELECT DISTINCT FROM_USER, FROM_HOST FROM mysql.role_edges",
-            )
-            .fetch_all(&self.pool)
-            .await
-            // MySQL < 8 has no role support at all; treat that as "no roles"
-            // rather than failing the whole browse.
-            .unwrap_or_default()
+            sqlx::raw_sql("SELECT DISTINCT FROM_USER, FROM_HOST FROM mysql.role_edges")
+                .fetch_all(&mut *connection)
+                .await
+                .and_then(|rows| rows.iter().map(sqlx::FromRow::from_row).collect())
+                // Missing role metadata or failed decoding must not hide users.
+                .unwrap_or_default()
         };
+        drop(connection);
         let mut entries = rows
             .into_iter()
             .map(|row| {
@@ -5564,6 +5647,75 @@ mod tests {
     fn probe_query_avoids_the_reserved_database_alias() {
         assert!(PROBE_SQL.contains("AS current_database"));
         assert!(!PROBE_SQL.contains("AS database"));
+        assert!(PROBE_SQL.contains("CURRENT_USER()"));
+        assert!(!PROBE_SQL.contains("CURRENT_ROLE()"));
+    }
+
+    #[tokio::test]
+    async fn explorer_login_matches_first_table_page_when_configured() {
+        use super::{CatalogRequest, CatalogRequestKey, CatalogTarget, ObjectGroup};
+
+        for key in [
+            "LAZYDB_TEST_MYSQL_URL",
+            "LAZYDB_TEST_MARIADB_URL",
+            "LAZYDB_TEST_TIDB_URL",
+        ] {
+            let Some(url) = std::env::var(key).ok().filter(|url| !url.trim().is_empty()) else {
+                continue;
+            };
+            let imported = import_connection_url(&url, None).unwrap();
+            let profile = &imported.profile;
+            let database = profile.database.as_deref().unwrap();
+            let (adapter, login) = MySqlAdapter::connect_explorer_routed(
+                profile,
+                imported.transient_password.as_ref(),
+                ConnectionRoute::require_direct(profile).unwrap(),
+                database,
+            )
+            .await
+            .unwrap();
+            let server = adapter.probe().await.unwrap();
+            assert!(server.current_user.is_some());
+            assert_eq!(login.server, server);
+            let schema = CatalogId::new(profile.id, CatalogKind::Schema, [database, database]);
+            let request = CatalogRequest {
+                key: CatalogRequestKey {
+                    connection: ConnectionIdentity {
+                        profile_id: profile.id,
+                        generation: 1,
+                    },
+                    catalog_epoch: 1,
+                    request_id: 1,
+                    target: CatalogTarget::objects(schema, ObjectGroup::Tables).unwrap(),
+                    cursor: None,
+                },
+                scope: profile.catalog_scope.clone(),
+                page_size: 100,
+            };
+            let role: Option<String> = sqlx::query_scalar("SELECT CURRENT_ROLE()")
+                .fetch_one(&adapter.pool)
+                .await
+                .unwrap();
+            assert_eq!(
+                login.allow_cache,
+                matches!(role.as_deref(), None | Some("" | "NONE"))
+            );
+            let page = adapter.load_explorer_page(&request).await.unwrap();
+            let expected = page
+                .entries
+                .into_iter()
+                .map(|entry| (entry.qualified_name.object, None))
+                .collect();
+            assert_eq!(login.tables, Some(expected));
+
+            let mismatch = MySqlAdapter::login(&adapter.pool, profile.kind, Some("missing'"))
+                .await
+                .unwrap();
+            assert_eq!(mismatch.server, server);
+            assert!(mismatch.tables.is_none());
+            assert!(!mismatch.allow_cache);
+            adapter.close().await;
+        }
     }
 
     #[test]

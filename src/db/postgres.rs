@@ -5,6 +5,8 @@
 #![allow(clippy::obfuscated_if_else)]
 #![allow(clippy::redundant_closure)]
 
+mod query_edit;
+
 use std::{collections::HashMap, net::IpAddr, str::FromStr, time::Duration};
 
 use chrono::{DateTime, NaiveDate, NaiveDateTime, NaiveTime, Utc};
@@ -286,7 +288,9 @@ const RELATION_COLUMNS_SQL: &str = "SELECT a.attrelid AS relation_oid, a.attnum:
 pub struct PostgresAdapter {
     pool: PgPool,
     connection_id: Uuid,
+    read_only: bool,
     catalog_scope: CatalogScope,
+    current_database: String,
     server_version_num: i32,
     _route: ConnectionRoute,
 }
@@ -1344,18 +1348,20 @@ LIMIT 2001
         crate::db::principal_drop::PrincipalDropPlan::new(request, format!("DROP ROLE {name}"))
     }
 
+    pub(crate) const EXPLORER_GROUPS: &[ObjectGroup] = &[
+        ObjectGroup::Tables,
+        ObjectGroup::Views,
+        ObjectGroup::MaterializedViews,
+        ObjectGroup::Sequences,
+        ObjectGroup::Functions,
+        ObjectGroup::Procedures,
+        ObjectGroup::Types,
+    ];
+
     pub fn catalog_capabilities() -> CatalogCapabilities {
         CatalogCapabilities {
             namespace_model: NamespaceModel::DatabaseAndSchema,
-            top_level_groups: vec![
-                ObjectGroup::Tables,
-                ObjectGroup::Views,
-                ObjectGroup::MaterializedViews,
-                ObjectGroup::Sequences,
-                ObjectGroup::Functions,
-                ObjectGroup::Procedures,
-                ObjectGroup::Types,
-            ],
+            top_level_groups: Self::EXPLORER_GROUPS.to_vec(),
             column_metadata: ColumnMetadataCapabilities {
                 type_family: true,
                 default_expression: true,
@@ -3852,29 +3858,83 @@ LIMIT 2001
         password: Option<&SecretString>,
         route: ConnectionRoute,
     ) -> Result<Self, DatabaseError> {
+        Self::open(profile, password, route, None)
+            .await
+            .map(|(adapter, _)| adapter)
+    }
+
+    pub(crate) async fn connect_explorer_routed(
+        profile: &ConnectionProfile,
+        password: Option<&SecretString>,
+        route: ConnectionRoute,
+        schema: &str,
+    ) -> Result<(Self, super::ExplorerLogin), DatabaseError> {
+        Self::open(profile, password, route, Some(schema)).await
+    }
+
+    async fn open(
+        profile: &ConnectionProfile,
+        password: Option<&SecretString>,
+        route: ConnectionRoute,
+        schema: Option<&str>,
+    ) -> Result<(Self, super::ExplorerLogin), DatabaseError> {
         if profile.kind != DatabaseKind::Postgres {
             return Err(DatabaseError::configuration("profile is not PostgreSQL"));
         }
         let options =
             super::pgwire::connect_options_routed(profile, password, 5432, &route).await?;
 
+        // Authenticate once and run the checks on this very connection.
+        // Returning it to the pool between checks would add a health ping.
         let pool = PgPoolOptions::new()
             .max_connections(6)
             .acquire_timeout(Duration::from_secs(10))
-            .connect_with(options)
+            .connect_lazy_with(options);
+        let mut connection = pool
+            .acquire()
             .await
             .map_err(|error| DatabaseError::from_sqlx(error, ErrorCategory::Network))?;
-        let server_version =
-            match sqlx::query_scalar::<_, i32>("SELECT current_setting('server_version_num')::int")
-                .fetch_one(&pool)
-                .await
+        let preview = if let Some(schema) = schema {
+            // Catalog permissions or a slow catalog must not prevent login.
+            match tokio::time::timeout(
+                Duration::from_secs(2),
+                Self::explorer_login(&mut connection, schema),
+            )
+            .await
             {
-                Ok(version) => version,
-                Err(error) => {
-                    pool.close().await;
-                    return Err(DatabaseError::from_sqlx(error, ErrorCategory::Network));
+                Ok(result) => result.ok(),
+                Err(_) => {
+                    // A timed-out statement may still be running on the wire.
+                    // Do not wait for it to drain before the fallback probe.
+                    drop(connection.detach());
+                    connection = pool
+                        .acquire()
+                        .await
+                        .map_err(|error| DatabaseError::from_sqlx(error, ErrorCategory::Network))?;
+                    None
                 }
-            };
+            }
+        } else {
+            None
+        };
+        let (server_version, login) = match preview {
+            Some(login) => login,
+            None => {
+                let row = (&mut *connection)
+                    .fetch_one(Self::LOGIN_SQL)
+                    .await
+                    .map_err(|error| DatabaseError::from_sqlx(error, ErrorCategory::Network))?;
+                (
+                    row.try_get("server_version_num").map_err(decode_error)?,
+                    super::ExplorerLogin {
+                        server: Self::probe_info(&row)?,
+                        tables: None,
+                        allow_cache: false,
+                    },
+                )
+            }
+        };
+        drop(connection);
         if !supports_server_version(server_version) {
             pool.close().await;
             return Err(DatabaseError {
@@ -3887,13 +3947,18 @@ LIMIT 2001
             });
         }
         close_pool_on_tunnel_failure(&route, pool.clone());
-        Ok(Self {
-            pool,
-            connection_id: profile.id,
-            catalog_scope: profile.catalog_scope.clone(),
-            server_version_num: server_version,
-            _route: route,
-        })
+        Ok((
+            Self {
+                pool,
+                connection_id: profile.id,
+                read_only: profile.read_only,
+                catalog_scope: profile.catalog_scope.clone(),
+                current_database: login.server.database.clone(),
+                server_version_num: server_version,
+                _route: route,
+            },
+            login,
+        ))
     }
 
     pub fn mutation_capabilities(&self) -> CatalogMutationCapabilities {
@@ -3912,12 +3977,69 @@ LIMIT 2001
             .fetch_one(&self.pool)
             .await
             .map_err(|error| DatabaseError::from_sqlx(error, ErrorCategory::Network))?;
+        Self::probe_info(&row)
+    }
+
+    fn probe_info(row: &PgRow) -> Result<ServerInfo, DatabaseError> {
         Ok(ServerInfo {
             kind: DatabaseKind::Postgres,
             version: row.try_get("version").map_err(decode_error)?,
             database: row.try_get("database").map_err(decode_error)?,
             current_user: Some(row.try_get("current_user").map_err(decode_error)?),
         })
+    }
+
+    const LOGIN_SQL: &str = "SELECT pg_catalog.current_setting('server_version_num')::int AS server_version_num, \
+        pg_catalog.version() AS version, pg_catalog.current_database() AS database, current_user AS current_user";
+
+    async fn explorer_login(
+        connection: &mut PgConnection,
+        schema: &str,
+    ) -> Result<(i32, super::ExplorerLogin), DatabaseError> {
+        // Only these two constant expressions enter the statement. The common
+        // public path uses the simple protocol (no prepare round trip). Custom
+        // identifiers, including quoted names, are always bound as values.
+        let namespace = if schema == "public" { "'public'" } else { "$1" };
+        let sql = AssertSqlSafe(format!(
+            r#"SELECT probe.*, n.nspname AS namespace, c.relname AS table_name, c.oid::text AS table_oid
+               FROM ({}) probe
+               LEFT JOIN pg_catalog.pg_namespace n ON n.nspname={namespace}
+                 AND n.nspname <> 'information_schema' AND n.nspname NOT LIKE 'pg\_%' ESCAPE '\'
+               LEFT JOIN pg_catalog.pg_class c ON c.relnamespace=n.oid AND c.relkind IN ('r','p')
+               ORDER BY c.relname COLLATE "C", c.oid LIMIT 100"#,
+            Self::LOGIN_SQL
+        ));
+        let rows = if schema == "public" {
+            connection.fetch_all(sql).await
+        } else {
+            sqlx::query(sql).bind(schema).fetch_all(connection).await
+        }
+        .map_err(sql_error)?;
+        let first = rows
+            .first()
+            .ok_or_else(|| catalog_internal("PostgreSQL probe returned no server identity"))?;
+        let version = first.try_get("server_version_num").map_err(decode_error)?;
+        let server = Self::probe_info(first)?;
+        let present = first
+            .try_get::<Option<String>, _>("namespace")
+            .map_err(decode_error)?
+            .as_deref()
+            == Some(schema);
+        let mut tables = Vec::with_capacity(rows.len());
+        for row in rows {
+            if let Some(name) = row.try_get("table_name").map_err(decode_error)? {
+                let oid = row.try_get("table_oid").map_err(decode_error)?;
+                tables.push((name, Some(oid)));
+            }
+        }
+        Ok((
+            version,
+            super::ExplorerLogin {
+                server,
+                tables: present.then_some(tables),
+                allow_cache: true,
+            },
+        ))
     }
 
     pub async fn discover_catalog_scope(&self) -> Result<CatalogDiscovery, DatabaseError> {
@@ -4038,14 +4160,13 @@ LIMIT 2001
         sql: &str,
         budget: impl Into<crate::db::query::QueryOptions>,
     ) -> Result<QueryOutcome, DatabaseError> {
-        super::pgwire::execute_pool(
-            &self.pool,
-            super::pgwire::Server::Postgres,
-            sql,
-            budget,
-            &self._route,
-        )
-        .await
+        let options = budget.into();
+        let server = if !self.read_only && options.stream.is_some() {
+            super::pgwire::Server::PostgresConsole(self)
+        } else {
+            super::pgwire::Server::Postgres
+        };
+        super::pgwire::execute_pool(&self.pool, server, sql, options, &self._route).await
     }
 
     pub(crate) async fn execute_connection(
@@ -4102,6 +4223,46 @@ LIMIT 2001
             .ok_or_else(|| DatabaseError::configuration("catalog mutation plan has no statements"))
     }
 
+    /// Each Explorer list reads one statement snapshot. Detail requests and
+    /// consumers requiring exact object counts keep the read-only transaction.
+    pub(crate) async fn load_explorer_page(
+        &self,
+        request: &CatalogRequest,
+    ) -> Result<CatalogPage, DatabaseError> {
+        request
+            .validate_for_profile(self.connection_id)
+            .map_err(DatabaseError::invalid_catalog_request)?;
+        match &request.key.target {
+            CatalogTarget::Databases => self.database_page(request, &self.current_database),
+            CatalogTarget::Schemas { database } => {
+                self.load_schema_page(&mut *self.catalog_connection().await?, request, database)
+                    .await
+            }
+            CatalogTarget::Groups { schema } => {
+                self.load_group_page(&mut *self.catalog_connection().await?, request, schema)
+                    .await
+            }
+            CatalogTarget::Objects { schema, group } if Self::EXPLORER_GROUPS.contains(group) => {
+                self.load_object_page(
+                    &mut *self.catalog_connection().await?,
+                    request,
+                    schema,
+                    *group,
+                    false,
+                )
+                .await
+            }
+            _ => self.load_catalog_page(request).await,
+        }
+    }
+
+    async fn catalog_connection(&self) -> Result<PoolConnection<Postgres>, DatabaseError> {
+        self.pool
+            .acquire()
+            .await
+            .map_err(|error| DatabaseError::from_sqlx(error, ErrorCategory::Network))
+    }
+
     pub async fn load_catalog_page(
         &self,
         request: &CatalogRequest,
@@ -4122,11 +4283,7 @@ LIMIT 2001
             ));
         }
 
-        let mut connection = self
-            .pool
-            .acquire()
-            .await
-            .map_err(|error| DatabaseError::from_sqlx(error, ErrorCategory::Network))?;
+        let mut connection = self.catalog_connection().await?;
         let mut transaction = connection
             .begin()
             .await
@@ -4146,7 +4303,7 @@ LIMIT 2001
                     .await
             }
             CatalogTarget::Objects { schema, group } => {
-                self.load_object_page(&mut transaction, request, schema, *group)
+                self.load_object_page(&mut transaction, request, schema, *group, true)
                     .await
             }
             CatalogTarget::ProjectionChildren { .. } => Err(DatabaseError::unsupported(
@@ -5064,15 +5221,19 @@ LIMIT 2001
             .fetch_one(&mut *connection)
             .await
             .map_err(sql_error)?;
-        let mut entries = if request.scope.allows_database(&database) {
+        self.database_page(request, &database)
+    }
+
+    fn database_page(
+        &self,
+        request: &CatalogRequest,
+        database: &str,
+    ) -> Result<CatalogPage, DatabaseError> {
+        let mut entries = if request.scope.allows_database(database) {
             vec![
                 CatalogEntry::database(
-                    CatalogId::new(
-                        self.connection_id,
-                        CatalogKind::Database,
-                        [database.clone()],
-                    ),
-                    qualified_database(&database),
+                    CatalogId::new(self.connection_id, CatalogKind::Database, [database]),
+                    qualified_database(database),
                     "database",
                     OptionalMetadata::Supported(None),
                     true,
@@ -5098,66 +5259,81 @@ LIMIT 2001
         request: &CatalogRequest,
         database_id: &CatalogId,
     ) -> Result<CatalogPage, DatabaseError> {
-        let database = self
-            .verify_database(connection, database_id, &request.key.target)
-            .await?;
-        let selected = selected_schemas(request, &database);
-        let rows = match selected {
-            Some(schemas) => {
-                sqlx::query(
-                    "SELECT n.oid::bigint AS oid, n.nspname AS name, obj_description(n.oid, 'pg_namespace') AS comment \
-                     FROM pg_namespace n WHERE n.nspname <> 'information_schema' \
-                     AND n.nspname NOT LIKE 'pg\\_%' ESCAPE '\\' AND n.nspname = ANY($1) \
-                     ORDER BY n.nspname COLLATE \"C\", n.oid",
-                )
-                .bind(schemas)
-                .fetch_all(&mut *connection)
-                .await
-            }
-            None => {
-                sqlx::query(
-                    "SELECT n.oid::bigint AS oid, n.nspname AS name, obj_description(n.oid, 'pg_namespace') AS comment \
-                     FROM pg_namespace n WHERE n.nspname <> 'information_schema' \
-                     AND n.nspname NOT LIKE 'pg\\_%' ESCAPE '\\' \
-                     ORDER BY n.nspname COLLATE \"C\", n.oid",
-                )
-                .fetch_all(&mut *connection)
-                .await
-            }
-        }
+        let [database] = database_id.native_path.as_slice() else {
+            return Err(catalog_target_not_found(&request.key.target));
+        };
+        let cursor = request
+            .key
+            .cursor
+            .as_ref()
+            .map(CatalogCursor::keyset_parts)
+            .transpose()
+            .map_err(DatabaseError::invalid_catalog_request)?;
+        // Keep the exact count contract for non-interactive consumers, but
+        // transfer only the requested names and comments, even on later pages.
+        let rows = sqlx::query(
+            r#"WITH namespaces AS (
+                SELECT oid, nspname FROM pg_catalog.pg_namespace
+                WHERE nspname <> 'information_schema' AND nspname NOT LIKE 'pg\_%' ESCAPE '\'
+                  AND ($1::text[] IS NULL OR nspname = ANY($1))
+            )
+            SELECT totals.total, page.nspname AS name,
+                   pg_catalog.obj_description(page.oid, 'pg_namespace') AS comment
+            FROM (SELECT COUNT(*) AS total FROM namespaces) totals
+            LEFT JOIN (
+                SELECT oid, nspname FROM namespaces
+                WHERE $2::text IS NULL OR (nspname COLLATE "C", nspname COLLATE "C") > ($2, $3::text)
+                ORDER BY nspname COLLATE "C" LIMIT $4
+            ) page ON true
+            WHERE pg_catalog.current_database() = $5
+            ORDER BY page.nspname COLLATE "C""#,
+        )
+        .bind(selected_schemas(request, database))
+        .bind(cursor.map(|(name, _)| name))
+        .bind(cursor.map(|(_, tie)| tie))
+        .bind(page_limit(request.page_size)?)
+        .bind(database)
+        .fetch_all(&mut *connection)
+        .await
         .map_err(sql_error)?;
-        let database_parent = CatalogId::new(
-            self.connection_id,
-            CatalogKind::Database,
-            [database.clone()],
-        );
-        let mut entries = rows
-            .into_iter()
-            .map(|row| {
-                let name: String = row.try_get("name").map_err(decode_error)?;
-                let comment: Option<String> = row.try_get("comment").map_err(decode_error)?;
+        let first = rows
+            .first()
+            .ok_or_else(|| catalog_target_not_found(&request.key.target))?;
+        let total_count = CatalogCount::Exact(non_negative_count(
+            first.try_get("total").map_err(decode_error)?,
+        )?);
+        let mut entries = Vec::with_capacity(rows.len());
+        for row in rows {
+            let Some(name) = row
+                .try_get::<Option<String>, _>("name")
+                .map_err(decode_error)?
+            else {
+                continue;
+            };
+            let comment: Option<String> = row.try_get("comment").map_err(decode_error)?;
+            entries.push(
                 CatalogEntry::schema(
                     CatalogId::new(
                         self.connection_id,
                         CatalogKind::Schema,
                         [database.clone(), name.clone()],
                     ),
-                    database_parent.clone(),
-                    qualified_schema(&database, &name),
+                    database_id.clone(),
+                    qualified_schema(database, &name),
                     "schema",
                     OptionalMetadata::Supported(comment),
                     true,
                 )
-                .map_err(catalog_invariant)
-            })
-            .collect::<Result<Vec<_>, DatabaseError>>()?;
-        let total_count = exact_count(entries.len())?;
-        let next_cursor = paginate_in_memory(
+                .map_err(catalog_invariant)?,
+            );
+        }
+        let next_cursor = finalize_keyset_page(
             &mut entries,
-            request,
+            request.page_size,
             |entry| entry.qualified_name.object.clone(),
             |entry| entry.qualified_name.object.clone(),
-        )?;
+        )
+        .map_err(catalog_invariant)?;
         CatalogPage::new(request, entries, total_count, next_cursor).map_err(catalog_invariant)
     }
 
@@ -5167,23 +5343,38 @@ LIMIT 2001
         request: &CatalogRequest,
         schema_id: &CatalogId,
     ) -> Result<CatalogPage, DatabaseError> {
-        let (_, schema) = self
-            .verify_schema(connection, schema_id, &request.key.target)
-            .await?;
+        let [database, schema] = schema_id.native_path.as_slice() else {
+            return Err(catalog_target_not_found(&request.key.target));
+        };
         let row = sqlx::query(
-            "SELECT \
-             (SELECT COUNT(*) FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname=$1 AND c.relkind IN ('r','p'))::bigint AS tables, \
-             (SELECT COUNT(*) FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname=$1 AND c.relkind='v')::bigint AS views, \
-             (SELECT COUNT(*) FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname=$1 AND c.relkind='m')::bigint AS materialized_views, \
-             (SELECT COUNT(*) FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname=$1 AND c.relkind='S')::bigint AS sequences, \
-              (SELECT COUNT(*) FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace WHERE n.nspname=$1 AND p.prokind='f' AND NOT EXISTS (SELECT 1 FROM pg_trigger tr WHERE tr.tgfoid=p.oid))::bigint AS functions, \
-             (SELECT COUNT(*) FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace WHERE n.nspname=$1 AND p.prokind='p')::bigint AS procedures, \
-             (SELECT COUNT(*) FROM pg_type t JOIN pg_namespace n ON n.oid=t.typnamespace WHERE n.nspname=$1 AND t.typtype IN ('e','d') AND t.typisdefined AND t.typelem=0)::bigint AS types",
+            r#"SELECT relations.*, routines.*,
+                   (SELECT COUNT(*) FROM pg_catalog.pg_type t
+                    WHERE t.typnamespace=n.oid AND t.typtype IN ('e','d')
+                      AND t.typisdefined AND t.typelem=0) AS types
+               FROM pg_catalog.pg_namespace n
+               CROSS JOIN LATERAL (
+                   SELECT COUNT(*) FILTER (WHERE c.relkind IN ('r','p')) AS tables,
+                          COUNT(*) FILTER (WHERE c.relkind='v') AS views,
+                          COUNT(*) FILTER (WHERE c.relkind='m') AS materialized_views,
+                          COUNT(*) FILTER (WHERE c.relkind='S') AS sequences
+                   FROM pg_catalog.pg_class c WHERE c.relnamespace=n.oid
+               ) relations
+               CROSS JOIN LATERAL (
+                   SELECT COUNT(*) FILTER (WHERE p.prokind='f' AND NOT EXISTS (
+                             SELECT 1 FROM pg_catalog.pg_trigger tr WHERE tr.tgfoid=p.oid
+                          )) AS functions,
+                          COUNT(*) FILTER (WHERE p.prokind='p') AS procedures
+                   FROM pg_catalog.pg_proc p WHERE p.pronamespace=n.oid
+               ) routines
+               WHERE pg_catalog.current_database()=$1 AND n.nspname=$2
+                 AND n.nspname <> 'information_schema' AND n.nspname NOT LIKE 'pg\_%' ESCAPE '\'"#,
         )
-        .bind(&schema)
-        .fetch_one(&mut *connection)
+        .bind(database)
+        .bind(schema)
+        .fetch_optional(&mut *connection)
         .await
-        .map_err(sql_error)?;
+        .map_err(sql_error)?
+        .ok_or_else(|| catalog_target_not_found(&request.key.target))?;
         let mut summaries = Vec::new();
         for (group, column) in [
             (ObjectGroup::Tables, "tables"),
@@ -5217,13 +5408,14 @@ LIMIT 2001
         request: &CatalogRequest,
         schema_id: &CatalogId,
         group: ObjectGroup,
+        require_total: bool,
     ) -> Result<CatalogPage, DatabaseError> {
-        let (database, schema) = self
-            .verify_schema(connection, schema_id, &request.key.target)
-            .await?;
+        let [database, schema] = schema_id.native_path.as_slice() else {
+            return Err(catalog_target_not_found(&request.key.target));
+        };
         let (source, predicate, kind, native_kind, expandable) = match group {
             ObjectGroup::Tables => (
-                "pg_class c",
+                "pg_catalog.pg_class c",
                 "c.relkind IN ('r','p')",
                 CatalogKind::Table,
                 "table",
@@ -5242,42 +5434,42 @@ LIMIT 2001
                 ));
             }
             ObjectGroup::Views => (
-                "pg_class c",
+                "pg_catalog.pg_class c",
                 "c.relkind='v'",
                 CatalogKind::View,
                 "view",
                 true,
             ),
             ObjectGroup::MaterializedViews => (
-                "pg_class c",
+                "pg_catalog.pg_class c",
                 "c.relkind='m'",
                 CatalogKind::MaterializedView,
                 "materialized_view",
                 true,
             ),
             ObjectGroup::Sequences => (
-                "pg_class c",
+                "pg_catalog.pg_class c",
                 "c.relkind='S'",
                 CatalogKind::Sequence,
                 "sequence",
                 false,
             ),
             ObjectGroup::Functions => (
-                "pg_proc c",
-                "c.prokind='f' AND NOT EXISTS (SELECT 1 FROM pg_trigger tr WHERE tr.tgfoid=c.oid)",
+                "pg_catalog.pg_proc c",
+                "c.prokind='f' AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_trigger tr WHERE tr.tgfoid=c.oid)",
                 CatalogKind::Function,
                 "function",
                 false,
             ),
             ObjectGroup::Procedures => (
-                "pg_proc c",
+                "pg_catalog.pg_proc c",
                 "c.prokind='p'",
                 CatalogKind::Procedure,
                 "procedure",
                 false,
             ),
             ObjectGroup::Types => (
-                "pg_type c",
+                "pg_catalog.pg_type c",
                 "c.typtype IN ('e','d') AND c.typisdefined AND c.typelem=0",
                 CatalogKind::Type,
                 "type",
@@ -5300,15 +5492,6 @@ LIMIT 2001
             ObjectGroup::Types => "c.typname",
             _ => "c.relname",
         };
-        let count_sql = format!(
-            "SELECT COUNT(*)::bigint FROM {source} JOIN pg_namespace n ON n.oid={namespace_column} WHERE n.nspname=$1 AND {predicate}"
-        );
-        let count: i64 = sqlx::query_scalar(AssertSqlSafe(count_sql))
-            .bind(&schema)
-            .fetch_one(&mut *connection)
-            .await
-            .map_err(sql_error)?;
-        let total_count = CatalogCount::Exact(non_negative_count(count)?);
         let cursor = request
             .key
             .cursor
@@ -5318,24 +5501,46 @@ LIMIT 2001
             .map_err(DatabaseError::invalid_catalog_request)?;
         let limit = page_limit(request.page_size)?;
         let description = match group {
-            ObjectGroup::Functions | ObjectGroup::Procedures => "obj_description(c.oid, 'pg_proc')",
-            ObjectGroup::Types => "obj_description(c.oid, 'pg_type')",
-            _ => "obj_description(c.oid, 'pg_class')",
+            ObjectGroup::Functions | ObjectGroup::Procedures => {
+                "pg_catalog.obj_description(c.oid, 'pg_proc')"
+            }
+            ObjectGroup::Types => "pg_catalog.obj_description(c.oid, 'pg_type')",
+            _ => "pg_catalog.obj_description(c.oid, 'pg_class')",
         };
+        let after_oid = cursor
+            .map(|(_, tie)| tie.parse::<u32>().map(Oid))
+            .transpose()
+            .map_err(|_| {
+                DatabaseError::invalid_catalog_request(CatalogValidationError::MalformedCursor)
+            })?;
+        // The left join distinguishes an empty (or exhausted) group from a
+        // missing schema. Keep the keyset predicate in ON to retain that row.
         let select = format!(
-            "SELECT c.oid::bigint AS oid, {name_column} AS name, {description} AS comment FROM {source} JOIN pg_namespace n ON n.oid={namespace_column} WHERE n.nspname=$1 AND {predicate}"
+            r#"SELECT c.oid::bigint AS oid, {name_column} AS name, {description} AS comment
+               FROM pg_catalog.pg_namespace n
+               LEFT JOIN {source} ON {namespace_column}=n.oid AND {predicate}
+                 AND ($3::text IS NULL OR ({name_column} COLLATE "C", c.oid) > ($3, $4::oid))
+               WHERE pg_catalog.current_database()=$1 AND n.nspname=$2
+                 AND n.nspname <> 'information_schema' AND n.nspname NOT LIKE 'pg\_%' ESCAPE '\'
+               ORDER BY {name_column} COLLATE "C", c.oid LIMIT $5"#
         );
-        let rows = if let Some((sort_key, tie_breaker)) = cursor {
-            let oid = tie_breaker.parse::<i64>().map_err(|_| DatabaseError::invalid_catalog_request(CatalogValidationError::MalformedCursor))?;
-            let sql = format!("{select} AND (({name_column} COLLATE \"C\") > ($2 COLLATE \"C\") OR ({name_column} COLLATE \"C\") = ($2 COLLATE \"C\") AND c.oid > $3::oid) ORDER BY {name_column} COLLATE \"C\", c.oid LIMIT $4");
-            sqlx::query(AssertSqlSafe(sql)).bind(&schema).bind(sort_key).bind(oid).bind(limit).fetch_all(&mut *connection).await
-        } else {
-            let sql = format!("{select} ORDER BY {name_column} COLLATE \"C\", c.oid LIMIT $2");
-            sqlx::query(AssertSqlSafe(sql)).bind(&schema).bind(limit).fetch_all(&mut *connection).await
-        }.map_err(sql_error)?;
+        let rows = sqlx::query(AssertSqlSafe(select))
+            .bind(database)
+            .bind(schema)
+            .bind(cursor.map(|(key, _)| key))
+            .bind(after_oid)
+            .bind(limit)
+            .fetch_all(&mut *connection)
+            .await
+            .map_err(sql_error)?;
+        if rows.is_empty() {
+            return Err(catalog_target_not_found(&request.key.target));
+        }
         let mut entries = Vec::with_capacity(rows.len());
         for row in rows {
-            let oid: i64 = row.try_get("oid").map_err(decode_error)?;
+            let Some(oid) = row.try_get::<Option<i64>, _>("oid").map_err(decode_error)? else {
+                continue;
+            };
             let name: String = row.try_get("name").map_err(decode_error)?;
             let comment: Option<String> = row.try_get("comment").map_err(decode_error)?;
             let id = CatalogId::new(
@@ -5348,7 +5553,7 @@ LIMIT 2001
                     oid.to_string(),
                 ],
             );
-            let qualified = qualified_object(&database, &schema, &name);
+            let qualified = qualified_object(database, schema, &name);
             let entry = if kind.is_relation() {
                 CatalogEntry::relation(
                     id,
@@ -5385,6 +5590,22 @@ LIMIT 2001
             },
         )
         .map_err(catalog_invariant)?;
+        let total_count = if cursor.is_none() && next_cursor.is_none() {
+            exact_count(entries.len())?
+        } else if require_total {
+            let count_sql = format!(
+                "SELECT COUNT(*) FROM {source} JOIN pg_catalog.pg_namespace n ON n.oid={namespace_column} WHERE n.nspname=$1 AND {predicate}"
+            );
+            let count: i64 = sqlx::query_scalar(AssertSqlSafe(count_sql))
+                .bind(schema)
+                .fetch_one(&mut *connection)
+                .await
+                .map_err(sql_error)?;
+            CatalogCount::Exact(non_negative_count(count)?)
+        } else {
+            // Explorer receives the total from the separate group summary.
+            CatalogCount::Unknown
+        };
         CatalogPage::new(request, entries, total_count, next_cursor).map_err(catalog_invariant)
     }
 
@@ -5630,54 +5851,6 @@ LIMIT 2001
             );
         }
         Ok(entries)
-    }
-
-    async fn verify_database(
-        &self,
-        connection: &mut PgConnection,
-        database_id: &CatalogId,
-        target: &CatalogTarget,
-    ) -> Result<String, DatabaseError> {
-        let current: String = sqlx::query_scalar("SELECT current_database()")
-            .fetch_one(&mut *connection)
-            .await
-            .map_err(sql_error)?;
-        if matches!(database_id.native_path.as_slice(), [database] if database == &current) {
-            Ok(current)
-        } else {
-            Err(catalog_target_not_found(target))
-        }
-    }
-
-    async fn verify_schema(
-        &self,
-        connection: &mut PgConnection,
-        schema_id: &CatalogId,
-        target: &CatalogTarget,
-    ) -> Result<(String, String), DatabaseError> {
-        let (database, schema) = match schema_id.native_path.as_slice() {
-            [database, schema] => (database.as_str(), schema.as_str()),
-            _ => return Err(catalog_target_not_found(target)),
-        };
-        let current: String = sqlx::query_scalar("SELECT current_database()")
-            .fetch_one(&mut *connection)
-            .await
-            .map_err(sql_error)?;
-        if database != current {
-            return Err(catalog_target_not_found(target));
-        }
-        let exists: bool = sqlx::query_scalar(
-            "SELECT EXISTS(SELECT 1 FROM pg_namespace WHERE nspname=$1 AND nspname <> 'information_schema' AND nspname NOT LIKE 'pg\\_%' ESCAPE '\\')",
-        )
-        .bind(schema)
-        .fetch_one(&mut *connection)
-        .await
-        .map_err(sql_error)?;
-        if exists {
-            Ok((current, schema.to_owned()))
-        } else {
-            Err(catalog_target_not_found(target))
-        }
     }
 
     async fn verify_relation(
@@ -6628,7 +6801,6 @@ impl TransactionBackend for PostgresTransactionBackend {
                 });
             }
             RelationMutation::UpdateCell(ref update) => {
-                validate_postgres_mutation_relation(&mut self.connection, &request).await?;
                 let Some((column_name, _, _)) = columns.get(update.column) else {
                     return Err(TransactionError(
                         "PostgreSQL update column is out of range".into(),
@@ -6639,47 +6811,34 @@ impl TransactionBackend for PostgresTransactionBackend {
                         "PostgreSQL row locator is malformed".into(),
                     ));
                 }
-                let primary_key_columns = request
-                    .metadata
-                    .primary_key
-                    .iter()
-                    .map(|name| {
-                        columns
-                            .iter()
-                            .position(|(column, _, _)| column == name)
-                            .ok_or_else(|| {
-                                TransactionError("PostgreSQL primary key column is missing".into())
-                            })
-                    })
-                    .collect::<Result<Vec<_>, _>>()?;
+                let primary_key_columns =
+                    primary_key_indexes(columns, &request.metadata.primary_key)?;
                 if primary_key_columns != update.row.columns {
                     return Err(TransactionError(
                         "PostgreSQL row locator must contain the primary key columns in order"
                             .into(),
                     ));
                 }
-                if update
-                    .row
-                    .columns
-                    .iter()
-                    .any(|index| *index >= columns.len())
-                {
-                    return Err(TransactionError(
-                        "PostgreSQL row locator column is out of range".into(),
-                    ));
-                }
+                validate_postgres_mutation_relation(&mut self.connection, &request).await?;
 
                 let quoted_column = quote_identifier(column_name);
+                // JSON has no equality operator. Compare exactly the text we
+                // showed and bind as text so PostgreSQL, not a JSON value
+                // round-trip, handles whitespace, duplicate keys and numbers.
+                let native = &columns[update.column].1;
+                let assignment = postgres_parameter_type(native, PgParameterMode::Assignment)?;
+                let is_json = matches!(assignment, PgParameterType::Json | PgParameterType::Jsonb);
+                let bind_type = if is_json { "text" } else { native };
+                let text_cast = if is_json { "::text" } else { "" };
                 let mut sql = format!("UPDATE {quoted_table} SET {quoted_column} = ");
                 let mut bind_count = 1;
                 match &update.value {
                     InputValue::Default => sql.push_str("DEFAULT"),
                     InputValue::Null | InputValue::Value(_) => {
-                        sql.push_str(&postgres_placeholder(
-                            bind_count,
-                            &columns[update.column].1,
-                            PgParameterMode::Assignment,
-                        )?);
+                        sql.push_str(&format!(
+                            "${bind_count}{text_cast}::{}",
+                            assignment.cast_name()
+                        ));
                         bind_count += 1;
                     }
                 }
@@ -6699,33 +6858,22 @@ impl TransactionBackend for PostgresTransactionBackend {
                     ));
                     bind_count += 1;
                 }
-                if !update.row.columns.is_empty() {
-                    sql.push_str(" AND ");
-                }
                 sql.push_str(&format!(
-                    "{quoted_column} IS NOT DISTINCT FROM {}",
-                    postgres_placeholder(
-                        bind_count,
-                        &columns[update.column].1,
-                        PgParameterMode::Equality,
-                    )?
+                    " AND {quoted_column}{text_cast} IS NOT DISTINCT FROM {}",
+                    postgres_placeholder(bind_count, bind_type, PgParameterMode::Equality)?
                 ));
                 sql.push_str(" RETURNING *, xmin::text AS \"__lazydb_row_version\"");
 
                 let mut query = sqlx::query(AssertSqlSafe(sql));
                 match &update.value {
                     InputValue::Default => {}
-                    InputValue::Null => {
-                        query = bind_cell(query, &CellValue::Null, &columns[update.column].1)?
-                    }
-                    InputValue::Value(value) => {
-                        query = bind_cell(query, value, &columns[update.column].1)?
-                    }
+                    InputValue::Null => query = bind_cell(query, &CellValue::Null, bind_type)?,
+                    InputValue::Value(value) => query = bind_cell(query, value, bind_type)?,
                 }
                 for (column_index, value) in update.row.columns.iter().zip(&update.row.values) {
                     query = bind_cell(query, value, &columns[*column_index].1)?;
                 }
-                query = bind_cell(query, &update.original, &columns[update.column].1)?;
+                query = bind_cell(query, &update.original, bind_type)?;
                 let rows = query
                     .fetch_all(&mut *self.connection)
                     .await
@@ -6862,7 +7010,7 @@ fn primary_key_indexes(
 ) -> Result<Vec<usize>, TransactionError> {
     if primary_key.is_empty() {
         return Err(TransactionError(
-            "PostgreSQL deletes require a complete primary key".into(),
+            "PostgreSQL updates and deletes require a complete primary key".into(),
         ));
     }
     if primary_key.windows(2).any(|names| names[0] == names[1]) {
@@ -6967,12 +7115,36 @@ async fn validate_postgres_mutation_relation(
     let name = request.relation.native_path.get(2).ok_or_else(|| {
         TransactionError("PostgreSQL relation has an invalid table identity".into())
     })?;
+    // An ALTER TABLE can change both the locator and the column positions
+    // without changing the OID. Recheck the complete update fingerprint in
+    // the existing identity round trip. Keyless inserts remain independent.
+    let check_update = matches!(request.operation, RelationMutation::UpdateCell(_));
     let row = sqlx::query(
-        "SELECT c.relkind::text, c.relispartition, EXISTS (SELECT 1 FROM pg_inherits WHERE inhrelid = c.oid), EXISTS (SELECT 1 FROM pg_inherits WHERE inhparent = c.oid) FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE c.oid = $1::oid AND n.nspname = $2 AND c.relname = $3",
+        r#"SELECT c.relkind::text, c.relispartition,
+                  EXISTS (SELECT 1 FROM pg_catalog.pg_inherits WHERE inhrelid = c.oid),
+                  EXISTS (SELECT 1 FROM pg_catalog.pg_inherits WHERE inhparent = c.oid),
+                  $4::jsonb IS NULL OR (
+                      $4 = (SELECT pg_catalog.jsonb_agg(pg_catalog.jsonb_build_array(
+                                a.attname, pg_catalog.format_type(a.atttypid, a.atttypmod),
+                                NOT a.attnotnull) ORDER BY a.attnum)
+                            FROM pg_catalog.pg_attribute a
+                            WHERE a.attrelid = c.oid AND a.attnum > 0 AND NOT a.attisdropped)
+                      AND $5::text[] = ARRAY(
+                          SELECT a.attname::text FROM pg_catalog.pg_constraint k
+                          CROSS JOIN LATERAL pg_catalog.unnest(k.conkey) WITH ORDINALITY AS p(num, pos)
+                          JOIN pg_catalog.pg_attribute a ON a.attrelid = k.conrelid AND a.attnum = p.num
+                          WHERE k.conrelid = c.oid AND k.contype = 'p' ORDER BY p.pos)
+                  ) AS current_shape
+           FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+           WHERE c.oid = $1::oid AND n.nspname = $2 AND c.relname = $3
+             AND pg_catalog.current_database() = $6"#,
     )
     .bind(oid as i64)
     .bind(schema)
     .bind(name)
+    .bind(check_update.then_some(Json(&request.metadata.columns)))
+    .bind(&request.metadata.primary_key)
+    .bind(&request.relation.native_path[0])
     .fetch_optional(&mut **connection)
     .await
     .map_err(|error| TransactionError(error.to_string()))?
@@ -6993,6 +7165,14 @@ async fn validate_postgres_mutation_relation(
         return Err(TransactionError(
             "PostgreSQL relation mutations are supported only for independent ordinary tables"
                 .into(),
+        ));
+    }
+    if !row
+        .try_get::<bool, _>("current_shape")
+        .map_err(|error| TransactionError(error.to_string()))?
+    {
+        return Err(TransactionError(
+            "PostgreSQL table columns or primary key changed; refresh before editing".into(),
         ));
     }
     Ok(())
@@ -7047,7 +7227,9 @@ impl PgParameterType {
             Self::Numeric => "numeric",
             Self::Text => "text",
             Self::Varchar => "varchar",
-            Self::Char => "char",
+            // A bare ::char cast truncates to one character, including in
+            // primary-key predicates. Let the target column enforce its width.
+            Self::Char => "pg_catalog.bpchar",
             Self::Date => "date",
             Self::Time => "time",
             Self::Timetz => "timetz",
@@ -7059,7 +7241,7 @@ impl PgParameterType {
             Self::Jsonb => "jsonb",
             Self::TextArray => "text[]",
             Self::VarcharArray => "varchar[]",
-            Self::CharArray => "char[]",
+            Self::CharArray => "pg_catalog.bpchar[]",
             Self::NameArray => "name[]",
             Self::Inet => "inet",
             Self::Cidr => "cidr",
@@ -8047,14 +8229,221 @@ mod tests {
                 .connect_lazy("postgres://localhost/test")
                 .unwrap(),
             connection_id: profile_id,
+            read_only: false,
             catalog_scope: crate::profile::CatalogScope::for_profile(
                 crate::profile::DatabaseKind::Postgres,
                 "test",
                 None,
             ),
+            current_database: "test".to_owned(),
             server_version_num,
             _route: ConnectionRoute::direct(),
         })
+    }
+
+    fn explorer_request(
+        profile_id: Uuid,
+        scope: super::CatalogScope,
+        target: super::CatalogTarget,
+    ) -> super::CatalogRequest {
+        super::CatalogRequest {
+            key: super::CatalogRequestKey {
+                connection: crate::identity::ConnectionIdentity {
+                    profile_id,
+                    generation: 1,
+                },
+                catalog_epoch: 1,
+                request_id: 1,
+                target,
+                cursor: None,
+            },
+            scope,
+            page_size: 1,
+        }
+    }
+
+    #[tokio::test]
+    async fn postgres_explorer_root_needs_no_live_pool_and_honors_scope() {
+        let id = Uuid::new_v4();
+        let crate::db::DatabaseConnection::Postgres(adapter) =
+            catalog_dispatch_connection(id, 120_000)
+        else {
+            unreachable!()
+        };
+        adapter.pool.close().await;
+        let mut request = explorer_request(
+            id,
+            adapter.catalog_scope.clone(),
+            super::CatalogTarget::Databases,
+        );
+        let page = adapter.load_explorer_page(&request).await.unwrap();
+        assert_eq!(page.entries[0].qualified_name.object, "test");
+        request.scope =
+            super::CatalogScope::for_profile(super::DatabaseKind::Postgres, "other", None);
+        assert!(
+            adapter
+                .load_explorer_page(&request)
+                .await
+                .unwrap()
+                .entries
+                .is_empty()
+        );
+        request.key.connection.profile_id = Uuid::new_v4();
+        assert!(adapter.load_explorer_page(&request).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn postgres_explorer_pages_match_catalog() {
+        use super::{CatalogCount, CatalogTarget, ObjectGroup, PostgresAdapter};
+        use crate::profile::{
+            CatalogScope, CatalogSelection, DatabaseScope, import_connection_url,
+        };
+        use futures_util::FutureExt;
+
+        let Ok(url) = std::env::var("LAZYDB_TEST_POSTGRES_URL") else {
+            return;
+        };
+        let imported = import_connection_url(&url, None).unwrap();
+        let adapter =
+            PostgresAdapter::connect(&imported.profile, imported.transient_password.as_ref())
+                .await
+                .unwrap();
+        let id = adapter.connection_id;
+        let database = &adapter.current_database;
+        let schema = format!("explorer_{}", Uuid::new_v4().simple());
+        let other = format!("{schema}_other");
+        let missing = format!("{schema}_missing");
+        let scope = CatalogScope {
+            databases: CatalogSelection::Selected(vec![DatabaseScope {
+                name: database.clone(),
+                schemas: CatalogSelection::Selected(vec![
+                    schema.clone(),
+                    other.clone(),
+                    missing.clone(),
+                ]),
+            }]),
+        };
+        let schema_id = CatalogId::new(id, CatalogKind::Schema, [database, &schema]);
+        let missing_id = CatalogId::new(id, CatalogKind::Schema, [database, &missing]);
+        adapter
+            .execute(&format!(
+                "CREATE SCHEMA {schema};
+             CREATE SCHEMA {other};
+             CREATE TABLE {schema}.a (id int);
+             COMMENT ON TABLE {schema}.a IS 'table comment';
+             CREATE TABLE {schema}.b (id int);
+             CREATE FUNCTION {schema}.f(int) RETURNS int LANGUAGE sql AS 'SELECT 1';
+             CREATE FUNCTION {schema}.f(text) RETURNS int LANGUAGE sql AS 'SELECT 2';"
+            ))
+            .await
+            .unwrap();
+        let check = std::panic::AssertUnwindSafe(async {
+            let root = CatalogId::new(id, CatalogKind::Database, [database]);
+            let server = adapter.probe().await.unwrap();
+            // The default schema uses the simple protocol. Verify it also
+            // returns the same account and version as the ordinary probe.
+            let (version, login) = PostgresAdapter::explorer_login(
+                &mut adapter.pool.acquire().await.unwrap(),
+                "public",
+            )
+            .await
+            .unwrap();
+            assert_eq!(version, adapter.server_version_num);
+            assert_eq!(login.server, server);
+            for namespace in [
+                other.as_str(),
+                missing.as_str(),
+                "missing'with.a.dot",
+                "information_schema",
+                "pg_catalog",
+            ] {
+                let mut connection = adapter.pool.acquire().await.unwrap();
+                let (version, login) =
+                    super::PostgresAdapter::explorer_login(&mut connection, namespace)
+                        .await
+                        .unwrap();
+                assert_eq!(version, adapter.server_version_num);
+                assert_eq!(login.server, server);
+                assert_eq!(login.tables, (namespace == other).then(Vec::new));
+            }
+            let (_, login) = super::PostgresAdapter::explorer_login(
+                &mut *adapter.pool.acquire().await.unwrap(),
+                &schema,
+            )
+            .await
+            .unwrap();
+            assert_eq!(login.server, server);
+            let tables = login.tables.unwrap();
+            let mut request = explorer_request(
+                id,
+                scope.clone(),
+                CatalogTarget::objects(schema_id.clone(), ObjectGroup::Tables).unwrap(),
+            );
+            request.page_size = 100;
+            let page = adapter.load_explorer_page(&request).await.unwrap();
+            let expected: Vec<_> = page
+                .entries
+                .into_iter()
+                .map(|entry| {
+                    (
+                        entry.qualified_name.object,
+                        entry.id.native_path.get(3).cloned(),
+                    )
+                })
+                .collect();
+            assert_eq!(tables, expected);
+            for (target, expected_count) in [
+                (CatalogTarget::schemas(root).unwrap(), 2),
+                (CatalogTarget::groups(schema_id.clone()).unwrap(), 7),
+                (
+                    CatalogTarget::objects(schema_id.clone(), ObjectGroup::Tables).unwrap(),
+                    2,
+                ),
+                (
+                    CatalogTarget::objects(schema_id.clone(), ObjectGroup::Functions).unwrap(),
+                    2,
+                ),
+                (
+                    CatalogTarget::objects(schema_id, ObjectGroup::Views).unwrap(),
+                    0,
+                ),
+            ] {
+                let mut request = explorer_request(id, scope.clone(), target);
+                let mut seen = 0;
+                loop {
+                    let exact = adapter.load_catalog_page(&request).await.unwrap();
+                    let page = adapter.load_explorer_page(&request).await.unwrap();
+                    assert_eq!(exact.total_count, CatalogCount::Exact(expected_count));
+                    assert_eq!(page.entries, exact.entries);
+                    assert_eq!(page.group_summaries, exact.group_summaries);
+                    assert_eq!(page.next_cursor, exact.next_cursor);
+                    seen += page.entries.len() + page.group_summaries.len();
+                    if page.next_cursor.is_none() {
+                        break;
+                    }
+                    request.key.cursor = page.next_cursor;
+                }
+                assert_eq!(seen as u64, expected_count);
+            }
+            for target in [
+                CatalogTarget::groups(missing_id.clone()).unwrap(),
+                CatalogTarget::objects(missing_id, ObjectGroup::Tables).unwrap(),
+            ] {
+                let request = explorer_request(id, scope.clone(), target);
+                let err = adapter.load_explorer_page(&request).await.unwrap_err();
+                assert_eq!(err.code.as_deref(), Some("catalog_target_not_found"));
+            }
+        })
+        .catch_unwind()
+        .await;
+        adapter
+            .execute(&format!("DROP SCHEMA {schema}, {other} CASCADE"))
+            .await
+            .unwrap();
+        adapter.close().await;
+        if let Err(panic) = check {
+            std::panic::resume_unwind(panic);
+        }
     }
 
     fn catalog_dispatch_request(
@@ -8494,11 +8883,13 @@ mod tests {
                 .connect_lazy("postgres://localhost/test")
                 .unwrap(),
             connection_id: Uuid::from_u128(1),
+            read_only: false,
             catalog_scope: crate::profile::CatalogScope::for_profile(
                 crate::profile::DatabaseKind::Postgres,
                 "test",
                 None,
             ),
+            current_database: "test".to_owned(),
             server_version_num: 120_000,
             _route: ConnectionRoute::direct(),
         };

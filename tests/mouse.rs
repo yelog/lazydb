@@ -152,6 +152,62 @@ fn mouse_down_drag_up_routes_selection_for_each_text_source() {
 }
 
 #[test]
+fn text_detail_drag_and_footer_buttons_use_the_rendered_coordinates() {
+    let mut app = App::new(Vec::new());
+    app.update(Action::OpenTextDetail(
+        lazydb::model::text_detail::TextDetailRequest::new(
+            "VALUE",
+            Uuid::nil(),
+            0,
+            "alpha beta",
+            "original",
+            None,
+        ),
+    ));
+    let mut ui = UiState::new();
+    let mut terminal = Terminal::new(TestBackend::new(100, 24)).unwrap();
+    terminal
+        .draw(|frame| ui::render_with_state(frame, &app, &mut ui))
+        .unwrap();
+    let start = ui.cursor.unwrap().position;
+    let down = mouse(MouseEventKind::Down(MouseButton::Left), start.x, start.y);
+    let drag = mouse(
+        MouseEventKind::Drag(MouseButton::Left),
+        start.x + 4,
+        start.y,
+    );
+    let up = mouse(MouseEventKind::Up(MouseButton::Left), start.x + 4, start.y);
+    app.update(map_mouse(down, &ui, &app).unwrap());
+    assert_eq!(map_mouse(drag, &ui, &app), None);
+    let copied = app.update(map_mouse(up, &ui, &app).unwrap());
+    assert!(
+        matches!(copied.as_slice(), [Command::WriteClipboard(payload)] if payload.text == "alpha")
+    );
+
+    for (target, label) in [
+        (HitTarget::TextDetailCopyAll, "Copy all"),
+        (HitTarget::TextDetailClose, "Close"),
+    ] {
+        let area = ui
+            .hit_regions
+            .iter()
+            .find(|r| r.target == target)
+            .unwrap()
+            .area;
+        let rendered = (area.x..area.right())
+            .map(|x| terminal.backend().buffer()[(x, area.y)].symbol())
+            .collect::<String>();
+        assert_eq!(rendered.trim(), label);
+    }
+    let all = app.update(click_action(&ui, &app, &HitTarget::TextDetailCopyAll));
+    assert!(
+        matches!(all.as_slice(), [Command::WriteClipboard(payload)] if payload.text == "original")
+    );
+    app.update(click_action(&ui, &app, &HitTarget::TextDetailClose));
+    assert!(app.overlay.is_none());
+}
+
+#[test]
 fn mouse_down_drag_up_routes_profile_input_selection() {
     let app = App::new(Vec::new());
     let mut ui = UiState::new();

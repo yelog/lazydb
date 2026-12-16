@@ -44,7 +44,7 @@ impl Tui {
     fn draw(&mut self, app: &mut App, runtime: &mut Runtime) -> std::io::Result<()> {
         self.keymap.set_sequence_width(self.terminal.size()?.width);
         self.rendered_sequence = self.keymap.sequence_state(app, Instant::now());
-        viewport::draw_with_ddl_viewport_sync(app, runtime, &mut self.state, |app, state| {
+        viewport::draw_with_editor_viewport_sync(app, runtime, &mut self.state, |app, state| {
             self.terminal.draw(|frame| {
                 ui::render_with_state_using_icons_sequence_and_theme(
                     frame,
@@ -226,6 +226,9 @@ pub async fn run_tui(cli: Cli) -> Result<RunOutcome> {
         Arc::new(NativeSecretStore),
         event_sender,
     );
+    app.catalog_cache =
+        crate::catalog_cache::CatalogCache::open(settings.explorer.catalog_cache, &paths.state_dir);
+    runtime.catalog_cache = app.catalog_cache.clone();
     runtime.set_data_operation_project_root(app.project.root.clone());
     if cli.read_only {
         runtime.set_data_operation_write_policy(crate::agent::policy::WritePolicy::Deny);
@@ -367,6 +370,7 @@ pub async fn run_tui(cli: Cli) -> Result<RunOutcome> {
         let _ = theme_task.await;
     }
     runtime.shutdown().await;
+    app.catalog_cache.flush();
     result.map(|restart_path| match restart_path {
         Some(executable) => RunOutcome::Restart { executable },
         None => RunOutcome::Exit,

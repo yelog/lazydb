@@ -202,7 +202,7 @@ fn predicate_for_kind(
         .join(" AND ")
 }
 
-fn quote_identifier(value: &str, kind: Option<DatabaseKind>) -> String {
+pub(super) fn quote_identifier(value: &str, kind: Option<DatabaseKind>) -> String {
     match kind {
         Some(DatabaseKind::MySql | DatabaseKind::MariaDb | DatabaseKind::TiDb) => {
             format!("`{}`", value.replace('`', "``"))
@@ -212,7 +212,7 @@ fn quote_identifier(value: &str, kind: Option<DatabaseKind>) -> String {
     }
 }
 
-fn quote_qualified_parts(parts: &[&str], kind: Option<DatabaseKind>) -> String {
+pub(super) fn quote_qualified_parts(parts: &[&str], kind: Option<DatabaseKind>) -> String {
     parts
         .iter()
         .map(|part| quote_identifier(part, kind))
@@ -220,7 +220,7 @@ fn quote_qualified_parts(parts: &[&str], kind: Option<DatabaseKind>) -> String {
         .join(".")
 }
 
-fn literal(value: &CellValue) -> String {
+pub(super) fn literal(value: &CellValue) -> String {
     match value {
         CellValue::Null => "NULL".into(),
         CellValue::Boolean(value) => value.to_string().to_ascii_uppercase(),

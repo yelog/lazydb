@@ -116,6 +116,12 @@ impl std::fmt::Debug for OracleAdapter {
 }
 
 impl OracleAdapter {
+    pub(crate) const EXPLORER_GROUPS: [ObjectGroup; 3] = [
+        ObjectGroup::Tables,
+        ObjectGroup::Views,
+        ObjectGroup::Sequences,
+    ];
+
     pub const fn catalog_drop_availability(kind: CatalogKind) -> CatalogMutationAvailability {
         match kind {
             CatalogKind::Table | CatalogKind::View | CatalogKind::Sequence => {
@@ -1394,6 +1400,7 @@ impl OracleAdapter {
                         truncated,
                         response_error: None,
                         bigquery: None,
+                        edit: None,
                     },
                 })
             })
@@ -1642,11 +1649,8 @@ struct OracleObjectGroup {
 
 #[cfg(feature = "driver-oracle")]
 fn oracle_object_groups() -> [OracleObjectGroup; 3] {
-    [
-        oracle_object_group(ObjectGroup::Tables).expect("Tables has an Oracle mapping"),
-        oracle_object_group(ObjectGroup::Views).expect("Views has an Oracle mapping"),
-        oracle_object_group(ObjectGroup::Sequences).expect("Sequences has an Oracle mapping"),
-    ]
+    OracleAdapter::EXPLORER_GROUPS
+        .map(|group| oracle_object_group(group).expect("Explorer group has an Oracle mapping"))
 }
 
 #[cfg(feature = "driver-oracle")]

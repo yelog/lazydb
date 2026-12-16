@@ -17,6 +17,11 @@ impl App {
         self.tabs
             .get_mut(self.active_tab)
             .and_then(|tab| match tab {
+                WorkspaceTab::Sql(tab)
+                    if tab.result_view == ResultView::Data && tab.result_write.is_none() =>
+                {
+                    tab.result_edit.as_mut().map(|session| &mut session.edit)
+                }
                 WorkspaceTab::Relation(tab) if tab.view == RelationView::Data => tab
                     .edit
                     .as_mut()
@@ -83,6 +88,9 @@ impl App {
     }
 
     pub(crate) fn relation_cell_clear_available(&self) -> bool {
+        if let Some(tab) = self.active_console_opt() {
+            return self.focus == Focus::Results && self.query_cell_available(tab).is_ok();
+        }
         let Some(WorkspaceTab::Relation(tab)) = self.tabs.get(self.active_tab) else {
             return false;
         };
@@ -112,6 +120,35 @@ impl App {
             return Vec::new();
         }
         if self.active_relation_is_tidb() {
+            return Vec::new();
+        }
+        if let Some(tab) = self.active_console_opt() {
+            if self.focus != Focus::Results || self.overlay.is_some() {
+                return Vec::new();
+            }
+            if let Err(reason) = self.query_cell_available(tab) {
+                self.notify_warning("Result set", reason);
+                return Vec::new();
+            }
+            let row = tab.grid.selected_row;
+            let column = tab.grid.selected_column;
+            if clear_to_null {
+                self.apply_relation_cell(row, column, Ok(Some(CellValue::Null)));
+                return Vec::new();
+            }
+            let session = tab.result_edit.as_ref().expect("editable result");
+            let value = &session.edit.rows[row].current[column];
+            let description = self
+                .active_sql_result()
+                .and_then(|result| result.columns.get(column))
+                .and_then(|column| {
+                    crate::model::cell_editor::classify_column_type(
+                        DatabaseKind::Postgres,
+                        &column.type_name,
+                    )
+                });
+            let input = CellEditorBuffer::from_value(value, description);
+            self.open_grid_cell(row, column, input);
             return Vec::new();
         }
         if self.active_relation_is_mongodb() {
@@ -176,6 +213,11 @@ impl App {
         } else {
             CellEditorBuffer::from_value(value, description)
         };
+        self.open_grid_cell(row, column, input);
+        Vec::new()
+    }
+
+    fn open_grid_cell(&mut self, row: usize, column: usize, input: CellEditorBuffer) {
         if let Some(edit) = self.relation_session_mut() {
             edit.mode = RelationGridMode::EditCell(Box::new(CellEditorState {
                 row,
@@ -184,7 +226,6 @@ impl App {
                 error: None,
             }));
         }
-        Vec::new()
     }
 
     /// Opens the document modal on the row under the cursor of a MongoDB
@@ -797,20 +838,18 @@ impl App {
         row_id: crate::model::relation_edit::EditableRowId,
         column: usize,
     ) -> Option<&crate::model::cell_editor::JsonBuffer> {
-        match self.tabs.get(self.active_tab) {
-            Some(WorkspaceTab::Relation(tab)) if tab.id == tab_id => {
-                tab.edit.as_ref().and_then(|edit| match &edit.mode {
-                    RelationGridMode::EditCell(state)
-                        if state.column == column
-                            && edit.rows.get(state.row).is_some_and(|row| row.id == row_id) =>
-                    {
-                        state.input.json_buffer()
-                    }
-                    _ => None,
-                })
-            }
-            _ => None,
+        let edit = self
+            .tabs
+            .get(self.active_tab)
+            .filter(|tab| tab.id() == tab_id)?
+            .grid_edit()?;
+        let RelationGridMode::EditCell(state) = &edit.mode else {
+            return None;
+        };
+        if state.column != column || edit.rows.get(state.row)?.id != row_id {
+            return None;
         }
+        state.input.json_buffer()
     }
 
     pub(super) fn relation_json_buffer_mut(
@@ -819,27 +858,18 @@ impl App {
         row_id: crate::model::relation_edit::EditableRowId,
         column: usize,
     ) -> Option<&mut crate::model::cell_editor::JsonBuffer> {
-        match self.tabs.get_mut(self.active_tab) {
-            Some(WorkspaceTab::Relation(tab)) if tab.id == tab_id => {
-                tab.edit.as_mut().and_then(|edit| {
-                    let valid = match &edit.mode {
-                        RelationGridMode::EditCell(state) => {
-                            state.column == column
-                                && edit.rows.get(state.row).is_some_and(|row| row.id == row_id)
-                        }
-                        _ => false,
-                    };
-                    if !valid {
-                        return None;
-                    }
-                    match &mut edit.mode {
-                        RelationGridMode::EditCell(state) => state.input.json_buffer_mut(),
-                        _ => None,
-                    }
-                })
-            }
-            _ => None,
+        let edit = self
+            .tabs
+            .get_mut(self.active_tab)
+            .filter(|tab| tab.id() == tab_id)?
+            .grid_edit_mut()?;
+        let RelationGridMode::EditCell(state) = &mut edit.mode else {
+            return None;
+        };
+        if state.column != column || edit.rows.get(state.row)?.id != row_id {
+            return None;
         }
+        state.input.json_buffer_mut()
     }
 
     pub(super) fn relation_edit_apply_text_edit(
@@ -985,29 +1015,38 @@ impl App {
         }) {
             return self.mongo_relation_document_save();
         }
-        let Some(WorkspaceTab::Relation(tab)) = self.tabs.get(self.active_tab) else {
+        let Some(tab) = self.tabs.get(self.active_tab) else {
             return Vec::new();
         };
-        let Some(RelationGridMode::EditCell(state)) = tab.edit.as_ref().map(|edit| &edit.mode)
-        else {
+        let Some(edit) = tab.grid_edit() else {
             return Vec::new();
         };
-        let Some(current) = tab
-            .edit
-            .as_ref()
-            .and_then(|edit| edit.rows.get(state.row))
+        let RelationGridMode::EditCell(state) = &edit.mode else {
+            return Vec::new();
+        };
+        let Some(current) = edit
+            .rows
+            .get(state.row)
             .and_then(|row| row.current.get(state.column))
         else {
             return Vec::new();
         };
-        let Some(column) = self
-            .relation_result()
-            .and_then(|result| result.columns.get(state.column))
-        else {
+        let (result, empty) = match tab {
+            WorkspaceTab::Sql(_) => (
+                self.active_sql_result(),
+                self.query_result_empty_value(state),
+            ),
+            WorkspaceTab::Relation(tab) => (
+                self.relation_result(),
+                self.relation_empty_value(tab, state),
+            ),
+            _ => return Vec::new(),
+        };
+        let Some(column) = result.and_then(|result| result.columns.get(state.column)) else {
             return Vec::new();
         };
         let input = &state.input;
-        let value = if let Some(empty) = self.relation_empty_value(tab, state) {
+        let value = if let Some(empty) = empty {
             empty.map(Some).map_err(str::to_owned)
         } else if input.presence == CellEditorPresence::Value
             && matches!(
@@ -1016,7 +1055,18 @@ impl App {
             )
         {
             let text = input.value().unwrap_or_default();
-            parse_relation_value(text, current, &column.type_name).map(Some)
+            // PostgreSQL NUMERIC is decoded as decimal text, not a binary
+            // float. Keep all digits when the draft is bound back to SQLx.
+            match column.type_name.as_str() {
+                "NUMERIC" | "DECIMAL" if matches!(tab, WorkspaceTab::Sql(_)) => text
+                    .parse::<sqlx::types::BigDecimal>()
+                    .map(|_| Some(CellValue::Text(text.to_owned())))
+                    .map_err(|_| "invalid decimal number".to_owned()),
+                "INTERVAL" if matches!(tab, WorkspaceTab::Sql(_)) => {
+                    Ok(Some(CellValue::Text(text.to_owned())))
+                }
+                _ => parse_relation_value(text, current, &column.type_name).map(Some),
+            }
         } else {
             input.value_for_presence()
         };
@@ -1067,24 +1117,94 @@ impl App {
         })
     }
 
+    pub(crate) fn query_result_empty_value(
+        &self,
+        state: &CellEditorState,
+    ) -> Option<Result<CellValue, &'static str>> {
+        if state.input.presence != CellEditorPresence::Value || state.input.value() != Some("") {
+            return None;
+        }
+        let tab = self.active_console_opt()?;
+        let session = tab.result_edit.as_ref()?;
+        let current = session
+            .edit
+            .rows
+            .get(state.row)?
+            .current
+            .get(state.column)?;
+        let (_, type_name, nullable) = tab.result_source_column(state.column)?;
+        let value = state.input.empty_value(type_name, current);
+        Some(if value == CellValue::Null && !nullable {
+            Err(NOT_NULL_ERROR)
+        } else {
+            Ok(value)
+        })
+    }
+
     fn apply_relation_cell(
         &mut self,
         row: usize,
         column: usize,
         value: Result<Option<CellValue>, String>,
     ) {
-        let Some(WorkspaceTab::Relation(tab)) = self.tabs.get(self.active_tab) else {
-            return;
-        };
-        let value = if matches!(value, Ok(Some(CellValue::Null)))
-            && self
+        let not_null = match self.tabs.get(self.active_tab) {
+            Some(WorkspaceTab::Relation(tab)) => self
                 .relation_column_metadata(tab, column)
-                .is_some_and(|meta| !meta.nullable)
-        {
+                .is_some_and(|meta| !meta.nullable),
+            Some(WorkspaceTab::Sql(tab)) => tab
+                .result_source_column(column)
+                .is_some_and(|(_, _, nullable)| !nullable),
+            _ => return,
+        };
+        let value = if matches!(value, Ok(Some(CellValue::Null))) && not_null {
             Err(NOT_NULL_ERROR.into())
         } else {
             value
         };
+        if let Some(tab) = self
+            .tabs
+            .get_mut(self.active_tab)
+            .and_then(WorkspaceTab::as_console_mut)
+        {
+            let Some(session) = tab
+                .result_edit
+                .as_mut()
+                .filter(|_| tab.result_write.is_none())
+            else {
+                return;
+            };
+            match value {
+                Ok(Some(value)) => {
+                    if session
+                        .edit
+                        .rows
+                        .get(row)
+                        .and_then(|r| r.current.get(column))
+                        == Some(&value)
+                        || session.update_cell(row, column, value)
+                    {
+                        session.edit.mode = RelationGridMode::Browse;
+                    } else {
+                        let message =
+                            "Unsupported value or conflicting edits to the same source field";
+                        if let RelationGridMode::EditCell(state) = &mut session.edit.mode {
+                            state.error = Some(message.into());
+                        } else {
+                            self.notify_warning("Result set", message);
+                        }
+                    }
+                }
+                Err(message) => {
+                    if let RelationGridMode::EditCell(state) = &mut session.edit.mode {
+                        state.error = Some(message);
+                    } else {
+                        self.notify_warning("Result set", message);
+                    }
+                }
+                Ok(None) => {}
+            }
+            return;
+        }
         let Some(edit) = self.relation_session_mut() else {
             return;
         };
@@ -1602,9 +1722,23 @@ impl App {
         &mut self,
         tab_id: Uuid,
         generation: u64,
-        _connection: ConnectionIdentity,
+        connection: ConnectionIdentity,
         message: String,
     ) {
+        if self
+            .tabs
+            .iter()
+            .any(|tab| matches!(tab, WorkspaceTab::Sql(tab) if tab.id == tab_id))
+        {
+            self.grid_transaction_finished(
+                tab_id,
+                generation,
+                connection,
+                crate::model::tab::ResultWrite::Updating,
+                Some((message, false)),
+            );
+            return;
+        }
         if let Some(WorkspaceTab::Relation(tab)) = self.tabs.iter_mut().find(|t| t.id() == tab_id)
             && tab.transaction_generation == generation
         {
@@ -1636,6 +1770,13 @@ impl App {
             ),
         >,
     ) -> Vec<Command> {
+        if self
+            .tabs
+            .iter()
+            .any(|tab| matches!(tab, WorkspaceTab::Sql(tab) if tab.id == request.tab_id))
+        {
+            return self.result_mutation_finished(request, result.map_err(|(message, _)| message));
+        }
         let Some(WorkspaceTab::Relation(tab)) =
             self.tabs.iter_mut().find(|t| t.id() == request.tab_id)
         else {
@@ -1850,6 +1991,9 @@ impl App {
     }
 
     pub(super) fn relation_visual_line(&mut self) {
+        if self.active_console_opt().is_some() {
+            return;
+        }
         let row = self.active_grid_row();
         if let Some(edit) = self.relation_session_mut() {
             edit.mode = RelationGridMode::VisualLine { anchor: row };
@@ -1886,6 +2030,9 @@ impl App {
     }
 
     fn relation_delete_range(&mut self, range: std::ops::RangeInclusive<usize>) -> Vec<Command> {
+        if self.active_console_opt().is_some() {
+            return Vec::new();
+        }
         if self.active_relation_is_tidb() {
             return Vec::new();
         }
@@ -2003,6 +2150,9 @@ impl App {
         Some(())
     }
     pub(super) fn relation_yank(&mut self, selected: bool) {
+        if self.active_console_opt().is_some() {
+            return;
+        }
         let row = self.active_grid_row();
         if let Some(edit) = self.relation_session_mut() {
             let row = if selected {
@@ -2014,6 +2164,9 @@ impl App {
         }
     }
     pub(super) fn relation_paste(&mut self) -> Vec<Command> {
+        if self.active_console_opt().is_some() {
+            return Vec::new();
+        }
         if self.active_relation_is_tidb() {
             return Vec::new();
         }
@@ -2069,6 +2222,16 @@ impl App {
         self.relation_edit_cell(false)
     }
     pub(super) fn relation_undo(&mut self) -> Vec<Command> {
+        if let Some(WorkspaceTab::Sql(tab)) = self.tabs.get_mut(self.active_tab) {
+            if let Some(session) = tab.result_edit.as_mut()
+                && tab.result_view == ResultView::Data
+                && tab.query.focus.is_none()
+                && matches!(session.edit.mode, RelationGridMode::Browse)
+            {
+                session.undo();
+            }
+            return Vec::new();
+        }
         if self.active_mongo_relation_delete_pending() {
             return Vec::new();
         }
@@ -2083,6 +2246,16 @@ impl App {
         self.relation_history_command(PendingMutationHistory::Undo)
     }
     pub(super) fn relation_redo(&mut self) -> Vec<Command> {
+        if let Some(WorkspaceTab::Sql(tab)) = self.tabs.get_mut(self.active_tab) {
+            if let Some(session) = tab.result_edit.as_mut()
+                && tab.result_view == ResultView::Data
+                && tab.query.focus.is_none()
+                && matches!(session.edit.mode, RelationGridMode::Browse)
+            {
+                session.redo();
+            }
+            return Vec::new();
+        }
         if self.active_mongo_relation_delete_pending() {
             return Vec::new();
         }

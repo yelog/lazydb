@@ -3,6 +3,7 @@ use super::*;
 enum LeaveReview {
     Wait(&'static str),
     Relation(Uuid),
+    ResultSet(Uuid),
     Console(Uuid),
     MongoConsole(Uuid),
     Redis(Uuid, crate::db::redis::types::RedisKeyId),
@@ -98,6 +99,9 @@ impl App {
                 }
                 self.open_relation_transaction_control(id, intent);
             }
+            Some(LeaveReview::ResultSet(id)) => {
+                self.open_result_review(id, intent);
+            }
             Some(LeaveReview::Console(id)) => {
                 self.defer_intent(intent, [id]);
             }
@@ -146,6 +150,21 @@ impl App {
                         .as_ref()
                         .is_some_and(RelationEditSession::has_dirty_rows))
                 .then_some(LeaveReview::Relation(tab.id))
+            }
+            WorkspaceTab::Sql(tab) if tab.has_result_changes() => {
+                if tab.result_write.is_some() {
+                    Some(LeaveReview::Wait("Wait for the result changes to finish"))
+                } else if tab
+                    .result_edit
+                    .as_ref()
+                    .is_some_and(|session| session.edit.has_unfinished_cell_edit())
+                {
+                    Some(LeaveReview::Wait(
+                        "Finish or cancel the open result editor before leaving",
+                    ))
+                } else {
+                    Some(LeaveReview::ResultSet(tab.id))
+                }
             }
             WorkspaceTab::Sql(tab) if tab.transaction_state != TransactionState::Idle => {
                 Some(LeaveReview::Console(tab.id))

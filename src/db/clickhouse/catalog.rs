@@ -12,7 +12,26 @@ use crate::security::sanitize_terminal_text;
 
 use super::transport::ClickHouseAdapter;
 
+const GROUP_COUNTS_SQL: &str = "SELECT \
+    countIf(engine NOT IN ('View', 'MaterializedView', 'Dictionary') AND name NOT LIKE '.inner%') AS tables, \
+    countIf(engine = 'View') AS views, \
+    countIf(engine = 'MaterializedView') AS materialized_views, \
+    (SELECT count() FROM system.functions) AS functions, \
+    (SELECT count() FROM system.dictionaries WHERE database = ?) AS dictionaries, \
+    (SELECT count() FROM system.functions WHERE is_aggregate = 0 AND origin = 'SQLUserDefined') AS user_defined_functions \
+    FROM system.tables WHERE database = ?";
+
 impl ClickHouseAdapter {
+    // Column order in GROUP_COUNTS_SQL is also the explorer's group order.
+    pub(crate) const EXPLORER_GROUPS: &'static [ObjectGroup] = &[
+        ObjectGroup::Tables,
+        ObjectGroup::Views,
+        ObjectGroup::MaterializedViews,
+        ObjectGroup::Functions,
+        ObjectGroup::Dictionaries,
+        ObjectGroup::UserDefinedFunctions,
+    ];
+
     pub fn catalog_capabilities() -> CatalogCapabilities {
         CatalogCapabilities {
             namespace_model: NamespaceModel::DatabaseIsSchema,
@@ -191,7 +210,11 @@ impl ClickHouseAdapter {
                     .transpose()
                     .map_err(|error| catalog_error(error.to_string()))?;
                 let mut effective_query = query.to_owned();
-                let mut params = vec![database];
+                // system.functions is server-wide, including SQL UDFs.
+                let mut params = match group {
+                    ObjectGroup::Functions | ObjectGroup::UserDefinedFunctions => Vec::new(),
+                    _ => vec![database],
+                };
                 if let Some((sort, tie)) = cursor_key {
                     let Some((where_clause, order_clause)) =
                         effective_query.split_once(" ORDER BY ")
@@ -237,10 +260,7 @@ impl ClickHouseAdapter {
                             schema: Some(database.to_owned()),
                             object: name.to_owned(),
                         };
-                        if matches!(
-                            kind,
-                            CatalogKind::Dictionary | CatalogKind::UserDefinedFunction
-                        ) {
+                        if !kind.is_relation() {
                             CatalogEntry::object(
                                 id,
                                 schema.clone(),
@@ -494,65 +514,17 @@ impl ClickHouseAdapter {
         &self,
         database: &str,
     ) -> Result<Vec<CatalogGroupSummary>, DatabaseError> {
-        let rows = self.catalog_rows(
-            "SELECT countIf(engine NOT IN ('View', 'MaterializedView', 'Dictionary')) AS tables, countIf(engine = 'View') AS views, countIf(engine = 'MaterializedView') AS materialized_views FROM system.tables WHERE database = ? AND name NOT LIKE '.inner%'",
-            &[database],
-        ).await?;
-        let row = rows
-            .first()
-            .ok_or_else(|| catalog_error("ClickHouse catalog group query returned no row"))?;
-        let mut summaries = vec![
-            (ObjectGroup::Tables, unsigned(row, 0)?),
-            (ObjectGroup::Views, unsigned(row, 1)?),
-            (ObjectGroup::MaterializedViews, unsigned(row, 2)?),
-        ]
-        .into_iter()
-        .map(|(group, count)| CatalogGroupSummary {
-            group,
-            object_count: CatalogCount::Exact(count),
-        })
-        .collect::<Vec<_>>();
-        let functions = self
-            .catalog_rows("SELECT count() FROM system.functions", &[])
+        let rows = self
+            .catalog_rows(GROUP_COUNTS_SQL, &[database, database])
             .await?;
-        summaries.push(CatalogGroupSummary {
-            group: ObjectGroup::Functions,
-            object_count: CatalogCount::Exact(unsigned(
-                functions
-                    .first()
-                    .ok_or_else(|| catalog_error("function count query returned no row"))?,
-                0,
-            )?),
-        });
-        let dictionaries = self
-            .catalog_rows(
-                "SELECT count() FROM system.dictionaries WHERE database = ?",
-                &[database],
-            )
-            .await?;
-        summaries.push(CatalogGroupSummary {
-            group: ObjectGroup::Dictionaries,
-            object_count: CatalogCount::Exact(unsigned(
-                dictionaries
-                    .first()
-                    .ok_or_else(|| catalog_error("dictionary count query returned no row"))?,
-                0,
-            )?),
-        });
-        let functions = self.catalog_rows(
-            "SELECT count() FROM system.functions WHERE is_aggregate = 0 AND origin = 'SQLUserDefined'",
-            &[],
-        ).await?;
-        summaries.push(CatalogGroupSummary {
-            group: ObjectGroup::UserDefinedFunctions,
-            object_count: CatalogCount::Exact(unsigned(
-                functions
-                    .first()
-                    .ok_or_else(|| catalog_error("ClickHouse UDF count query returned no row"))?,
-                0,
-            )?),
-        });
-        Ok(summaries)
+        Ok(Self::EXPLORER_GROUPS
+            .iter()
+            .enumerate()
+            .map(|(index, &group)| CatalogGroupSummary {
+                group,
+                object_count: group_count(&rows, index),
+            })
+            .collect())
     }
 
     pub(super) async fn catalog_rows(
@@ -839,6 +811,17 @@ fn text(row: &[CellValue], index: usize) -> Result<&str, DatabaseError> {
     }
 }
 
+// Only a confirmed zero can suppress the automatic object-name lookup.
+fn group_count(rows: &[Vec<CellValue>], index: usize) -> CatalogCount {
+    let count = match rows.first().and_then(|row| row.get(index)) {
+        Some(CellValue::Unsigned(value)) => Some(*value),
+        Some(CellValue::Integer(value)) => u64::try_from(*value).ok(),
+        Some(CellValue::Text(value)) => value.parse().ok(),
+        _ => None,
+    };
+    count.map_or(CatalogCount::Unknown, CatalogCount::Exact)
+}
+
 fn unsigned(row: &[CellValue], index: usize) -> Result<u64, DatabaseError> {
     match row.get(index) {
         Some(CellValue::Unsigned(value)) => Ok(*value),
@@ -870,7 +853,7 @@ fn object_query(group: ObjectGroup) -> Option<(CatalogKind, &'static str)> {
         )),
         ObjectGroup::UserDefinedFunctions => Some((
             CatalogKind::UserDefinedFunction,
-            "SELECT name, 'SQLUserDefined', '' FROM system.functions WHERE database = ? AND is_aggregate = 0 AND origin = 'SQLUserDefined' ORDER BY lower(name), name",
+            "SELECT name, 'SQLUserDefined', '' FROM system.functions WHERE is_aggregate = 0 AND origin = 'SQLUserDefined' ORDER BY lower(name), name",
         )),
         ObjectGroup::Functions => Some((
             CatalogKind::Function,
@@ -895,5 +878,44 @@ fn catalog_error(message: impl AsRef<str>) -> DatabaseError {
         code: Some("clickhouse_catalog".into()),
         message: sanitize_terminal_text(message.as_ref()),
         diagnostic: None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unrecognized_group_counts_do_not_suppress_object_loading() {
+        let rows = [vec![
+            CellValue::Unsigned(0),
+            CellValue::Integer(2),
+            CellValue::Text("3".into()),
+            CellValue::Null,
+            CellValue::Integer(-1),
+            CellValue::Text("?".into()),
+        ]];
+        assert_eq!(group_count(&rows, 0), CatalogCount::Exact(0));
+        assert_eq!(group_count(&rows, 1), CatalogCount::Exact(2));
+        assert_eq!(group_count(&rows, 2), CatalogCount::Exact(3));
+        for index in 3..=6 {
+            assert_eq!(group_count(&rows, index), CatalogCount::Unknown);
+        }
+        assert_eq!(group_count(&[], 0), CatalogCount::Unknown);
+    }
+
+    #[test]
+    fn relation_counts_match_each_list_filter() {
+        for (group, alias) in [
+            (ObjectGroup::Tables, "tables"),
+            (ObjectGroup::Views, "views"),
+            (ObjectGroup::MaterializedViews, "materialized_views"),
+        ] {
+            let (_, listing) = object_query(group).unwrap();
+            let (_, predicate) = listing.split_once("database = ? AND ").unwrap();
+            let (predicate, _) = predicate.split_once(" ORDER BY ").unwrap();
+            assert!(GROUP_COUNTS_SQL.contains(&format!("countIf({predicate}) AS {alias}")));
+        }
+        assert!(GROUP_COUNTS_SQL.ends_with("FROM system.tables WHERE database = ?"));
     }
 }

@@ -63,6 +63,8 @@ refresh_interval_seconds = 5
 
 [explorer]
 auto_reveal_active_tab = true
+# Recheck the preferred table page at login. Choose "off", "memory" or "disk".
+catalog_cache = "memory"
 
 [redis]
 # SCAN COUNT is a server-side hint, not a hard result limit.

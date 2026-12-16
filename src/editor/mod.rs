@@ -723,6 +723,7 @@ impl EditorWorkspace {
             || !matches!(session.mode, EditorMode::Normal)
             || session.pending_binding.is_some()
             || session.pending_count.is_some()
+            || session.pending_vim_character
             || !session.current_sequence.is_empty()
             || session.keys.get_cursor_indicator().is_some()
     }
@@ -2215,6 +2216,13 @@ impl EditorWorkspace {
         if self.prompt.is_some() {
             return Ok(());
         }
+        if read_only && key == EditorKey::Escape {
+            let session = self.sessions.get_mut(&id).expect("session checked above");
+            session.pending_binding = None;
+            session.pending_count = None;
+            session.pending_vim_character = false;
+            return self.input_vim_key(id, key);
+        }
         if matches!(key, EditorKey::Escape | EditorKey::Control('c'))
             && self.sessions.get(&id).is_some_and(|session| {
                 matches!(
@@ -2230,6 +2238,7 @@ impl EditorWorkspace {
             self.cancel_leader_bindings();
         }
         if read_only
+            && !self.sessions[&id].pending_vim_character
             && matches!(
                 key,
                 EditorKey::Character('i' | 'a' | 'o' | 'O' | 'R' | 'Q')
@@ -2738,12 +2747,15 @@ impl EditorWorkspace {
             .capability
             == EditorSessionCapability::ReadOnly;
         let before = (!read_only).then(|| self.snapshot(id)).transpose()?;
-        let unnamed_before = self.register('"').map(str::to_owned);
+        let mut yanked = false;
         let session = self
             .sessions
             .get_mut(&id)
             .ok_or(EditorError::MissingSession(id))?;
-        session.current_sequence.push(key);
+        // Only editable sessions record changes for Vim's repeat command.
+        if !read_only {
+            session.current_sequence.push(key);
+        }
         let pending_binding = if let EditorKey::Character(character) = key {
             session
                 .pending_binding
@@ -2817,6 +2829,9 @@ impl EditorWorkspace {
             EditorMode::VisualChar | EditorMode::VisualLine | EditorMode::VisualBlock
         ) && matches!(key, EditorKey::Character('<' | '>'));
         if visual_indent {
+            if read_only {
+                return Ok(());
+            }
             self.indent_target(
                 id,
                 &modalkit::prelude::EditTarget::Selection,
@@ -2830,17 +2845,38 @@ impl EditorWorkspace {
             while let Some((action, context)) = session.keys.pop() {
                 actions.push((action, context));
             }
+            // An incomplete operator (such as the first y of yy) still owns Esc.
+            if read_only {
+                session.current_sequence.clear();
+                if actions.is_empty() && key != EditorKey::Escape {
+                    session.current_sequence.push(key);
+                }
+            }
+            // Modalkit can enter Insert before we reject a change (e.g. cc).
+            // Keep subsequent keys usable as motions in read-only sessions.
+            if read_only
+                && matches!(
+                    mode_from_key_manager(&session.keys),
+                    EditorMode::Insert | EditorMode::Replace
+                )
+            {
+                session.keys.reset_mode();
+            }
             for (action, context) in actions {
+                use modalkit::editing::context::Resolve;
+                // A yank can end in a motion (yw) or copy the same value twice.
+                yanked |= matches!(
+                    &action,
+                    modalkit::actions::Action::Editor(modalkit::actions::EditorAction::Edit(op, _))
+                        if context.resolve(op) == modalkit::actions::EditAction::Yank
+                );
                 self.apply_action(id, action, context)?;
             }
         }
         self.sync_session_from_buffer(id)?;
         self.sync_registers();
-        if matches!(key, EditorKey::Character('y')) {
-            let copied = self.register('"').unwrap_or_default().to_owned();
-            if !copied.is_empty() && unnamed_before.as_deref() != Some(copied.as_str()) {
-                self.effects.push(EditorEffect::Yanked(copied));
-            }
+        if yanked && let Some(copied) = self.register('"').filter(|s| !s.is_empty()) {
+            self.effects.push(EditorEffect::Yanked(copied.to_owned()));
         }
         let after = before.as_ref().map(|_| self.snapshot(id)).transpose()?;
         if let (Some(before), Some(after)) = (before.as_ref(), after.as_ref())

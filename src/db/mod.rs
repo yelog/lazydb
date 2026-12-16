@@ -78,6 +78,14 @@ pub struct ServerInfo {
     pub current_user: Option<String>,
 }
 
+/// Fresh results from the interactive login statement. None means the
+/// namespace could not be confirmed. An empty page is a confirmed namespace.
+pub(crate) struct ExplorerLogin {
+    pub server: ServerInfo,
+    pub tables: Option<Vec<(String, Option<String>)>>,
+    pub allow_cache: bool,
+}
+
 pub use query::RELATION_PREVIEW_LIMIT;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -1305,6 +1313,25 @@ impl DatabaseConnection {
             Self::Redis(_) => Ok(None),
             Self::MongoDb(_) => Ok(None),
             Self::ClickHouse(_) | Self::Elasticsearch(_) | Self::OpenSearch(_) => Ok(None),
+        }
+    }
+
+    /// Interactive browsing can omit expensive totals. Other consumers retain
+    /// the full catalog contract, including its transaction and count semantics.
+    pub(crate) async fn load_explorer_page(
+        &self,
+        request: &CatalogRequest,
+    ) -> Result<CatalogPage, DatabaseError> {
+        match self {
+            Self::Postgres(adapter) => adapter.load_explorer_page(request).await,
+            Self::CockroachDb(adapter) => adapter.load_explorer_page(request).await,
+            Self::MySql(adapter) | Self::MariaDb(adapter) | Self::TiDb(adapter) => {
+                adapter.load_explorer_page(request).await
+            }
+            Self::Elasticsearch(adapter) | Self::OpenSearch(adapter) => {
+                adapter.load_explorer_page(request).await
+            }
+            _ => self.load_catalog_page(request).await,
         }
     }
 

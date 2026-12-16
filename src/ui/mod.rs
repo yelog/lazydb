@@ -397,6 +397,7 @@ pub struct UiState {
     pub editor_viewport: Option<EditorViewport>,
     pub output_viewport: Option<(Uuid, EditorViewport)>,
     pub transaction_review_viewport: Option<(Uuid, EditorViewport)>,
+    pub(crate) text_detail_viewport: Option<(Uuid, EditorViewport)>,
     pub completion_popup: Option<Rect>,
     pub grid_viewport: Option<DataGridViewport>,
     pub grid_horizontal_scroll: Option<GridHorizontalScrollTargets>,
@@ -588,6 +589,7 @@ impl UiState {
             editor_viewport: None,
             output_viewport: None,
             transaction_review_viewport: None,
+            text_detail_viewport: None,
             completion_popup: None,
             grid_viewport: None,
             grid_horizontal_scroll: None,
@@ -1216,6 +1218,7 @@ fn render_with_state_at(
     state.editor_viewport = None;
     state.output_viewport = None;
     state.transaction_review_viewport = None;
+    state.text_detail_viewport = None;
     state.completion_popup = None;
     state.grid_viewport = None;
     state.grid_horizontal_scroll = None;
@@ -1404,6 +1407,9 @@ fn render_with_state_at(
                     target: HitTarget::Focus(Focus::Results),
                 });
                 render_results(frame, area, app, theme, state);
+                // The result pane alone may be too short for a JSON editor.
+                let workspace = layout.editor.map_or(area, |editor| editor.union(area));
+                relation::render_grid_editor(frame, workspace, app, theme, state);
             }
         }
         if !matches!(app.overlay, Some(Overlay::CatalogEditor)) {
@@ -2906,6 +2912,14 @@ fn render_explorer(
         return;
     }
 
+    let inner = render_explorer_scrollbar(
+        frame,
+        inner,
+        viewport.total_rows,
+        app.explorer.normalized.scroll,
+        theme,
+        state,
+    );
     let pinned_rows = viewport.pinned.len();
     let indicator_rows = usize::from(viewport.show_ancestor_indicator);
     let displayed = viewport.rows.iter().collect::<Vec<_>>();
@@ -2950,16 +2964,11 @@ fn render_explorer(
         List::new(items).style(Style::new().bg(theme.surface)),
         inner,
     );
-    render_explorer_scrollbar(
-        frame,
-        inner,
-        viewport.total_rows,
-        app.explorer.normalized.scroll,
-        theme,
-        state,
-    );
 }
 
+/// Returns the space available for list items and their mouse targets.
+/// Painting over the second cell of a wide glyph makes Ratatui skip the rail in the diff.
+#[must_use]
 fn render_explorer_scrollbar(
     frame: &mut Frame<'_>,
     area: Rect,
@@ -2967,12 +2976,15 @@ fn render_explorer_scrollbar(
     offset: usize,
     theme: Theme,
     state: &mut UiState,
-) {
+) -> Rect {
     let visible = area.height as usize;
-    let track = Rect::new(area.right().saturating_sub(1), area.y, 1, area.height);
-    let Some(geometry) = crate::ui::scrollbar::geometry(track, visible, rows, offset) else {
-        return;
+    let Some(track) = area.columns().next_back() else {
+        return area;
     };
+    let Some(geometry) = scrollbar::geometry(track, visible, rows, offset) else {
+        return area;
+    };
+    scrollbar::render_vertical(frame, track, geometry, theme);
     let thumb_y = geometry.thumb_area().y;
     let before = geometry.thumb_start;
     let after = geometry
@@ -2980,19 +2992,6 @@ fn render_explorer_scrollbar(
         .height
         .saturating_sub(before)
         .saturating_sub(geometry.thumb_length);
-    let mut lines = Vec::with_capacity(track.height as usize);
-    lines.push(Line::from(Span::styled("▲", Style::new().fg(theme.muted))));
-    lines.extend((0..before).map(|_| Line::from(Span::styled("│", Style::new().fg(theme.muted)))));
-    lines.extend(
-        (0..geometry.thumb_length)
-            .map(|_| Line::from(Span::styled("┃", Style::new().fg(theme.accent)))),
-    );
-    lines.extend((0..after).map(|_| Line::from(Span::styled("│", Style::new().fg(theme.muted)))));
-    lines.push(Line::from(Span::styled("▼", Style::new().fg(theme.muted))));
-    frame.render_widget(
-        Paragraph::new(lines).style(Style::new().bg(theme.surface)),
-        track,
-    );
     state.hit_regions.push(HitRegion {
         area: Rect::new(track.x, track.y.saturating_add(1), 1, before),
         target: HitTarget::ExplorerScrollbarPage {
@@ -3020,6 +3019,10 @@ fn render_explorer_scrollbar(
             offset: offset.saturating_add(visible).min(geometry.max_offset),
         },
     });
+    Rect {
+        width: area.width - track.width,
+        ..area
+    }
 }
 
 fn register_explorer_row_hits(state: &mut UiState, area: Rect, visible: &VisibleCatalogNode) {
@@ -3260,6 +3263,14 @@ fn render_explorer_find(
         area.height.saturating_sub(2),
     );
     let viewport = app.explorer.viewport(tree_area.height as usize);
+    let tree_area = render_explorer_scrollbar(
+        frame,
+        tree_area,
+        viewport.total_rows,
+        app.explorer.normalized.scroll,
+        theme,
+        state,
+    );
     let pinned_rows = viewport.pinned.len();
     let indicator_rows = usize::from(viewport.show_ancestor_indicator);
     let rows = viewport.pinned.iter().chain(viewport.rows.iter());
@@ -3297,14 +3308,6 @@ fn render_explorer_find(
     frame.render_widget(
         List::new(items).style(Style::new().bg(theme.surface)),
         tree_area,
-    );
-    render_explorer_scrollbar(
-        frame,
-        tree_area,
-        viewport.total_rows,
-        app.explorer.normalized.scroll,
-        theme,
-        state,
     );
     if area.height > 1 {
         let status = if find.phase == ExplorerSearchPhase::Editing {
@@ -3372,7 +3375,13 @@ fn render_explorer_search(
         });
     }
 
-    let result_height = area.height.saturating_sub(2) as usize;
+    let results = Rect::new(
+        area.x,
+        area.y.saturating_add(1),
+        area.width,
+        area.height.saturating_sub(2),
+    );
+    let result_height = results.height as usize;
     let row_count = app.explorer.search_row_count();
     let start = search
         .scroll
@@ -3476,16 +3485,11 @@ fn render_explorer_search(
         })
         .collect::<Vec<_>>();
     if !items.is_empty() {
+        let list_area = render_explorer_scrollbar(frame, results, row_count, start, theme, state);
         frame.render_widget(
             List::new(items).style(Style::new().bg(theme.surface)),
-            Rect::new(
-                area.x,
-                area.y.saturating_add(1),
-                area.width,
-                result_height as u16,
-            ),
+            list_area,
         );
-        render_explorer_search_scrollbar(frame, area, search, theme, state, result_height);
     } else if result_height > 0 {
         let message = match &search.lifecycle {
             crate::model::workspace::ExplorerSearchLifecycle::Idle => {
@@ -3508,12 +3512,7 @@ fn render_explorer_search(
             Paragraph::new(message)
                 .style(Style::new().fg(theme.muted).bg(theme.surface))
                 .wrap(Wrap { trim: true }),
-            Rect::new(
-                area.x,
-                area.y.saturating_add(1),
-                area.width,
-                result_height as u16,
-            ),
+            results,
         );
     }
 
@@ -3544,85 +3543,6 @@ fn render_explorer_search(
             Rect::new(area.x, area.bottom().saturating_sub(1), area.width, 1),
         );
     }
-}
-
-fn render_explorer_search_scrollbar(
-    frame: &mut Frame<'_>,
-    area: Rect,
-    search: &crate::model::workspace::ExplorerSearchState,
-    theme: Theme,
-    state: &mut UiState,
-    visible: usize,
-) {
-    let rows = search.frontend_rows.len();
-    let track = Rect::new(
-        area.right().saturating_sub(1),
-        area.y.saturating_add(1),
-        1,
-        visible.min(u16::MAX as usize) as u16,
-    );
-    let Some(geometry) = crate::ui::scrollbar::geometry(track, visible, rows, search.scroll) else {
-        return;
-    };
-    render_explorer_scrollbar_parts(frame, track, geometry, theme, state, search.scroll, visible);
-}
-
-fn render_explorer_scrollbar_parts(
-    frame: &mut Frame<'_>,
-    track: Rect,
-    geometry: crate::ui::scrollbar::ScrollbarGeometry,
-    theme: Theme,
-    state: &mut UiState,
-    offset: usize,
-    page: usize,
-) {
-    let thumb_y = geometry.thumb_area().y;
-    let before = geometry.thumb_start;
-    let after = geometry
-        .rail
-        .height
-        .saturating_sub(before)
-        .saturating_sub(geometry.thumb_length);
-    let mut lines = Vec::with_capacity(track.height as usize);
-    lines.push(Line::from(Span::styled("▲", Style::new().fg(theme.muted))));
-    lines.extend((0..before).map(|_| Line::from(Span::styled("│", Style::new().fg(theme.muted)))));
-    lines.extend(
-        (0..geometry.thumb_length)
-            .map(|_| Line::from(Span::styled("┃", Style::new().fg(theme.accent)))),
-    );
-    lines.extend((0..after).map(|_| Line::from(Span::styled("│", Style::new().fg(theme.muted)))));
-    lines.push(Line::from(Span::styled("▼", Style::new().fg(theme.muted))));
-    frame.render_widget(
-        Paragraph::new(lines).style(Style::new().bg(theme.surface)),
-        track,
-    );
-    state.hit_regions.push(HitRegion {
-        area: Rect::new(track.x, track.y.saturating_add(1), 1, before),
-        target: HitTarget::ExplorerScrollbarPage {
-            offset: offset.saturating_sub(page),
-        },
-    });
-    state.hit_regions.push(HitRegion {
-        area: geometry.thumb_area(),
-        target: HitTarget::ExplorerScrollbarThumb {
-            track_start: geometry.rail.y,
-            track_length: geometry.rail.height,
-            thumb_start: thumb_y,
-            thumb_length: geometry.thumb_length,
-            max_offset: geometry.max_offset,
-        },
-    });
-    state.hit_regions.push(HitRegion {
-        area: Rect::new(
-            track.x,
-            thumb_y.saturating_add(geometry.thumb_length),
-            1,
-            after,
-        ),
-        target: HitTarget::ExplorerScrollbarPage {
-            offset: offset.saturating_add(page).min(geometry.max_offset),
-        },
-    });
 }
 
 fn explorer_node_is_expanded(
@@ -4594,7 +4514,26 @@ fn render_data(frame: &mut Frame<'_>, area: Rect, app: &App, theme: Theme, state
     if derived_error.is_some() && query.error.as_ref() == derived_error {
         query.error = None;
     }
-    let block = panel_block(" RESULT SET ", app.focus == Focus::Results, theme);
+    let mut block = panel_block(" RESULT SET ", app.focus == Focus::Results, theme);
+    if let Some(session) = &tab.result_edit
+        && (tab.has_result_changes() || app.result_edit_available(tab))
+    {
+        let count = session.change_count();
+        let (label, color) = if matches!(
+            session.edit.mode,
+            crate::model::relation_edit::RelationGridMode::Busy
+        ) {
+            (" SAVING ".to_owned(), theme.warning)
+        } else if count > 0 {
+            let noun = if count == 1 { "CHANGE" } else { "CHANGES" };
+            (format!(" {count} {noun} · Ctrl-s Review "), theme.warning)
+        } else {
+            let editable = session.editable_column_count();
+            let total = session.metadata().columns.len();
+            (format!(" EDITABLE {editable}/{total} "), theme.accent)
+        };
+        block = block.title_top(Line::styled(label, Style::new().fg(color)).right_aligned());
+    }
     let inner = block.inner(area);
     frame.render_widget(block, area);
     let query_height = if app.active_console_is_search_rest() {
@@ -4820,7 +4759,10 @@ fn render_result_table(
         theme,
         Block::default().style(Style::new().bg(theme.surface)),
         state,
-        None,
+        tab.result_edit
+            .as_ref()
+            .filter(|_| !tab.query_running())
+            .map(|session| &session.edit),
         state.activity_icons,
         header,
     );
@@ -5326,20 +5268,30 @@ fn render_overlay(
                 18.min(area.height),
             );
             frame.render_widget(Clear, popup);
-            let title = app
-                .tabs
-                .iter()
-                .find(|tab| tab.id() == *tab_id)
-                .map(|tab| tab.title())
-                .unwrap_or("unknown");
-            let transaction_state =
-                app.tabs
-                    .iter()
-                    .find(|tab| tab.id() == *tab_id)
-                    .and_then(|tab| match tab {
-                        WorkspaceTab::Relation(tab) => Some(tab.transaction_state),
-                        _ => None,
-                    });
+            let owner = app.tabs.iter().find(|tab| tab.id() == *tab_id);
+            let (label, title, transaction_state) = match owner {
+                Some(WorkspaceTab::Sql(tab)) => {
+                    let target = tab.last_execution.as_ref().map(|last| &last.draft.target);
+                    let title = target.map_or_else(
+                        || tab.name.clone(),
+                        |target| {
+                            let profile = app
+                                .profiles
+                                .iter()
+                                .find(|profile| profile.id == target.profile_id)
+                                .map_or("unknown", |profile| profile.name.as_str());
+                            format!("[{profile}] {} · {}", target.database, tab.name)
+                        },
+                    );
+                    ("CONSOLE  ", title, None)
+                }
+                Some(WorkspaceTab::Relation(tab)) => (
+                    "TABLE  ",
+                    tab.title().to_owned(),
+                    Some(tab.transaction_state),
+                ),
+                _ => ("TABLE  ", "unknown".to_owned(), None),
+            };
             let unknown = transaction_state
                 == Some(crate::model::transaction::TransactionState::OutcomeUnknown);
             let rollback_label = if unknown { "Abandon" } else { "Rollback" };
@@ -5385,9 +5337,9 @@ fn render_overlay(
             frame.render_widget(
                 Paragraph::new(vec![
                     Line::from(vec![
-                        Span::styled("TABLE  ", muted),
+                        Span::styled(label, muted),
                         Span::styled(
-                            sanitize_terminal_text(title),
+                            sanitize_terminal_text(&title),
                             Style::new().fg(theme.text).add_modifier(Modifier::BOLD),
                         ),
                     ]),

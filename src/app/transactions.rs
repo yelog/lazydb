@@ -42,7 +42,9 @@ impl App {
             return WorkspaceExitCheck::Running;
         }
         if self.tabs.iter().any(|tab| {
-            matches!(tab, WorkspaceTab::Relation(relation)
+            matches!(tab, WorkspaceTab::Sql(console) if console.has_result_changes()
+                && console.execution_target.as_ref().is_some_and(|target| target.profile_id == profile_id))
+            || matches!(tab, WorkspaceTab::Relation(relation)
             if relation.descriptor.key.profile_id == profile_id
                 && (relation.transaction_state != TransactionState::Idle
                     || relation.edit.as_ref().is_some_and(|edit| {
@@ -260,6 +262,18 @@ impl App {
             )
         {
             return self.open_relation_transaction_control(tab_id, DeferredIntent::Stay);
+        }
+        if let Some(tab) = self.active_console_opt() {
+            if tab.has_result_changes() {
+                return self.open_result_review(tab.id, DeferredIntent::Stay);
+            }
+            if self.focus == Focus::Results
+                && tab.result_view == ResultView::Data
+                && tab.result_edit.is_some()
+            {
+                self.notify_info("Result set", "No pending changes");
+                return Vec::new();
+            }
         }
         self.open_console_transaction_control()
     }
@@ -487,6 +501,13 @@ impl App {
             return Vec::new();
         };
         self.editor.close_console(review.editor_session_id);
+        if self
+            .tabs
+            .iter()
+            .any(|tab| matches!(tab, WorkspaceTab::Sql(tab) if tab.id == review.tab_id))
+        {
+            return self.resolve_result_review(review, choice);
+        }
         let current = self.tabs.iter().find_map(|tab| match tab {
             WorkspaceTab::Relation(tab) if tab.id == review.tab_id => Some(tab),
             _ => None,
@@ -1097,6 +1118,10 @@ impl App {
             return Vec::new();
         }
         let console_id = tab.id;
+        if self.guard_result_changes(console_id) {
+            return Vec::new();
+        }
+        let tab = self.active_console();
         let event = match mode {
             TransactionMode::Manual => TransactionEvent::EnterManual,
             TransactionMode::Auto => TransactionEvent::SetAuto,
@@ -1108,6 +1133,7 @@ impl App {
                 .find(|tab| tab.id() == console_id)
                 .and_then(WorkspaceTab::as_console_mut)
         {
+            tab.result_edit = None;
             apply_transaction_snapshot(tab, next);
             append_transaction_mode_notice(&mut self.editor, tab, mode);
             tab.result_view = ResultView::Output;

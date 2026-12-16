@@ -156,6 +156,31 @@ To disable automatic revealing, add this to `settings.toml`:
 auto_reveal_active_tab = false
 ```
 
+On PostgreSQL, MySQL, MariaDB and TiDB the Explorer requests up to 100
+table names from the preferred schema during the login check. This also
+works on the first connection and with caching disabled. Search and SQL
+completion can use these names while the remaining pages, other schemas and
+comments load. Column details are fetched on demand. If the server cannot
+provide the initial page, LazyDB falls back to regular catalog discovery.
+
+By default the Explorer remembers the first page for five minutes for up to
+16 connection profiles. Reconnection checks the server, account, catalog
+scope and ordered table names before reusing a page. PostgreSQL also checks
+object IDs. A changed page is replaced with the fresh result.
+
+Set `catalog_cache` under `[explorer]` in `settings.toml` to choose a mode.
+
+| Mode | Behavior |
+| --- | --- |
+| `"memory"` (default) | Reuse the page during this app session. |
+| `"disk"` | Also save the page on normal exit in `catalog-v1.json` in the state directory. Production profiles stay in memory. |
+| `"off"` | Skip reuse and remove the disk cache on startup. |
+
+The disk file contains profile IDs, hashes, timestamps, schema and table names
+and native table IDs in plain JSON. It excludes passwords, SQL, comments, row
+data, users and grants. Treat the names as potentially sensitive. Close LazyDB
+and remove the file to clear it. Manual refresh always reads the server.
+
 New connections are global by default. To restrict newly saved connections to
 the current project instead, set:
 
@@ -194,7 +219,7 @@ The complete schema and current values are best read directly in
 | `execution` | `confirmation` |
 | `connections` | `default_access`, `ssh.connect_timeout_seconds`, `ssh.server_alive_interval_seconds`, `ssh.server_alive_count_max` |
 | `dashboard` | `refresh_interval_seconds` |
-| `explorer` | `auto_reveal_active_tab` |
+| `explorer` | `auto_reveal_active_tab`, `catalog_cache` |
 | `redis` | Scan/page sizes, value preview budgets, concurrency, temporary key-index, and metadata-cache limits |
 | `updates` | `check_on_startup`, `check_interval_hours` |
 | `keybindings` | `preset`, `sequence_timeout_ms`, and grouped `global`, `leader`, `panes`, `explorer`, `results`, `editor`, `overlays` tables |

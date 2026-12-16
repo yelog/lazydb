@@ -2336,10 +2336,382 @@ fn cockroach_workspace_database_switch_refreshes_loaded_roots_without_rebinding_
     assert_eq!(app.connection.target.as_ref().unwrap().database, "other");
 }
 
+#[test]
+fn skipped_empty_group_is_still_expandable_and_populates_search_after_refresh() {
+    use lazydb::model::workspace::{ExplorerSearchLifecycle, Focus};
+
+    for explicit in [false, true] {
+        let (mut app, profile) = connected_app();
+        let database = install_database(&mut app, &profile);
+        let schema = install_schema(&mut app, &profile, &database);
+        let groups = CatalogTarget::groups(schema.id.clone()).unwrap();
+        let request = pending_request(&app, profile.id, &groups);
+        let empty = CatalogPage::groups(
+            &request,
+            vec![CatalogGroupSummary {
+                group: ObjectGroup::Tables,
+                object_count: CatalogCount::Exact(0),
+            }],
+            CatalogCount::Exact(1),
+            None,
+        )
+        .unwrap();
+        assert!(app.update(Action::CatalogPageLoaded(empty)).is_empty());
+        assert!(
+            app.explorer.normalized.profiles[&profile.id]
+                .pending_requests
+                .is_empty()
+        );
+        let tables = CatalogTarget::objects(schema.id.clone(), ObjectGroup::Tables).unwrap();
+        let request = if explicit {
+            load(&mut app, tables.clone())
+        } else {
+            let refresh = app.commands_for_catalog_targets(profile.id, &[groups]);
+            let changed = group_page(
+                one_request(&refresh),
+                ObjectGroup::Tables,
+                CatalogCount::Exact(1),
+                None,
+            );
+            let commands = app.update(Action::CatalogPageLoaded(changed));
+            one_request(&commands).clone()
+        };
+        assert_eq!(request.key.target, tables);
+        app.focus = Focus::Explorer;
+        app.update(Action::ExplorerSearchOpen);
+        for ch in "fresh_table".chars() {
+            assert!(app.update(Action::ExplorerSearchInsert(ch)).is_empty());
+        }
+        assert!(matches!(
+            app.explorer.search.as_ref().unwrap().lifecycle,
+            ExplorerSearchLifecycle::Loading
+        ));
+        let entry = relation(profile.id, &schema.id, "fresh_table");
+        app.update(Action::CatalogPageLoaded(page(
+            &request,
+            vec![entry.clone()],
+            None,
+        )));
+        let search = app.explorer.search.as_ref().unwrap();
+        assert!(matches!(search.lifecycle, ExplorerSearchLifecycle::Ready));
+        assert_eq!(search.frontend_match_rows.len(), 1);
+        assert!(
+            app.explorer.completion_indexes[&profile.id]
+                .entries()
+                .iter()
+                .any(|e| e.id == entry.id)
+        );
+    }
+}
+
+#[test]
+fn indexing_is_bounded_promotes_once_and_drains_after_failures() {
+    let (mut app, profile) = connected_app();
+    let database = install_database(&mut app, &profile);
+    let schema = install_schema(&mut app, &profile, &database);
+    let groups = pending_request(
+        &app,
+        profile.id,
+        &CatalogTarget::groups(schema.id.clone()).unwrap(),
+    );
+    let summaries = [
+        ObjectGroup::Tables,
+        ObjectGroup::Views,
+        ObjectGroup::Functions,
+        ObjectGroup::Procedures,
+        ObjectGroup::Triggers,
+    ]
+    .into_iter()
+    .map(|group| CatalogGroupSummary {
+        group,
+        object_count: CatalogCount::Unknown,
+    })
+    .collect();
+    let first = app.update(Action::CatalogPageLoaded(
+        CatalogPage::groups(&groups, summaries, CatalogCount::Exact(5), None).unwrap(),
+    ));
+    assert_eq!(first.len(), 2);
+    let target = |group| CatalogTarget::objects(schema.id.clone(), group).unwrap();
+    let triggers = target(ObjectGroup::Triggers);
+    let reserved = pending_request(&app, profile.id, &triggers);
+    assert_eq!(load(&mut app, triggers.clone()), reserved);
+    assert!(app.update(Action::ExplorerLoadTarget(triggers)).is_empty());
+    assert!(
+        app.update(Action::CatalogPageLoaded(page(&reserved, vec![], None)))
+            .is_empty()
+    );
+    let tables = pending_request(&app, profile.id, &target(ObjectGroup::Tables));
+    let next = app.update(Action::CatalogPageFailed {
+        key: tables.key,
+        category: ErrorCategory::Permission,
+        message: "denied".into(),
+    });
+    assert_eq!(
+        one_request(&next).key.target,
+        target(ObjectGroup::Functions)
+    );
+    for group in [
+        ObjectGroup::Views,
+        ObjectGroup::Functions,
+        ObjectGroup::Procedures,
+    ] {
+        let request = pending_request(&app, profile.id, &target(group));
+        let next = app.update(Action::CatalogPageLoaded(page(&request, vec![], None)));
+        if group == ObjectGroup::Views {
+            assert_eq!(
+                one_request(&next).key.target,
+                target(ObjectGroup::Procedures)
+            );
+        } else {
+            assert!(next.is_empty());
+        }
+    }
+    assert!(
+        app.explorer.normalized.profiles[&profile.id]
+            .pending_requests
+            .is_empty()
+    );
+}
+
+#[test]
+fn preferred_schema_table_names_arrive_independently_of_counts_and_other_schemas() {
+    let (mut app, profile) = connected_url("postgres://bench@localhost/app");
+    let database = install_database(&mut app, &profile);
+    let schemas = pending_request(
+        &app,
+        profile.id,
+        &CatalogTarget::schemas(database.id.clone()).unwrap(),
+    );
+    let public = schema(profile.id, &database.id, "public");
+    let mut entries: Vec<_> = (0..20)
+        .map(|i| schema(profile.id, &database.id, &format!("other_{i:02}")))
+        .collect();
+    entries.push(public.clone());
+    let commands = app.update(Action::CatalogPageLoaded(page(&schemas, entries, None)));
+    let tables = CatalogTarget::objects(public.id.clone(), ObjectGroup::Tables).unwrap();
+    let groups = CatalogTarget::groups(public.id.clone()).unwrap();
+    let [
+        Command::LoadCatalogPage(first),
+        Command::LoadCatalogPage(second),
+    ] = commands.as_slice()
+    else {
+        panic!("unexpected commands: {commands:?}");
+    };
+    assert_eq!(first.key.target, tables);
+    assert_eq!(second.key.target, groups);
+    assert_eq!(
+        catalog(&app, profile.id)
+            .group_state(&public.id, ObjectGroup::Tables)
+            .unwrap()
+            .count,
+        CatalogCount::Unknown
+    );
+    let entry = relation(profile.id, &public.id, "orders");
+    app.update(Action::CatalogPageLoaded(page(
+        first,
+        vec![entry.clone()],
+        None,
+    )));
+    assert_eq!(catalog(&app, profile.id).get(&entry.id), Some(&entry));
+    let commands = app.update(Action::CatalogPageLoaded(group_page(
+        second,
+        ObjectGroup::Tables,
+        CatalogCount::Exact(1),
+        None,
+    )));
+    assert!(
+        !commands
+            .iter()
+            .any(|cmd| matches!(cmd, Command::LoadCatalogPage(r) if r.key.target == tables))
+    );
+    assert_eq!(catalog(&app, profile.id).get(&entry.id), Some(&entry));
+    assert_eq!(
+        catalog(&app, profile.id)
+            .group_state(&public.id, ObjectGroup::Tables)
+            .unwrap()
+            .count,
+        CatalogCount::Exact(1)
+    );
+}
+
+#[test]
+fn schema_switch_keeps_pending_index_and_rebinds_it_only_on_owner_loss() {
+    let (mut app, profile) = connected_url("postgres://bench@localhost/app");
+    let database = install_database(&mut app, &profile);
+    let schemas = pending_request(
+        &app,
+        profile.id,
+        &CatalogTarget::schemas(database.id.clone()).unwrap(),
+    );
+    let public = schema(profile.id, &database.id, "public");
+    let other = schema(profile.id, &database.id, "reporting");
+    app.update(Action::CatalogPageLoaded(page(
+        &schemas,
+        vec![public.clone(), other.clone()],
+        None,
+    )));
+    let public_tables = CatalogTarget::objects(public.id.clone(), ObjectGroup::Tables).unwrap();
+    let tables = pending_request(&app, profile.id, &public_tables);
+    let before = tables.key.connection;
+    let other_groups = CatalogTarget::groups(other.id.clone()).unwrap();
+    let other_request = pending_request(&app, profile.id, &other_groups);
+    assert!(
+        app.explorer
+            .normalized
+            .expanded
+            .contains(&ExplorerNodeId::Catalog(public.id.clone()))
+    );
+    assert!(
+        !app.explorer
+            .normalized
+            .expanded
+            .contains(&ExplorerNodeId::Catalog(other.id))
+    );
+    app.update(Action::OpenTargetSelector);
+    let Some(Overlay::TargetSelector { candidates, .. }) = &app.overlay else {
+        panic!("missing selector")
+    };
+    let index = candidates
+        .iter()
+        .position(|candidate| {
+            candidate
+                .target()
+                .is_some_and(|target| target.schema.as_deref() == Some("reporting"))
+        })
+        .unwrap();
+    app.update(Action::SelectTargetSelector(index));
+    let connect = app.update(Action::RetryActiveConsoleConnection);
+    let generation = connect
+        .iter()
+        .find_map(|command| match command {
+            Command::Connect { generation, .. } => Some(*generation),
+            _ => None,
+        })
+        .expect("schema switch");
+    let commands = app.update(Action::ConnectionSucceeded {
+        profile_id: profile.id,
+        generation,
+        server: ServerInfo {
+            kind: profile.kind,
+            ..server()
+        },
+        mutation_capabilities: Default::default(),
+    });
+    assert_eq!(app.explorer.catalog_sessions[&profile.id], before);
+    assert_eq!(pending_request(&app, profile.id, &public_tables), tables);
+    assert!(
+        commands.iter().any(
+            |cmd| matches!(cmd, Command::LoadCatalogPage(request) if request == &other_request)
+        )
+    );
+    let commands = app.update(Action::ConnectionInvalidated {
+        connection: before,
+        message: "old session closed".into(),
+    });
+    let replacement = app.explorer.catalog_sessions[&profile.id];
+    assert_eq!(replacement.generation, generation);
+    assert_eq!(
+        commands
+            .iter()
+            .filter(|cmd| matches!(cmd, Command::LoadCatalogPage(_)))
+            .count(),
+        2
+    );
+    let pending = &app.explorer.normalized.profiles[&profile.id].pending_requests;
+    assert_eq!(pending.len(), 3);
+    assert!(pending.values().all(|r| r.key.connection == replacement));
+    let old_table = relation(profile.id, &public.id, "old_table");
+    assert!(
+        app.update(Action::CatalogPageLoaded(page(
+            &tables,
+            vec![old_table.clone()],
+            None
+        )))
+        .is_empty()
+    );
+    assert!(catalog(&app, profile.id).get(&old_table.id).is_none());
+}
+
+#[test]
+fn early_tables_update_live_completion_without_proving_views_are_missing() {
+    use lazydb::sql::CatalogCoverage;
+    let (mut app, profile) = connected_url("postgres://bench@localhost/app");
+    let mut target = app.connection.target.clone().unwrap();
+    target.schema = Some("public".into());
+    app.active_console_mut().execution_target = Some(target);
+    let database = install_database(&mut app, &profile);
+    let public = install_schema(&mut app, &profile, &database);
+    let tables = pending_request(
+        &app,
+        profile.id,
+        &CatalogTarget::objects(public.id.clone(), ObjectGroup::Tables).unwrap(),
+    );
+    let groups = pending_request(
+        &app,
+        profile.id,
+        &CatalogTarget::groups(public.id.clone()).unwrap(),
+    );
+    app.update(Action::ReplaceEditor(" ".into()));
+    app.update(Action::EditorKey(crossterm::event::KeyEvent::new(
+        crossterm::event::KeyCode::Char('i'),
+        crossterm::event::KeyModifiers::NONE,
+    )));
+    app.update(Action::EditorPaste("select * from late_ord".into()));
+    app.update(Action::CompletionExplicit);
+    let coverage = |app: &mut App, commands: Vec<Command>| {
+        let key = commands
+            .into_iter()
+            .find_map(|cmd| match cmd {
+                Command::ScheduleDiagnostics(key) => Some(key),
+                _ => None,
+            })
+            .unwrap();
+        let commands = app.update(Action::DiagnosticDue(key));
+        let [
+            Command::AnalyzeDiagnostics {
+                context, catalog, ..
+            },
+        ] = commands.as_slice()
+        else {
+            panic!("missing diagnostics");
+        };
+        catalog.coverage(&context.default_namespace())
+    };
+    let entry = relation(profile.id, &public.id, "late_orders");
+    let commands = app.update(Action::CatalogPageLoaded(page(&tables, vec![entry], None)));
+    assert!(
+        app.active_console()
+            .completion
+            .as_ref()
+            .unwrap()
+            .candidates
+            .iter()
+            .any(|c| c.insert_text == "late_orders")
+    );
+    assert!(!coverage(&mut app, commands).can_prove_missing());
+    let summaries = [
+        (ObjectGroup::Tables, 1),
+        (ObjectGroup::Views, 0),
+        (ObjectGroup::MaterializedViews, 0),
+    ]
+    .into_iter()
+    .map(|(group, count)| CatalogGroupSummary {
+        group,
+        object_count: CatalogCount::Exact(count),
+    })
+    .collect();
+    let commands = app.update(Action::CatalogPageLoaded(
+        CatalogPage::groups(&groups, summaries, CatalogCount::Exact(3), None).unwrap(),
+    ));
+    assert_eq!(coverage(&mut app, commands), CatalogCoverage::Complete);
+}
+
 fn connected_app() -> (App, ConnectionProfile) {
-    let mut profile = import_connection_url(":memory:", Some("test"))
-        .unwrap()
-        .profile;
+    connected_url(":memory:")
+}
+
+fn connected_url(url: &str) -> (App, ConnectionProfile) {
+    let mut profile = import_connection_url(url, Some("test")).unwrap().profile;
     profile.database = Some("app".into());
     profile.catalog_scope.databases = lazydb::profile::CatalogSelection::All;
     let mut app = App::new(vec![profile.clone()]);
@@ -2352,7 +2724,10 @@ fn connected_app() -> (App, ConnectionProfile) {
     let commands = app.update(Action::ConnectionSucceeded {
         profile_id: profile.id,
         generation,
-        server: server(),
+        server: ServerInfo {
+            kind: profile.kind,
+            ..server()
+        },
         mutation_capabilities: Default::default(),
     });
     assert!(
@@ -2624,4 +2999,187 @@ fn server() -> ServerInfo {
 #[test]
 fn default_catalog_page_size_is_bounded() {
     assert!((1..=lazydb::db::catalog::MAX_CATALOG_PAGE_SIZE).contains(&PAGE_SIZE));
+}
+
+#[test]
+fn permission_loss_retracts_a_cached_branch_and_rejects_late_children() {
+    for schema_denied in [false, true] {
+        let (mut app, profile) = connected_app();
+        let id = profile.id;
+        let database = install_database(&mut app, &profile);
+        let schema = install_schema(&mut app, &profile, &database);
+        let table = install_table(&mut app, &profile, &schema, "formerly_visible");
+        let pending = load(
+            &mut app,
+            CatalogTarget::relation_children(table.id.clone()).unwrap(),
+        );
+        let group = ExplorerNodeId::Group {
+            parent: schema.id.clone(),
+            group: ObjectGroup::Tables,
+        };
+        let target = if schema_denied {
+            ExplorerNodeId::Catalog(schema.id.clone())
+        } else {
+            group
+        };
+        let denied = refresh(&mut app, target);
+        let owner = lazydb::model::explorer::owner_for_target(id, &denied.key.target);
+        app.update(Action::CatalogPageFailed {
+            key: denied.key,
+            category: ErrorCategory::Permission,
+            message: "revoked".into(),
+        });
+        assert!(matches!(
+            load_state(&app, owner),
+            ExplorerLoadState::PermissionDenied { .. }
+        ));
+        assert!(catalog(&app, id).get(&schema.id).is_some());
+        assert!(catalog(&app, id).get(&table.id).is_none());
+        assert!(
+            app.explorer.completion_indexes[&id]
+                .entries()
+                .iter()
+                .all(|entry| entry.id != table.id)
+        );
+        assert!(
+            app.explorer
+                .normalized
+                .filtered_search_rows(Some(id), "formerly_visible")
+                .1
+                .is_empty()
+        );
+        let generation = app.explorer.catalog_generation;
+        assert!(
+            app.update(Action::CatalogPageLoaded(page(&pending, vec![], None)))
+                .is_empty()
+        );
+        assert_eq!(app.explorer.catalog_generation, generation);
+    }
+}
+
+#[test]
+fn a_full_table_list_refresh_rechecks_previously_loaded_columns_only() {
+    let (mut app, profile) = connected_app();
+    let id = profile.id;
+    let database = install_database(&mut app, &profile);
+    let schema = install_schema(&mut app, &profile, &database);
+    let table = install_table(&mut app, &profile, &schema, "users");
+    let columns = CatalogTarget::relation_children(table.id.clone()).unwrap();
+    let request = load(&mut app, columns.clone());
+    app.update(Action::CatalogPageLoaded(page(&request, vec![], None)));
+    let refresh = refresh(
+        &mut app,
+        ExplorerNodeId::Group {
+            parent: schema.id.clone(),
+            group: ObjectGroup::Tables,
+        },
+    );
+    let new_table = relation(id, &schema.id, "new_table");
+    let commands = app.update(Action::CatalogPageLoaded(page(
+        &refresh,
+        vec![table, new_table],
+        None,
+    )));
+    assert_eq!(one_request(&commands).key.target, columns);
+}
+
+#[test]
+fn permission_error_resolving_a_table_does_not_retry_with_stale_metadata() {
+    let (mut app, profile) = connected_app();
+    let database = install_database(&mut app, &profile);
+    let schema = install_schema(&mut app, &profile, &database);
+    let table = install_table(&mut app, &profile, &schema, "private_table");
+    let commands = app.command_for_catalog_relation_resolution(table.id.clone());
+    let [
+        Command::ResolveCatalogRelation {
+            connection,
+            catalog_epoch,
+            request_id,
+            ..
+        },
+    ] = commands.as_slice()
+    else {
+        panic!("expected an identity check")
+    };
+    let result = app.update(Action::CatalogRelationResolutionFailed {
+        connection: *connection,
+        catalog_epoch: *catalog_epoch,
+        request_id: *request_id,
+        relation: table.id.clone(),
+        category: ErrorCategory::Permission,
+        message: "permission revoked".into(),
+    });
+    assert!(result.is_empty());
+    assert!(catalog(&app, profile.id).get(&table.id).is_none());
+    assert!(
+        app.explorer.completion_indexes[&profile.id]
+            .entries()
+            .iter()
+            .all(|e| e.id != table.id)
+    );
+}
+
+#[test]
+fn schema_search_indexes_dictionaries_and_user_defined_functions() {
+    let (mut app, profile) = connected_app();
+    let id = profile.id;
+    let db = install_database(&mut app, &profile);
+    let schema = install_schema(&mut app, &profile, &db);
+    let request = pending_request(&app, id, &CatalogTarget::groups(schema.id.clone()).unwrap());
+    let objects = [
+        (
+            ObjectGroup::Dictionaries,
+            CatalogKind::Dictionary,
+            "sales_dictionary",
+        ),
+        (
+            ObjectGroup::UserDefinedFunctions,
+            CatalogKind::UserDefinedFunction,
+            "calculate_sales",
+        ),
+    ];
+    let groups = objects
+        .iter()
+        .map(|(group, _, _)| CatalogGroupSummary {
+            group: *group,
+            object_count: CatalogCount::Exact(1),
+        })
+        .collect();
+    let commands = app.update(Action::CatalogPageLoaded(
+        CatalogPage::groups(&request, groups, CatalogCount::Exact(2), None).unwrap(),
+    ));
+    assert_eq!(commands.len(), 2);
+    for (group, kind, name) in objects {
+        let request = pending_request(
+            &app,
+            id,
+            &CatalogTarget::objects(schema.id.clone(), group).unwrap(),
+        );
+        let object = CatalogEntry::object(
+            CatalogId::new(id, kind, ["app", "public", name]),
+            schema.id.clone(),
+            QualifiedName {
+                database: Some("app".into()),
+                schema: Some("public".into()),
+                object: name.into(),
+            },
+            "object",
+            OptionalMetadata::Unsupported,
+            false,
+        )
+        .unwrap();
+        app.update(Action::CatalogPageLoaded(page(
+            &request,
+            vec![object.clone()],
+            None,
+        )));
+        let (rows, hits) = app.explorer.normalized.filtered_search_rows(Some(id), name);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(rows[hits[0]].id, ExplorerNodeId::Catalog(object.id));
+        assert!(rows.iter().any(|row| row.id
+            == ExplorerNodeId::Group {
+                parent: schema.id.clone(),
+                group
+            }));
+    }
 }

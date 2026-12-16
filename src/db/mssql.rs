@@ -1056,17 +1056,19 @@ impl MsSqlAdapter {
             .clone())
     }
 
+    pub(crate) const EXPLORER_GROUPS: &'static [ObjectGroup] = &[
+        ObjectGroup::Tables,
+        ObjectGroup::Views,
+        ObjectGroup::Functions,
+        ObjectGroup::Procedures,
+        ObjectGroup::Sequences,
+        ObjectGroup::Triggers,
+    ];
+
     pub fn catalog_capabilities() -> CatalogCapabilities {
         CatalogCapabilities {
             namespace_model: NamespaceModel::DatabaseAndSchema,
-            top_level_groups: vec![
-                ObjectGroup::Tables,
-                ObjectGroup::Views,
-                ObjectGroup::Functions,
-                ObjectGroup::Procedures,
-                ObjectGroup::Sequences,
-                ObjectGroup::Triggers,
-            ],
+            top_level_groups: Self::EXPLORER_GROUPS.to_vec(),
             column_metadata: ColumnMetadataCapabilities {
                 type_family: true,
                 default_expression: true,
@@ -1279,7 +1281,9 @@ impl MsSqlAdapter {
                 .try_get::<i32, _>("object_id")
                 .map_err(|error| tiberius_error(error, ErrorCategory::Internal))?
                 .ok_or_else(|| decode_error("SQL Server returned NULL for [object_id]"))?;
-            let relation_kind = if required_string(&row, "relation_type")? == "V" {
+            let relation_kind = if object_group_for_type(&required_string(&row, "relation_type")?)
+                == Some(ObjectGroup::Views)
+            {
                 CatalogKind::View
             } else {
                 CatalogKind::Table
@@ -1710,30 +1714,17 @@ impl MsSqlAdapter {
                 .try_get::<i64, _>("object_count")
                 .map_err(|error| tiberius_error(error, ErrorCategory::Internal))?
                 .ok_or_else(|| decode_error("SQL Server returned NULL for [object_count]"))?;
-            counts.insert(
-                native,
-                u64::try_from(count)
-                    .map_err(|_| decode_error("SQL Server returned a negative catalog count"))?,
-            );
+            let group = object_group_for_type(&native)
+                .ok_or_else(|| decode_error("SQL Server returned an unknown catalog type"))?;
+            *counts.entry(group).or_insert(0_u64) += u64::try_from(count)
+                .map_err(|_| decode_error("SQL Server returned a negative catalog count"))?;
         }
-        let groups = [
-            (ObjectGroup::Tables, &["U"][..]),
-            (ObjectGroup::Views, &["V"][..]),
-            (ObjectGroup::Functions, &["FN", "IF", "TF", "FS", "FT"][..]),
-            (ObjectGroup::Procedures, &["P"][..]),
-            (ObjectGroup::Sequences, &["SO"][..]),
-            (ObjectGroup::Triggers, &["TR"][..]),
-        ];
-        let mut summaries = groups
+        let mut summaries = Self::catalog_capabilities()
+            .top_level_groups
             .into_iter()
-            .map(|(group, types)| CatalogGroupSummary {
+            .map(|group| CatalogGroupSummary {
                 group,
-                object_count: CatalogCount::Exact(
-                    types
-                        .iter()
-                        .map(|kind| counts.get(*kind).copied().unwrap_or_default())
-                        .sum(),
-                ),
+                object_count: CatalogCount::Exact(counts.get(&group).copied().unwrap_or_default()),
             })
             .collect::<Vec<_>>();
         let total = exact_catalog_count(summaries.len())?;
@@ -3005,6 +2996,7 @@ async fn execute_batches(
             truncated,
             response_error: None,
             bigquery: None,
+            edit: None,
         },
     })
 }
@@ -3120,6 +3112,7 @@ async fn execute_one_batch(
             truncated,
             response_error: None,
             bigquery: None,
+            edit: None,
         },
     })
 }
@@ -4044,6 +4037,20 @@ fn exact_catalog_count(count: usize) -> Result<CatalogCount, DatabaseError> {
         .map_err(|_| catalog_internal("SQL Server catalog count exceeds u64"))
 }
 
+// sys.objects.type is char(2). TDS preserves the space on one-letter
+// codes, which must not make a non-empty group look empty to the preloader.
+fn object_group_for_type(native: &str) -> Option<ObjectGroup> {
+    match native.trim_end_matches(' ') {
+        "U" => Some(ObjectGroup::Tables),
+        "V" => Some(ObjectGroup::Views),
+        "FN" | "IF" | "TF" | "FS" | "FT" => Some(ObjectGroup::Functions),
+        "P" => Some(ObjectGroup::Procedures),
+        "SO" => Some(ObjectGroup::Sequences),
+        "TR" => Some(ObjectGroup::Triggers),
+        _ => None,
+    }
+}
+
 fn group_key(group: ObjectGroup) -> &'static str {
     match group {
         ObjectGroup::Tables => "00:tables",
@@ -4693,6 +4700,21 @@ mod tests {
 
     use super::*;
     use crate::profile::{CatalogScope, ConnectionUrlFormat, CredentialPolicy, Environment};
+
+    #[test]
+    fn catalog_counts_accept_padded_sql_server_type_codes() {
+        for (code, group) in [
+            ("U ", ObjectGroup::Tables),
+            ("V ", ObjectGroup::Views),
+            ("P ", ObjectGroup::Procedures),
+            ("FN", ObjectGroup::Functions),
+            ("SO", ObjectGroup::Sequences),
+            ("TR", ObjectGroup::Triggers),
+        ] {
+            assert_eq!(object_group_for_type(code), Some(group));
+            assert_eq!(object_group_for_type(code.trim_end()), Some(group));
+        }
+    }
 
     #[test]
     fn relation_path_accepts_the_catalog_relation_shape() {

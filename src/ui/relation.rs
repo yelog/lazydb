@@ -24,8 +24,36 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 struct CellEditorColumnContext {
     name: String,
     type_label: String,
-    default: String,
-    comment: String,
+    details: [(&'static str, String); 2],
+}
+
+fn query_cell_editor_context(
+    tab: &crate::model::tab::ConsoleTab,
+    index: usize,
+) -> Option<CellEditorColumnContext> {
+    let result = tab.displayed_result_page()?.0.result_sets.last()?;
+    let metadata = tab.result_edit.as_ref()?.metadata();
+    let binding = metadata.columns.get(index)?.as_ref()?;
+    let table = metadata.tables.get(binding.table)?;
+    let (name, native_type, nullable) = tab.result_source_column(index)?;
+    let [_, schema, relation, _] = table.relation.native_path.as_slice() else {
+        return None;
+    };
+    Some(CellEditorColumnContext {
+        name: sanitize_terminal_text(&result.columns.get(index)?.name),
+        type_label: format!(
+            "{} · {}",
+            sanitize_terminal_text(native_type),
+            if *nullable { "NULLABLE" } else { "NOT NULL" }
+        ),
+        details: [
+            (
+                "Table",
+                sanitize_terminal_text(&format!("{schema}.{relation}")),
+            ),
+            ("Column", sanitize_terminal_text(name)),
+        ],
+    })
 }
 
 fn cell_editor_column_context(
@@ -100,8 +128,7 @@ fn cell_editor_column_context(
     CellEditorColumnContext {
         name,
         type_label,
-        default,
-        comment,
+        details: [("Default", default), ("Comment", comment)],
     }
 }
 
@@ -197,14 +224,38 @@ pub(crate) fn render(
         RelationView::Data => render_data(frame, chunks[1], app, theme, state),
         RelationView::Ddl => render_ddl(frame, chunks[1], app, theme, state),
     }
-    if let Some(crate::model::relation_edit::RelationEditSession {
-        mode: crate::model::relation_edit::RelationGridMode::EditCell(editor),
-        ..
-    }) = &tab.edit
+    render_grid_editor(frame, area, app, theme, state);
+}
+
+/// The console and relation grid share the same typed editor and selection targets.
+pub(super) fn render_grid_editor(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    app: &App,
+    theme: Theme,
+    state: &mut super::UiState,
+) {
+    if let Some(tab) = app.tabs.get(app.active_tab)
+        && let Some(edit) = tab.grid_edit()
+        && let crate::model::relation_edit::RelationGridMode::EditCell(editor) = &edit.mode
     {
+        let row_id = edit.rows.get(editor.row).map(|row| row.id);
+        let tab_id = tab.id();
         let popup_width = area.width.min(72);
         let json = editor.input.json_buffer();
-        let column = cell_editor_column_context(app, tab, editor.column);
+        let (column, empty) = match tab {
+            WorkspaceTab::Relation(relation) => (
+                cell_editor_column_context(app, relation, editor.column),
+                app.relation_empty_value(relation, editor),
+            ),
+            WorkspaceTab::Sql(console) => {
+                let Some(column) = query_cell_editor_context(console, editor.column) else {
+                    return;
+                };
+                (column, app.query_result_empty_value(editor))
+            }
+            _ => return,
+        };
         let popup_height = area.height.min(if json.is_some() { 22 } else { 16 });
         let popup = Rect::new(
             area.x
@@ -245,20 +296,19 @@ pub(crate) fn render(
             ])
             .split(inner);
         render_cell_metadata(frame, sections[0], &column, theme);
-        render_cell_metadata_line(frame, sections[1], "Default", &column.default, theme);
-        render_cell_metadata_line(frame, sections[2], "Comment", &column.comment, theme);
+        for (section, (label, value)) in sections[1..=2].iter().zip(&column.details) {
+            render_cell_metadata_line(frame, *section, label, value, theme);
+        }
         let presence_label = match editor.input.presence() {
             crate::model::cell_editor::CellEditorPresence::Unprovided => "DEFAULT (unprovided)",
             crate::model::cell_editor::CellEditorPresence::Null => "NULL (explicit)",
-            crate::model::cell_editor::CellEditorPresence::Value => {
-                match app.relation_empty_value(tab, editor) {
-                    Some(Ok(CellValue::Text(_))) => "Empty string ('')",
-                    Some(Ok(CellValue::Bytes(_))) => "Empty binary value",
-                    Some(Ok(CellValue::Null)) => "NULL (empty input)",
-                    Some(Err(message)) if editor.error.is_none() => message,
-                    _ => "",
-                }
-            }
+            crate::model::cell_editor::CellEditorPresence::Value => match empty {
+                Some(Ok(CellValue::Text(_))) => "Empty string ('')",
+                Some(Ok(CellValue::Bytes(_))) => "Empty binary value",
+                Some(Ok(CellValue::Null)) => "NULL (empty input)",
+                Some(Err(message)) if editor.error.is_none() => message,
+                _ => "",
+            },
         };
         if !presence_label.is_empty() {
             frame.render_widget(
@@ -272,12 +322,12 @@ pub(crate) fn render(
             sections[4].width,
             sections[4].height,
         );
+        let value_hint = if matches!(tab, WorkspaceTab::Sql(_)) {
+            "Alt-N NULL  Alt-V use value"
+        } else {
+            "Alt-N NULL  Alt-D DEFAULT  Alt-V use value"
+        };
         if let Some(json) = json {
-            let row_id = tab
-                .edit
-                .as_ref()
-                .and_then(|edit| edit.rows.get(editor.row))
-                .map(|row| row.id);
             render_json_editor(
                 frame,
                 content_area,
@@ -290,7 +340,7 @@ pub(crate) fn render(
             if let Some(row_id) = row_id {
                 register_json_selection_target(
                     state,
-                    tab.id,
+                    tab_id,
                     row_id,
                     editor.column,
                     content_area,
@@ -300,10 +350,8 @@ pub(crate) fn render(
         } else if is_boolean {
             render_boolean_editor(frame, content_area, editor, theme);
             frame.render_widget(
-                Paragraph::new(
-                    "Left/Right  Space  t/f  Alt-N NULL  Alt-D DEFAULT  Alt-V use value",
-                )
-                .style(Style::new().fg(theme.muted)),
+                Paragraph::new(format!("Left/Right  Space  t/f  {value_hint}"))
+                    .style(Style::new().fg(theme.muted)),
                 sections[6],
             );
         } else if let crate::model::cell_editor::CellEditorBuffer {
@@ -316,15 +364,11 @@ pub(crate) fn render(
         } = &editor.input
         {
             render_text_input(frame, content_area, "", draft.input(), theme.base(), state);
-            if let Some(row_id) = tab
-                .edit
-                .as_ref()
-                .and_then(|edit| edit.rows.get(editor.row).map(|row| row.id))
-            {
+            if let Some(row_id) = row_id {
                 super::register_input_selection_target(
                     state,
                     super::text_selection::InputSelectionTarget::RelationTemporal {
-                        tab_id: tab.id,
+                        tab_id,
                         row_id,
                         column: editor.column,
                     },
@@ -341,23 +385,17 @@ pub(crate) fn render(
                 );
             }
             frame.render_widget(
-                Paragraph::new(
-                    "Left/Right field  [/] month  Alt-N NULL  Alt-D DEFAULT  Alt-V use value",
-                )
-                .style(Style::new().fg(theme.muted)),
+                Paragraph::new(format!("Left/Right field  [/] month  {value_hint}"))
+                    .style(Style::new().fg(theme.muted)),
                 sections[6],
             );
         } else if let Some(input) = editor.input.input() {
             render_text_input(frame, content_area, "", input, theme.base(), state);
-            if let Some(row_id) = tab
-                .edit
-                .as_ref()
-                .and_then(|edit| edit.rows.get(editor.row).map(|row| row.id))
-            {
+            if let Some(row_id) = row_id {
                 super::register_input_selection_target(
                     state,
                     super::text_selection::InputSelectionTarget::RelationText {
-                        tab_id: tab.id,
+                        tab_id,
                         row_id,
                         column: editor.column,
                     },
@@ -368,10 +406,8 @@ pub(crate) fn render(
                 );
             }
             frame.render_widget(
-                Paragraph::new(
-                    "Enter apply  Esc cancel  Alt-N NULL  Alt-D DEFAULT  Alt-V use value",
-                )
-                .style(Style::new().fg(theme.muted)),
+                Paragraph::new(format!("Enter apply  Esc cancel  {value_hint}"))
+                    .style(Style::new().fg(theme.muted)),
                 sections[6],
             );
         } else if editor.input.is_unprovided() {
@@ -394,10 +430,11 @@ pub(crate) fn render(
             );
         }
     }
-    if let Some(crate::model::relation_edit::RelationEditSession {
-        mode: crate::model::relation_edit::RelationGridMode::EditDocument(editor),
-        ..
-    }) = &tab.edit
+    if let Some(WorkspaceTab::Relation(tab)) = app.tabs.get(app.active_tab)
+        && let Some(crate::model::relation_edit::RelationEditSession {
+            mode: crate::model::relation_edit::RelationGridMode::EditDocument(editor),
+            ..
+        }) = &tab.edit
     {
         let popup_width = area.width.min(88);
         let popup_height = area.height.min(24);

@@ -44,6 +44,7 @@ pub enum ShortcutContext {
     /// DDL-only view for a database user or role (no relation data view).
     PrincipalDdl,
     RecordView,
+    TextDetail,
     DataQueryInput,
     ProfileManagerForm,
     CatalogEditorPicker,
@@ -109,6 +110,7 @@ const ALL_SHORTCUT_CONTEXTS: &[ShortcutContext] = &[
     ShortcutContext::RelationDdl,
     ShortcutContext::PrincipalDdl,
     ShortcutContext::RecordView,
+    ShortcutContext::TextDetail,
     ShortcutContext::DataQueryInput,
     ShortcutContext::ProfileManagerForm,
     ShortcutContext::CatalogEditorPicker,
@@ -155,7 +157,7 @@ fn shortcut_context_with_overlay(app: &App, include_help: bool) -> ShortcutConte
                 Overlay::DataOperation | Overlay::DataTasks => ShortcutContext::Message,
                 Overlay::Help(_) => ShortcutContext::Help,
                 Overlay::RecordView(_) => ShortcutContext::RecordView,
-                Overlay::TextDetail(_) => ShortcutContext::Message,
+                Overlay::TextDetail(_) => ShortcutContext::TextDetail,
                 Overlay::SqlHistory(_) => ShortcutContext::Message,
                 Overlay::ProfileManager => {
                     match app.profile_manager.as_ref().map(|state| state.page) {
@@ -335,6 +337,14 @@ fn shortcut_context_with_overlay(app: &App, include_help: bool) -> ShortcutConte
             }
         }
         Some(WorkspaceTab::Sql(tab)) if app.focus == Focus::Results => match tab.result_view {
+            ResultView::Data
+                if tab
+                    .result_edit
+                    .as_ref()
+                    .is_some_and(|session| session.edit.has_unfinished_cell_edit()) =>
+            {
+                ShortcutContext::RelationDataEdit
+            }
             ResultView::Data => ShortcutContext::SqlResultsData,
             ResultView::Output | ResultView::Plan => ShortcutContext::SqlOutput,
         },
@@ -475,6 +485,7 @@ pub enum HelpShortcutId {
     ResultsAlignTop,
     ResultsAlignBottom,
     ResultsOpenRecordView,
+    RelationOpenRecordView,
     ResultsCopyCell,
     RelationCopyCell,
     ResultsCopyRow,
@@ -482,7 +493,6 @@ pub enum HelpShortcutId {
     ResultsToggleView,
     RelationWhere,
     RelationOrderBy,
-    RelationApplyInputs,
     RelationResizeLeft,
     RelationResizeRight,
     RelationResetWidth,
@@ -530,6 +540,9 @@ pub enum HelpShortcutId {
     RecordEnds,
     RecordClose,
     RecordFirstField,
+    TextDetailEnds,
+    TextDetailPage,
+    TextDetailMatch,
     DataQueryEdit,
     DataQuerySubmit,
     DataQueryCancel,
@@ -849,6 +862,7 @@ const fn footer_priority(id: HelpShortcutId) -> Option<u8> {
         ExplorerActivate
         | EditorNormal
         | ResultsOpenRecordView
+        | RelationOpenRecordView
         | OutputCopy
         | RelationDdlCopy
         | RelationEditCell => 5,
@@ -2054,8 +2068,16 @@ static SHORTCUT_CATALOG: &[Shortcut] = &[
     ),
     row!(
         ResultsOpenRecordView,
-        [SqlResultsData, RelationDataBrowse],
+        [SqlResultsData],
         "v",
+        "open Record View",
+        RecordViewAvailable,
+        executable
+    ),
+    row!(
+        RelationOpenRecordView,
+        [RelationDataBrowse, SqlResultsData],
+        "Enter",
         "open Record View",
         RecordViewAvailable,
         executable
@@ -2104,13 +2126,6 @@ static SHORTCUT_CATALOG: &[Shortcut] = &[
         executable
     ),
     row!(
-        RelationApplyInputs,
-        [RelationDataBrowse],
-        "Enter",
-        "apply preview inputs",
-        display
-    ),
-    row!(
         RelationResizeLeft,
         [RelationDataBrowse],
         "[",
@@ -2155,7 +2170,7 @@ static SHORTCUT_CATALOG: &[Shortcut] = &[
     ),
     row!(
         RelationEditCell,
-        [RelationDataBrowse],
+        [RelationDataBrowse, SqlResultsData],
         "e",
         "edit selected cell",
         RelationEditAvailable,
@@ -2163,7 +2178,7 @@ static SHORTCUT_CATALOG: &[Shortcut] = &[
     ),
     row!(
         RelationClearCell,
-        [RelationDataBrowse],
+        [RelationDataBrowse, SqlResultsData],
         "Backspace",
         "set cell to SQL NULL",
         RelationCellClearAvailable,
@@ -2195,7 +2210,7 @@ static SHORTCUT_CATALOG: &[Shortcut] = &[
     ),
     row!(
         RelationCommit,
-        [RelationDataBrowse],
+        [RelationDataBrowse, SqlResultsData],
         "Ctrl-s",
         "review and commit changes",
         RelationEditAvailable,
@@ -2203,16 +2218,19 @@ static SHORTCUT_CATALOG: &[Shortcut] = &[
     ),
     row!(
         RelationUndo,
-        [RelationDataBrowse],
+        [RelationDataBrowse, SqlResultsData],
         "u",
         "undo row changes",
+        RelationEditAvailable,
         display
     ),
     row!(
         RelationRedo,
-        [RelationDataBrowse],
+        [RelationDataBrowse, SqlResultsData],
         "Ctrl-r",
-        "redo row changes"
+        "redo row changes",
+        RelationEditAvailable,
+        executable
     ),
     row!(
         RelationEditText,
@@ -2235,7 +2253,7 @@ static SHORTCUT_CATALOG: &[Shortcut] = &[
         [RelationDataEdit],
         "Alt-D",
         "restore DEFAULT (insert drafts only)",
-        RelationEditAvailable,
+        RelationData,
         display
     ),
     row!(
@@ -2722,6 +2740,27 @@ static SHORTCUT_CATALOG: &[Shortcut] = &[
         [RecordView],
         "Esc/q/v",
         "close Record View",
+        display
+    ),
+    row!(
+        TextDetailEnds,
+        [TextDetail],
+        "gg/G",
+        "first / last line",
+        display
+    ),
+    row!(
+        TextDetailPage,
+        [TextDetail],
+        "Ctrl-d/u",
+        "half page",
+        display
+    ),
+    row!(
+        TextDetailMatch,
+        [TextDetail],
+        "n/N",
+        "next / previous match",
         display
     ),
     row!(
@@ -3425,7 +3464,14 @@ pub(crate) fn shortcut_capabilities(app: &App) -> ShortcutCapabilities {
                 && !app.profiles.iter().any(|profile| profile.id == tab.descriptor.key.profile_id
                     && profile.kind == crate::profile::DatabaseKind::TiDb)
                 && tab.edit.as_ref().is_some_and(|edit| !matches!(edit.mode, RelationGridMode::Busy))
-    );
+    ) || app.active_console_opt().is_some_and(|tab| {
+        tab.result_view == ResultView::Data
+            && (tab.has_result_changes() || app.result_edit_available(tab))
+            && tab.result_edit.as_ref().is_some_and(|session| {
+                !matches!(session.edit.mode, RelationGridMode::Busy)
+                    && session.editable_column_count() > 0
+            })
+    });
     let (rows, columns) = app.active_grid_dimensions_for_input();
     let (profile_edit_available, catalog_create_available, catalog_edit_available) =
         catalog_editor_capabilities(app);
@@ -3910,16 +3956,19 @@ fn footer_rank(
             _ => None,
         },
         ShortcutContext::SqlResultsData => match id {
+            Id::RelationEditCell => Some(0),
             Id::ResultsMoveLeft => Some(1),
             Id::ResultsMoveDown => Some(2),
             Id::ResultsMoveUp => Some(3),
             Id::ResultsMoveRight => Some(4),
-            Id::ResultsOpenRecordView => Some(5),
-            Id::ResultsCopyCell => Some(6),
-            Id::ResultsCopyRow => Some(7),
-            Id::ResultsToggleView => Some(8),
-            Id::DataQueryWhere => Some(9),
-            Id::Help => Some(10),
+            Id::RelationCommit => Some(5),
+            Id::ResultsOpenRecordView => Some(6),
+            Id::ResultsCopyCell => Some(7),
+            Id::ResultsCopyRow => Some(8),
+            Id::RelationClearCell => Some(9),
+            Id::ResultsToggleView => Some(10),
+            Id::DataQueryWhere => Some(11),
+            Id::Help => Some(12),
             _ => None,
         },
         ShortcutContext::Dashboard => match id {
@@ -3946,6 +3995,7 @@ fn footer_rank(
             Id::ResultsMoveUp => Some(3),
             Id::ResultsMoveRight => Some(4),
             Id::RelationCopyCell => Some(5),
+            Id::RelationOpenRecordView => Some(6),
             Id::RelationEditCell => Some(7),
             Id::RelationClearCell => Some(8),
             Id::RelationInsertRow => Some(9),
@@ -3959,7 +4009,7 @@ fn footer_rank(
             Id::ResultsMoveDown => Some(2),
             Id::ResultsMoveUp => Some(3),
             Id::ResultsMoveRight => Some(4),
-            Id::ResultsOpenRecordView => Some(5),
+            Id::RelationOpenRecordView => Some(5),
             Id::RelationCopyCell => Some(6),
             Id::ResultsCopyRow => Some(8),
             Id::RelationWhere => Some(9),
@@ -4022,6 +4072,12 @@ fn footer_rank(
             Id::CatalogEditorEdit => Some(2),
             Id::CatalogEditorPreview => Some(3),
             Id::CatalogEditorCancel => Some(4),
+            _ => None,
+        },
+        ShortcutContext::TextDetail => match id {
+            Id::TextDetailEnds => Some(1),
+            Id::TextDetailPage => Some(2),
+            Id::TextDetailMatch => Some(3),
             _ => None,
         },
         ShortcutContext::Message => match id {
@@ -4089,6 +4145,7 @@ pub(crate) fn context_name(context: ShortcutContext) -> &'static str {
         ShortcutContext::Dashboard => "DASHBOARD",
         ShortcutContext::MongoDashboard => "MONGODB MONITOR",
         ShortcutContext::RecordView => "RECORD VIEW",
+        ShortcutContext::TextDetail => "TEXT DETAIL",
         ShortcutContext::DataQueryInput => "DATA QUERY",
         ShortcutContext::ProfileManagerForm
         | ShortcutContext::ProfileManagerScope
@@ -5490,6 +5547,7 @@ mod tests {
                 "k",
                 "l",
                 "y",
+                "Enter",
                 "e",
                 "Backspace",
                 "a",
@@ -5524,7 +5582,10 @@ mod tests {
             ..ShortcutCapabilities::default()
         };
         let rows = footer_sequences(ShortcutContext::RelationDataBrowse, read_only);
-        assert_eq!(rows, vec!["h", "j", "k", "l", "v", "y", "Y", "/", "s", "r"]);
+        assert_eq!(
+            rows,
+            vec!["h", "j", "k", "l", "Enter", "y", "Y", "/", "s", "r"]
+        );
         for editing in ["e", "Backspace", "a", "V", "p", "Ctrl-s"] {
             assert!(!rows.contains(&editing));
         }
@@ -5581,7 +5642,7 @@ mod tests {
         };
         let rows = footer_sequences(ShortcutContext::RelationDataBrowse, relation);
         assert!(!rows.contains(&"e"));
-        assert!(!rows.contains(&"v"));
+        assert!(!rows.contains(&"Enter"));
         assert!(!rows.contains(&"/"));
     }
 
@@ -5809,7 +5870,6 @@ mod tests {
         let rows = shortcuts(ShortcutContext::RelationDataBrowse, capabilities);
 
         for (code, id) in [
-            (KeyCode::Enter, HelpShortcutId::RelationApplyInputs),
             (KeyCode::Char('['), HelpShortcutId::RelationResizeLeft),
             (KeyCode::Char(']'), HelpShortcutId::RelationResizeRight),
         ] {

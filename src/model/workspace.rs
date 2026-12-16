@@ -865,7 +865,24 @@ impl ExplorerState {
         search.scroll = search
             .scroll
             .min(search.frontend_rows.len().saturating_sub(1));
-        search.lifecycle = ExplorerSearchLifecycle::Ready;
+        let indexing = search.frontend_match_rows.is_empty()
+            && self.normalized.profiles.iter().any(|(id, state)| {
+                profile_id.is_none_or(|profile| profile == *id)
+                    && state.pending_requests.values().any(|request| {
+                        matches!(
+                            request.key.target,
+                            CatalogTarget::Databases
+                                | CatalogTarget::Schemas { .. }
+                                | CatalogTarget::Groups { .. }
+                                | CatalogTarget::Objects { .. }
+                        )
+                    })
+            });
+        search.lifecycle = if indexing {
+            ExplorerSearchLifecycle::Loading
+        } else {
+            ExplorerSearchLifecycle::Ready
+        };
     }
 
     pub fn accept_search_page(&mut self, page: CatalogSearchPage) -> bool {
@@ -1007,7 +1024,7 @@ impl ExplorerState {
         for entry in hit.ancestors.iter().chain(std::iter::once(&hit.entry)) {
             if let Some(parent) = entry.parent_id.as_ref()
                 && parent.kind == CatalogKind::Schema
-                && let Some(group) = search_object_group(entry.kind)
+                && let Some(group) = super::explorer::object_group(entry.kind)
             {
                 self.normalized.expanded.insert(ExplorerNodeId::Group {
                     parent: parent.clone(),
@@ -1179,9 +1196,13 @@ impl ExplorerState {
                             .and_then(|profile| profile.catalog.group_state(parent, *group))
                             .and_then(|state| catalog_count_label(state.count));
                         (
-                            if *group == crate::db::catalog::ObjectGroup::Tables && profile.is_some_and(|profile| profile.kind.is_search_rest()) {
+                            if *group == crate::db::catalog::ObjectGroup::Tables
+                                && profile.is_some_and(|profile| profile.kind.is_search_rest())
+                            {
                                 "Indices".to_owned()
-                            } else { group_label(*group).to_owned() },
+                            } else {
+                                group_label(*group).to_owned()
+                            },
                             metadata,
                             None,
                             None,
@@ -1343,13 +1364,30 @@ impl ExplorerState {
                     ),
                     ExplorerNodeId::Mongo { node, .. } => {
                         let label = match node {
-                            crate::db::mongodb::types::MongoExplorerNodeId::Database(name) => name.clone(),
-                            crate::db::mongodb::types::MongoExplorerNodeId::Collection(namespace) => namespace.collection.clone().unwrap_or_default(),
-                            crate::db::mongodb::types::MongoExplorerNodeId::Index { name, .. } => name.clone(),
-                            crate::db::mongodb::types::MongoExplorerNodeId::RetryCollections(database) => format!("Retry collections for {database}"),
-                            crate::db::mongodb::types::MongoExplorerNodeId::RetryIndexes(namespace) => format!("Retry indexes for {}", namespace.collection.as_deref().unwrap_or_default()),
-                            crate::db::mongodb::types::MongoExplorerNodeId::Monitor(database) => format!("Monitor · {database}"),
-                            crate::db::mongodb::types::MongoExplorerNodeId::Users(database) => format!("Users & Roles · {database}"),
+                            crate::db::mongodb::types::MongoExplorerNodeId::Database(name) => {
+                                name.clone()
+                            }
+                            crate::db::mongodb::types::MongoExplorerNodeId::Collection(
+                                namespace,
+                            ) => namespace.collection.clone().unwrap_or_default(),
+                            crate::db::mongodb::types::MongoExplorerNodeId::Index {
+                                name, ..
+                            } => name.clone(),
+                            crate::db::mongodb::types::MongoExplorerNodeId::RetryCollections(
+                                database,
+                            ) => format!("Retry collections for {database}"),
+                            crate::db::mongodb::types::MongoExplorerNodeId::RetryIndexes(
+                                namespace,
+                            ) => format!(
+                                "Retry indexes for {}",
+                                namespace.collection.as_deref().unwrap_or_default()
+                            ),
+                            crate::db::mongodb::types::MongoExplorerNodeId::Monitor(database) => {
+                                format!("Monitor · {database}")
+                            }
+                            crate::db::mongodb::types::MongoExplorerNodeId::Users(database) => {
+                                format!("Users & Roles · {database}")
+                            }
                         };
                         let kind = match node {
                             crate::db::mongodb::types::MongoExplorerNodeId::Database(_) => {
@@ -1366,7 +1404,9 @@ impl ExplorerState {
                         let expandable = row.id.profile_id().is_some_and(|profile_id| {
                             self.normalized.mongo_node_is_expandable(profile_id, node)
                         });
-                        (label, None, None, kind, None, None, None, None, None, expandable, None)
+                        (
+                            label, None, None, kind, None, None, None, None, None, expandable, None,
+                        )
                     }
                     ExplorerNodeId::EmptyProfiles => (
                         "No profiles".to_owned(),
@@ -1452,23 +1492,11 @@ impl ExplorerState {
                             None,
                         )
                     }
-                    ExplorerNodeId::PrincipalNotice { profile_id } => {
-                        let _ = profile_id;
-                        let label = profile.map_or_else(
-                            || "No users or roles".to_owned(),
-                            |profile| {
-                                if let Some(reason) = profile.principals_unsupported.as_deref() {
-                                    reason.to_owned()
-                                } else if let Some(error) = profile.principals_error.as_deref() {
-                                    error.to_owned()
-                                } else if profile.principals_loaded && !profile.principals_complete {
-                                    "Only visible users and roles are shown; this list is incomplete."
-                                        .to_owned()
-                                } else {
-                                    "No users or roles".to_owned()
-                                }
-                            },
-                        );
+                    ExplorerNodeId::PrincipalNotice { .. } => {
+                        let label = profile
+                            .and_then(|profile| profile.principal_notice())
+                            .unwrap_or("No users or roles")
+                            .to_owned();
                         (
                             label, None, None, None, None, None, None, None, None, false, None,
                         )
@@ -1668,22 +1696,6 @@ impl ExplorerState {
     }
 }
 
-fn search_object_group(kind: CatalogKind) -> Option<crate::db::catalog::ObjectGroup> {
-    use crate::db::catalog::ObjectGroup;
-    match kind {
-        CatalogKind::Table => Some(ObjectGroup::Tables),
-        CatalogKind::View => Some(ObjectGroup::Views),
-        CatalogKind::MaterializedView => Some(ObjectGroup::MaterializedViews),
-        CatalogKind::Dictionary => Some(ObjectGroup::Dictionaries),
-        CatalogKind::Sequence => Some(ObjectGroup::Sequences),
-        CatalogKind::Function => Some(ObjectGroup::Functions),
-        CatalogKind::Procedure => Some(ObjectGroup::Procedures),
-        CatalogKind::Type => Some(ObjectGroup::Types),
-        CatalogKind::Trigger => Some(ObjectGroup::Triggers),
-        _ => None,
-    }
-}
-
 fn catalog_search_rows(hits: &[CatalogSearchHit]) -> Vec<ExplorerCatalogSearchRow> {
     let mut rows = Vec::new();
     let mut indexes = HashMap::new();
@@ -1711,7 +1723,7 @@ fn catalog_search_rows(hits: &[CatalogSearchHit]) -> Vec<ExplorerCatalogSearchRo
             if entry.id == hit.entry.id
                 && let Some(group) = entry.parent_id.as_ref().and_then(|parent| {
                     (parent.kind == CatalogKind::Schema)
-                        .then(|| search_object_group(entry.kind))
+                        .then(|| super::explorer::object_group(entry.kind))
                         .flatten()
                 })
             {

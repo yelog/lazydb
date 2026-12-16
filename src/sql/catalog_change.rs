@@ -1,9 +1,11 @@
-use sqlparser::{
-    ast::{AlterTableOperation, ObjectName, ObjectNamePart, RenameTableNameKind, Statement},
-    parser::Parser,
+use std::ops::ControlFlow;
+
+use sqlparser::ast::{
+    AlterTableOperation, DropBehavior, Expr, ObjectName, ObjectType, RenameTableNameKind, Select,
+    Statement, Visit, Visitor,
 };
 
-use super::{SqlDialect, SqlRisk, dialect::parser_dialect, risk::classify_sql};
+use super::{SqlDialect, dialect::parse_sql, split_sql_server_batches};
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct CatalogChangeName {
@@ -14,17 +16,44 @@ impl CatalogChangeName {
     pub fn object(&self) -> &str {
         self.parts.last().map(String::as_str).unwrap_or_default()
     }
+
+    fn from_object_name(name: &ObjectName, dialect: SqlDialect) -> Option<Self> {
+        // Fold before dropping delimiters. A quoted dot is part of the name,
+        // and a dynamic name must never be shortened to its static suffix.
+        let mut parts = Vec::with_capacity(name.0.len());
+        for part in &name.0 {
+            let ident = part.as_ident()?;
+            if ident.value.is_empty() {
+                return None;
+            }
+            parts.push(match (dialect, ident.quote_style) {
+                (SqlDialect::Postgres, None) => ident.value.to_ascii_lowercase(),
+                (SqlDialect::Oracle | SqlDialect::Snowflake, None) => {
+                    ident.value.to_ascii_uppercase()
+                }
+                _ => ident.value.clone(),
+            });
+        }
+        (!parts.is_empty()).then_some(Self { parts })
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum CatalogChangeKind {
     RenameTable,
+    CreateTable,
+    CreateView,
+    AlterTable,
+    AlterView,
+    DropTable,
+    DropView,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct CatalogChange {
     pub kind: CatalogChangeKind,
     pub old_name: CatalogChangeName,
+    /// Same as `old_name` unless this is a rename.
     pub new_name: CatalogChangeName,
 }
 
@@ -32,108 +61,234 @@ pub struct CatalogChange {
 pub enum CatalogChangeImpact {
     None,
     Changed(Vec<CatalogChange>),
-    MultipleStatements { statement_count: usize },
-    ParseFailure { message: String },
+    /// The statement may affect arbitrary objects or the session's visibility.
+    Refresh,
+    MultipleStatements {
+        statement_count: usize,
+    },
+    ParseFailure {
+        message: String,
+    },
 }
 
 impl CatalogChangeImpact {
     pub fn merge(&mut self, other: Self) {
-        if self.is_none() {
+        // A later statement cannot narrow an ambiguous transaction.
+        if self.is_none() || other.invalidates_visibility() {
             *self = other;
-        } else if other.is_none() {
-        } else {
-            match other {
-                Self::Changed(mut other) if matches!(self, Self::Changed(_)) => {
-                    if let Self::Changed(changes) = self {
-                        changes.append(&mut other);
-                    }
-                }
-                Self::MultipleStatements { statement_count } => {
-                    *self = Self::MultipleStatements { statement_count };
-                }
-                Self::ParseFailure { message } => *self = Self::ParseFailure { message },
-                Self::Changed(_) => {
-                    *self = Self::ParseFailure {
-                        message: "catalog change impact was ambiguous".to_owned(),
-                    };
-                }
-                Self::None => {}
-            }
+        } else if let (Self::Changed(changes), Self::Changed(mut more)) = (self, other) {
+            changes.append(&mut more);
         }
     }
 
     pub const fn is_none(&self) -> bool {
         matches!(self, Self::None)
     }
+
+    pub(crate) const fn invalidates_visibility(&self) -> bool {
+        matches!(
+            self,
+            Self::Refresh | Self::MultipleStatements { .. } | Self::ParseFailure { .. }
+        )
+    }
 }
 
 pub fn extract_catalog_change_impact(sql: &str, dialect: SqlDialect) -> CatalogChangeImpact {
-    let statements = match Parser::parse_sql(parser_dialect(dialect), sql) {
-        Ok(statements) => statements,
-        Err(error) => {
-            return CatalogChangeImpact::ParseFailure {
-                message: error.to_string(),
-            };
+    let batches = if dialect == SqlDialect::SqlServer {
+        match split_sql_server_batches(sql) {
+            Ok(batches) => batches,
+            Err(_) => return CatalogChangeImpact::Refresh,
         }
+    } else {
+        vec![sql]
     };
 
-    if statements.len() != 1 {
-        return if statements.is_empty() {
-            CatalogChangeImpact::None
-        } else {
-            CatalogChangeImpact::MultipleStatements {
-                statement_count: statements.len(),
+    let mut statement_count = 0;
+    let mut impact = CatalogChangeImpact::None;
+    for batch in batches {
+        let statements = match parse_sql(dialect, batch) {
+            Ok(statements) => statements,
+            Err(error) => {
+                return CatalogChangeImpact::ParseFailure {
+                    message: error.to_string(),
+                };
             }
         };
-    }
-
-    if classify_sql(sql, dialect).risks.as_slice() != [SqlRisk::Ddl] {
-        return CatalogChangeImpact::None;
-    }
-
-    match &statements[0] {
-        Statement::AlterTable(table) => {
-            let changes: Vec<_> = table
-                .operations
-                .iter()
-                .filter_map(|operation| match operation {
-                    AlterTableOperation::RenameTable { table_name } => {
-                        let new_name = match table_name {
-                            RenameTableNameKind::As(name) | RenameTableNameKind::To(name) => {
-                                CatalogChangeName::from_object_name(name)
-                            }
-                        };
-                        Some(CatalogChange {
-                            kind: CatalogChangeKind::RenameTable,
-                            old_name: CatalogChangeName::from_object_name(&table.name),
-                            new_name,
-                        })
-                    }
-                    _ => None,
-                })
-                .collect();
-            if changes.is_empty() {
-                CatalogChangeImpact::None
-            } else {
-                CatalogChangeImpact::Changed(changes)
+        statement_count += statements.len();
+        if impact.is_none() {
+            for statement in &statements {
+                impact = statement_impact(statement, dialect);
+                if !impact.is_none() {
+                    break;
+                }
             }
         }
-        _ => CatalogChangeImpact::None,
+    }
+    if statement_count > 1 && !impact.is_none() {
+        CatalogChangeImpact::MultipleStatements { statement_count }
+    } else {
+        impact
     }
 }
 
-impl CatalogChangeName {
-    fn from_object_name(name: &ObjectName) -> Self {
-        Self {
-            parts: name
-                .0
-                .iter()
-                .filter_map(|part| match part {
-                    ObjectNamePart::Identifier(ident) => Some(ident.value.clone()),
-                    ObjectNamePart::Function(_) => None,
-                })
-                .collect(),
+fn statement_impact(statement: &Statement, dialect: SqlDialect) -> CatalogChangeImpact {
+    use CatalogChangeKind::*;
+    if statement.visit(&mut VisibilityChange(dialect)).is_break() {
+        return CatalogChangeImpact::Refresh;
+    }
+    let (kind, name, rename) = match statement {
+        Statement::CreateTable(table)
+            if !table.temporary && table.on_cluster.is_none() && table.partition_of.is_none() =>
+        {
+            (
+                if table.or_replace {
+                    AlterTable
+                } else {
+                    CreateTable
+                },
+                &table.name,
+                None,
+            )
         }
+        Statement::CreateView(view) if !view.temporary && !view.materialized => (
+            if view.or_replace || view.or_alter {
+                AlterView
+            } else {
+                CreateView
+            },
+            &view.name,
+            None,
+        ),
+        Statement::AlterView { name, .. } => (AlterView, name, None),
+        Statement::AlterTable(table) if table.on_cluster.is_none() => {
+            match table.operations.as_slice() {
+                [
+                    AlterTableOperation::RenameTable {
+                        table_name: RenameTableNameKind::As(name) | RenameTableNameKind::To(name),
+                    },
+                ] => (RenameTable, &table.name, Some(name)),
+                operations
+                    if !operations.is_empty() && operations.iter().all(local_column_change) =>
+                {
+                    (AlterTable, &table.name, None)
+                }
+                _ => return CatalogChangeImpact::Refresh,
+            }
+        }
+        Statement::Drop {
+            object_type,
+            names,
+            cascade: false,
+            temporary: false,
+            ..
+        } => match (object_type, names.as_slice()) {
+            (ObjectType::Table, [name]) => (DropTable, name, None),
+            (ObjectType::View, [name]) => (DropView, name, None),
+            _ => return CatalogChangeImpact::Refresh,
+        },
+        Statement::Query(_)
+        | Statement::Insert(_)
+        | Statement::Update(_)
+        | Statement::Delete(_)
+        | Statement::Merge(_)
+        | Statement::Explain { .. }
+        | Statement::ExplainTable { .. }
+        | Statement::ShowFunctions { .. }
+        | Statement::ShowVariable { .. }
+        | Statement::ShowStatus { .. }
+        | Statement::ShowVariables { .. }
+        | Statement::ShowCreate { .. }
+        | Statement::ShowColumns { .. }
+        | Statement::ShowCatalogs { .. }
+        | Statement::ShowDatabases { .. }
+        | Statement::ShowProcessList { .. }
+        | Statement::ShowSchemas { .. }
+        | Statement::ShowCharset(_)
+        | Statement::ShowObjects { .. }
+        | Statement::ShowTables { .. }
+        | Statement::ShowViews { .. }
+        | Statement::ShowCollation { .. }
+        | Statement::StartTransaction { .. }
+        | Statement::Commit { .. }
+        | Statement::Rollback { .. }
+        | Statement::Savepoint { .. }
+        | Statement::ReleaseSavepoint { .. }
+        | Statement::Truncate(_) => return CatalogChangeImpact::None,
+        // Includes GRANT/REVOKE, SET ROLE, USE, dynamic SQL and other DDL.
+        _ => return CatalogChangeImpact::Refresh,
+    };
+    let Some(old_name) = CatalogChangeName::from_object_name(name, dialect) else {
+        return CatalogChangeImpact::Refresh;
+    };
+    let new_name = if let Some(rename) = rename {
+        let Some(new_name) = CatalogChangeName::from_object_name(rename, dialect) else {
+            return CatalogChangeImpact::Refresh;
+        };
+        new_name
+    } else {
+        old_name.clone()
+    };
+    CatalogChangeImpact::Changed(vec![CatalogChange {
+        kind,
+        old_name,
+        new_name,
+    }])
+}
+
+fn local_column_change(operation: &AlterTableOperation) -> bool {
+    matches!(
+        operation,
+        AlterTableOperation::AddColumn { .. }
+            | AlterTableOperation::DropColumn {
+                drop_behavior: None | Some(DropBehavior::Restrict),
+                ..
+            }
+            | AlterTableOperation::RenameColumn { .. }
+            | AlterTableOperation::AlterColumn { .. }
+            | AlterTableOperation::ChangeColumn { .. }
+            | AlterTableOperation::ModifyColumn { .. }
+    )
+}
+
+// SELECT INTO creates a table, and PostgreSQL can change the session identity
+// through set_config inside an otherwise ordinary query or DML expression.
+struct VisibilityChange(SqlDialect);
+
+impl Visitor for VisibilityChange {
+    type Break = ();
+
+    fn pre_visit_query(&mut self, query: &sqlparser::ast::Query) -> ControlFlow<()> {
+        if self.0 == SqlDialect::BigQuery
+            && query
+                .pipe_operators
+                .iter()
+                .any(|op| matches!(op, sqlparser::ast::PipeOperator::Call { .. }))
+        {
+            return ControlFlow::Break(());
+        }
+        ControlFlow::Continue(())
+    }
+
+    fn pre_visit_select(&mut self, select: &Select) -> ControlFlow<()> {
+        if select.into.is_some() {
+            return ControlFlow::Break(());
+        }
+        ControlFlow::Continue(())
+    }
+
+    fn pre_visit_expr(&mut self, expr: &Expr) -> ControlFlow<()> {
+        if self.0 == SqlDialect::Postgres
+            && let Expr::Function(function) = expr
+            && function
+                .name
+                .0
+                .last()
+                .and_then(|part| part.as_ident())
+                .is_some_and(|name| name.value.eq_ignore_ascii_case("set_config"))
+        {
+            return ControlFlow::Break(());
+        }
+        ControlFlow::Continue(())
     }
 }
 
@@ -216,6 +371,156 @@ mod tests {
             extract_catalog_change_impact("SELECT * FROM users", SqlDialect::Postgres),
             CatalogChangeImpact::None
         );
+    }
+
+    #[test]
+    fn tracks_the_relation_not_the_renamed_column_across_dialects() {
+        use CatalogChangeKind::*;
+        use SqlDialect::*;
+        for (dialect, sql, kind, parts) in [
+            (
+                Postgres,
+                r#"CREATE TABLE IF NOT EXISTS Foo."Dotted.Table" (id int)"#,
+                CreateTable,
+                vec!["foo", "Dotted.Table"],
+            ),
+            (
+                Postgres,
+                "ALTER TABLE Foo.Users ALTER COLUMN id TYPE BIGINT",
+                AlterTable,
+                vec!["foo", "users"],
+            ),
+            (
+                Postgres,
+                "ALTER TABLE Foo.Users DROP COLUMN id RESTRICT",
+                AlterTable,
+                vec!["foo", "users"],
+            ),
+            (
+                Postgres,
+                "DROP TABLE IF EXISTS Foo.Users",
+                DropTable,
+                vec!["foo", "users"],
+            ),
+            (
+                Sqlite,
+                "ALTER TABLE main.users RENAME COLUMN login TO name",
+                AlterTable,
+                vec!["main", "users"],
+            ),
+            (
+                MySql,
+                "ALTER TABLE `Store`.`Orders` CHANGE COLUMN id code INT",
+                AlterTable,
+                vec!["Store", "Orders"],
+            ),
+            (
+                MariaDb,
+                "ALTER TABLE orders MODIFY COLUMN id BIGINT",
+                AlterTable,
+                vec!["orders"],
+            ),
+            (
+                SqlServer,
+                "ALTER TABLE [dbo].[Order Lines] ADD n INT",
+                AlterTable,
+                vec!["dbo", "Order Lines"],
+            ),
+            (
+                DuckDb,
+                "CREATE OR REPLACE TABLE main.users AS SELECT 1",
+                AlterTable,
+                vec!["main", "users"],
+            ),
+            (
+                Oracle,
+                r#"CREATE VIEW Sales."Items" AS SELECT 1 FROM dual"#,
+                CreateView,
+                vec!["SALES", "Items"],
+            ),
+            (
+                Snowflake,
+                "CREATE OR REPLACE VIEW Sales.Orders AS SELECT 1",
+                AlterView,
+                vec!["SALES", "ORDERS"],
+            ),
+            (
+                ClickHouse,
+                "ALTER TABLE events ADD COLUMN data String",
+                AlterTable,
+                vec!["events"],
+            ),
+            (
+                BigQuery,
+                "DROP VIEW `project-42.dataset.View`",
+                DropView,
+                vec!["project-42", "dataset", "View"],
+            ),
+        ] {
+            let impact = extract_catalog_change_impact(sql, dialect);
+            let CatalogChangeImpact::Changed(changes) = &impact else {
+                panic!("{sql}: {impact:?}");
+            };
+            assert_eq!(changes.len(), 1);
+            assert_eq!(changes[0].kind, kind);
+            assert_eq!(changes[0].old_name.parts, parts);
+            assert_eq!(changes[0].new_name, changes[0].old_name);
+            assert!(!impact.invalidates_visibility());
+        }
+    }
+
+    #[test]
+    fn data_batches_and_quoted_ddl_are_not_catalog_changes() {
+        for (dialect, sql) in [
+            (
+                SqlDialect::Postgres,
+                "SELECT 'SET ROLE a'; INSERT INTO log VALUES ('DROP TABLE users'); UPDATE users SET id = 1",
+            ),
+            (SqlDialect::SqlServer, "SELECT 1\nGO\nDELETE FROM t\nGO"),
+            (
+                SqlDialect::MySql,
+                "SHOW TABLES; SELECT * FROM t /* ALTER TABLE */",
+            ),
+        ] {
+            assert_eq!(
+                extract_catalog_change_impact(sql, dialect),
+                CatalogChangeImpact::None
+            );
+        }
+    }
+
+    #[test]
+    fn uncertain_changes_invalidate_visibility_even_after_more_local_ddl() {
+        assert!(
+            extract_catalog_change_impact(
+                "FROM `data-project.analytics.events` |> CALL custom_proc()",
+                SqlDialect::BigQuery,
+            )
+            .invalidates_visibility()
+        );
+        for sql in [
+            "SET ROLE reader",
+            "RESET ROLE",
+            "SET SESSION AUTHORIZATION reader",
+            "SELECT pg_catalog.set_config('role', 'reader', false)",
+            "CREATE TABLE results AS SELECT set_config('role', 'reader', false)",
+            "GRANT SELECT ON users TO reader",
+            "REVOKE ALL ON users FROM reader",
+            "ALTER TABLE users OWNER TO reader",
+            "ALTER TABLE users DROP COLUMN id CASCADE",
+            "DROP TABLE users CASCADE",
+            "DROP SCHEMA tenant CASCADE",
+            "SELECT 1; REVOKE ALL ON users FROM reader",
+            "SELECT * INTO saved_users FROM users",
+        ] {
+            let mut impact = extract_catalog_change_impact(sql, SqlDialect::Postgres);
+            assert!(impact.invalidates_visibility(), "{sql}: {impact:?}");
+            impact.merge(extract_catalog_change_impact(
+                "CREATE TABLE t (id INT)",
+                SqlDialect::Postgres,
+            ));
+            assert!(impact.invalidates_visibility());
+        }
     }
 
     #[test]

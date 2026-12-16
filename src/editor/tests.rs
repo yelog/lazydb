@@ -1338,13 +1338,38 @@ fn read_only_sessions_enter_visual_line_mode() {
 fn normal_yank_emits_clipboard_effect() {
     let (mut workspace, id) = read_only_fixture("alpha beta");
     workspace.press(id, EditorKey::Character('y')).unwrap();
+    assert!(workspace.has_pending_interaction(id));
     workspace.press(id, EditorKey::Character('y')).unwrap();
+    assert!(!workspace.has_pending_interaction(id));
 
     assert_eq!(workspace.register('"'), Some("alpha beta\n"));
     assert_eq!(
         workspace.drain_effects(),
         vec![EditorEffect::Yanked("alpha beta\n".into())]
     );
+    for _ in 0..2 {
+        press_keys(&mut workspace, id, "ye");
+        assert_eq!(
+            workspace.drain_effects(),
+            vec![EditorEffect::Yanked("alpha".into())]
+        );
+    }
+}
+
+#[test]
+fn read_only_change_commands_leave_navigation_available() {
+    for command in ["A", "C", "cc", "s", "I"] {
+        let (mut workspace, id) = read_only_fixture("first\nstart");
+        press_keys(&mut workspace, id, command);
+        assert_eq!(workspace.mode(id).unwrap(), EditorMode::Normal, "{command}");
+        press_keys(&mut workspace, id, "j0fa");
+        assert_eq!(
+            workspace.position(id).unwrap(),
+            EditorPosition { line: 1, column: 2 },
+            "{command}"
+        );
+        assert_eq!(workspace.text(id).unwrap(), "first\nstart");
+    }
 }
 
 #[test]

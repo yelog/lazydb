@@ -30,6 +30,7 @@ pub mod principal;
 pub mod profile_group;
 pub mod profile_manager;
 pub mod profile_organization;
+pub mod query_result_edit;
 pub mod record_view;
 pub mod redis_browser;
 pub mod redis_edit_leave;

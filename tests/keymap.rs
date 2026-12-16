@@ -2903,6 +2903,47 @@ fn help_overlay_owns_text_selection_and_execution_keys() {
 }
 
 #[test]
+fn relation_browse_opens_record_view_with_enter_and_leaves_v_unbound() {
+    use lazydb::{db::value::CellValue, model::relation_edit::RelationEditSession};
+
+    let mut app = App::new(Vec::new());
+    app.tabs = vec![WorkspaceTab::Relation(RelationTab::new("items"))];
+    app.focus = Focus::Results;
+    let mut keymap = Keymap::default();
+    let enter = key(KeyCode::Enter);
+    let v = key(KeyCode::Char('v'));
+    assert_eq!(keymap.map(enter, &app), None);
+    let WorkspaceTab::Relation(tab) = &mut app.tabs[0] else {
+        unreachable!()
+    };
+    tab.edit = Some(RelationEditSession::from_rows(vec![vec![
+        CellValue::Integer(1),
+    ]]));
+
+    assert_eq!(keymap.map(v, &app), None);
+    assert_eq!(
+        keymap.map(KeyEvent::new(KeyCode::Enter, KeyModifiers::SHIFT), &app),
+        None
+    );
+    let open = keymap.map(enter, &app).unwrap();
+    assert_eq!(open, Action::OpenRecordView);
+    app.update(open);
+    assert!(matches!(app.overlay, Some(Overlay::RecordView(_))));
+    assert_eq!(keymap.map(enter, &app), Some(Action::ViewRecordViewValue));
+    app.update(Action::CloseRecordView);
+
+    app.update(Action::ShowHelp);
+    app.update(Action::HelpPaste("Enter open Record View".into()));
+    app.update(keymap.map(enter, &app).unwrap());
+    assert!(matches!(app.overlay, Some(Overlay::RecordView(_))));
+    app.update(Action::CloseRecordView);
+
+    app.update(Action::FocusDataQueryInput(DataQueryInput::Where));
+    assert_eq!(keymap.map(enter, &app), Some(Action::SubmitDataQuery));
+    assert_eq!(keymap.map(v, &app), Some(Action::DataQueryInsert('v')));
+}
+
+#[test]
 fn record_view_owns_navigation_keys_and_goto_sequence() {
     let mut app = App::new(Vec::new());
     app.focus = Focus::Results;

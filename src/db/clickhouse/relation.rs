@@ -166,6 +166,7 @@ impl ClickHouseAdapter {
                 truncated: fetched > page.size.get(),
                 response_error: None,
                 bigquery: None,
+                edit: None,
             },
             result_sets: vec![result],
         };

@@ -2,8 +2,8 @@ use lazydb::{
     db::{
         DatabaseConnection,
         catalog::{
-            CatalogCursor, CatalogId, CatalogKind, CatalogRequest, CatalogRequestKey,
-            CatalogSearchObjectScope, CatalogSearchRequest, CatalogTarget,
+            CatalogCount, CatalogCursor, CatalogId, CatalogKind, CatalogRequest, CatalogRequestKey,
+            CatalogSearchObjectScope, CatalogSearchRequest, CatalogTarget, ObjectGroup,
         },
     },
     identity::ConnectionIdentity,
@@ -44,7 +44,7 @@ async fn mock_catalog_pages_bind_database_scope_and_advance_keyset() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap();
     let server = thread::spawn(move || {
-        for _ in 0..18 {
+        for _ in 0..15 {
             let (mut stream, _) = listener.accept().unwrap();
             let mut request = Vec::new();
             let mut chunk = [0u8; 4096];
@@ -102,12 +102,14 @@ async fn mock_catalog_pages_bind_database_scope_and_advance_keyset() {
                 } else {
                     "name\tsorting_key\nString\tString\nby_id\tid\nprojection two\tvalue\n"
                 }
-            } else if body.contains("SELECT count() FROM system.dictionaries") {
-                "count()\nUInt64\n1\n"
-            } else if body.contains("SELECT count() FROM system.functions") {
-                "count()\nUInt64\n3\n"
             } else if body.contains("countIf(engine") {
-                "tables\tviews\tmaterialized_views\nUInt64\tUInt64\tUInt64\n2\t0\t0\n"
+                assert!(body.contains("FROM system.tables WHERE database = 'analytics'"));
+                assert!(body.contains("FROM system.dictionaries WHERE database = 'analytics'"));
+                assert!(body.contains("SELECT count() FROM system.functions)"));
+                assert!(body.contains(
+                    "FROM system.functions WHERE is_aggregate = 0 AND origin = 'SQLUserDefined'"
+                ));
+                "tables\tviews\tmaterialized_views\tfunctions\tdictionaries\tuser_defined_functions\nUInt64\tUInt64\tUInt64\tUInt64\tUInt64\tUInt64\n2\t0\t0\t3\t1\t2\n"
             } else if body.contains("FROM system.dictionaries")
                 && body.contains("ORDER BY lower(name)")
             {
@@ -125,8 +127,6 @@ async fn mock_catalog_pages_bind_database_scope_and_advance_keyset() {
                 assert!(body.contains("currentDatabase()"));
                 assert!(body.contains("LIMIT 11"));
                 "database\tname\tnative_kind\tcomment\nString\tString\tString\tString\nanalytics\tmy_func\tSQLUserDefined\t\n"
-            } else if body.contains("origin = 'SQLUserDefined'") && body.contains("count()") {
-                "count()\nUInt64\n2\n"
             } else if body.contains("origin = 'SQLUserDefined'") && !body.contains("UNION ALL") {
                 "name\tnative_kind\tcomment\nString\tString\tString\nmy_func\tSQLUserDefined\t\n"
             } else if body.contains("FROM system.functions")
@@ -237,9 +237,21 @@ async fn mock_catalog_pages_bind_database_scope_and_advance_keyset() {
         ))
         .await
         .unwrap();
-    assert!(groups.group_summaries.iter().any(|summary| summary.group
-        == lazydb::db::catalog::ObjectGroup::Dictionaries
-        && summary.object_count == lazydb::db::catalog::CatalogCount::Exact(1)));
+    assert_eq!(
+        groups
+            .group_summaries
+            .iter()
+            .map(|summary| (summary.group, summary.object_count))
+            .collect::<Vec<_>>(),
+        [
+            (ObjectGroup::Tables, CatalogCount::Exact(2)),
+            (ObjectGroup::Views, CatalogCount::Exact(0)),
+            (ObjectGroup::MaterializedViews, CatalogCount::Exact(0)),
+            (ObjectGroup::Functions, CatalogCount::Exact(3)),
+            (ObjectGroup::Dictionaries, CatalogCount::Exact(1)),
+            (ObjectGroup::UserDefinedFunctions, CatalogCount::Exact(2)),
+        ]
+    );
     let objects = connection
         .load_catalog_page(&request(
             profile_id,

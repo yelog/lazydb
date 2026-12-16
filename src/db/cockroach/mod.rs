@@ -28,6 +28,7 @@ use std::{
 };
 use uuid::Uuid;
 
+const DATABASES_SQL: &str = "SELECT datname FROM pg_catalog.pg_database WHERE has_database_privilege(datname, 'CONNECT') ORDER BY datname";
 const SCHEMAS_SQL: &str = "SELECT nspname FROM pg_catalog.pg_namespace WHERE nspname <> 'information_schema' AND nspname <> 'crdb_internal' AND nspname NOT LIKE 'pg\\_%' ESCAPE '\\' ORDER BY nspname";
 const RELATIONS_SQL: &str = "SELECT c.oid::INT8 AS object_id, n.nspname AS schema_name, c.relname AS object_name, c.relkind::TEXT AS native_kind FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace WHERE c.relkind IN ('r','v') AND n.nspname <> 'information_schema' AND n.nspname <> 'crdb_internal' AND n.nspname NOT LIKE 'pg\\_%' ESCAPE '\\'";
 
@@ -40,6 +41,9 @@ pub struct CockroachAdapter {
 }
 
 impl CockroachAdapter {
+    pub(crate) const EXPLORER_GROUPS: &'static [ObjectGroup] =
+        &[ObjectGroup::Tables, ObjectGroup::Views];
+
     pub const PROBE_SQL: &str =
         "SELECT version() AS version, current_database() AS database, current_user AS current_user";
 
@@ -105,7 +109,7 @@ impl CockroachAdapter {
     pub fn catalog_capabilities() -> CatalogCapabilities {
         CatalogCapabilities {
             namespace_model: NamespaceModel::DatabaseAndSchema,
-            top_level_groups: vec![ObjectGroup::Tables, ObjectGroup::Views],
+            top_level_groups: Self::EXPLORER_GROUPS.to_vec(),
             column_metadata: ColumnMetadataCapabilities {
                 default_expression: true,
                 ..Default::default()
@@ -131,8 +135,10 @@ impl CockroachAdapter {
     }
 
     pub async fn discoverable_databases(&self) -> Result<Vec<String>, DatabaseError> {
-        sqlx::query_scalar("SELECT datname FROM pg_catalog.pg_database WHERE has_database_privilege(datname, 'CONNECT') ORDER BY datname")
-            .fetch_all(&self.pool).await.map_err(sql_error)
+        sqlx::query_scalar(DATABASES_SQL)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(sql_error)
     }
 
     pub async fn execute(&self, sql: &str) -> Result<QueryOutcome, DatabaseError> {
@@ -162,6 +168,22 @@ impl CockroachAdapter {
         ))
     }
 
+    pub(crate) async fn load_explorer_page(
+        &self,
+        request: &CatalogRequest,
+    ) -> Result<CatalogPage, DatabaseError> {
+        if !matches!(request.key.target, CatalogTarget::Databases) {
+            return self.load_catalog_page(request).await;
+        }
+        // The database list needs one statement. Nested targets still need
+        // a shared snapshot for the namespace checks and the page query.
+        request
+            .validate_for_profile(self.connection_id)
+            .map_err(DatabaseError::invalid_catalog_request)?;
+        let mut connection = self.pool.acquire().await.map_err(network_error)?;
+        self.catalog_page(&mut connection, request).await
+    }
+
     pub async fn load_catalog_page(
         &self,
         request: &CatalogRequest,
@@ -181,12 +203,13 @@ impl CockroachAdapter {
         connection: &mut PgConnection,
         request: &CatalogRequest,
     ) -> Result<CatalogPage, DatabaseError> {
-        let database = current_database(connection).await?;
         let scope = &request.scope;
         match &request.key.target {
             CatalogTarget::Databases => {
-                let databases: Vec<String> = sqlx::query_scalar("SELECT datname FROM pg_catalog.pg_database WHERE has_database_privilege(datname, 'CONNECT') ORDER BY datname")
-                    .fetch_all(&mut *connection).await.map_err(sql_error)?;
+                let databases: Vec<String> = sqlx::query_scalar(DATABASES_SQL)
+                    .fetch_all(&mut *connection)
+                    .await
+                    .map_err(sql_error)?;
                 let entries = databases
                     .into_iter()
                     .filter(|name| scope.allows_database(name))
@@ -195,6 +218,7 @@ impl CockroachAdapter {
                 entry_page(request, entries)
             }
             CatalogTarget::Schemas { database: id } => {
+                let database = current_database(connection).await?;
                 self.verify_database(id, &database)?;
                 let schemas: Vec<String> = sqlx::query_scalar(SCHEMAS_SQL)
                     .fetch_all(&mut *connection)
@@ -208,41 +232,22 @@ impl CockroachAdapter {
                 entry_page(request, entries)
             }
             CatalogTarget::Groups { schema } => {
-                let schema = self
-                    .verify_schema(connection, schema, &database, scope)
-                    .await?;
-                let mut groups = vec![];
-                for (group, kind) in [(ObjectGroup::Tables, "r"), (ObjectGroup::Views, "v")] {
-                    let count: i64 = sqlx::query_scalar("SELECT count(*)::INT8 FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname=$1 AND c.relkind::TEXT=$2")
-                        .bind(&schema).bind(kind).fetch_one(&mut *connection).await.map_err(sql_error)?;
-                    groups.push(CatalogGroupSummary {
-                        group,
-                        object_count: CatalogCount::Exact(count as u64),
-                    });
-                }
-                // Fixed group keys follow the same keyset contract as object entries.
-                let count = groups.len() as u64;
-                groups.retain(|group| {
-                    after_cursor(
-                        request,
-                        &format!("{:?}", group.group),
-                        &format!("{:?}", group.group),
-                    )
-                });
-                let next = finalize_keyset_page(
-                    &mut groups,
-                    request.page_size,
-                    |g| format!("{:?}", g.group),
-                    |g| format!("{:?}", g.group),
+                let (_, schema) = self.verify_schema(connection, schema, scope).await?;
+                let (tables, views): (i64, i64) = sqlx::query_as(
+                    "SELECT (count(*) FILTER (WHERE c.relkind::TEXT = 'r'))::INT8, \
+                            (count(*) FILTER (WHERE c.relkind::TEXT = 'v'))::INT8 \
+                     FROM pg_catalog.pg_class c \
+                     JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
+                     WHERE n.nspname = $1",
                 )
-                .map_err(invariant)?;
-                CatalogPage::groups(request, groups, CatalogCount::Exact(count), next)
-                    .map_err(invariant)
+                .bind(schema)
+                .fetch_one(&mut *connection)
+                .await
+                .map_err(sql_error)?;
+                group_page(request, [tables, views])
             }
             CatalogTarget::Objects { schema, group } => {
-                let schema = self
-                    .verify_schema(connection, schema, &database, scope)
-                    .await?;
+                let (database, schema) = self.verify_schema(connection, schema, scope).await?;
                 let kind = match group {
                     ObjectGroup::Tables => "r",
                     ObjectGroup::Views => "v",
@@ -352,29 +357,27 @@ impl CockroachAdapter {
         &self,
         connection: &mut PgConnection,
         id: &CatalogId,
-        current: &str,
         scope: &CatalogScope,
-    ) -> Result<String, DatabaseError> {
+    ) -> Result<(String, String), DatabaseError> {
         let [database, schema] = id.native_path.as_slice() else {
             return Err(not_found());
         };
         if id.profile_id() != self.connection_id
             || id.kind != CatalogKind::Schema
-            || database != current
             || !scope.allows_schema(database, schema)
             || !visible_schema(schema)
         {
             return Err(not_found());
         }
-        let exists: bool = sqlx::query_scalar(
-            "SELECT EXISTS(SELECT 1 FROM pg_catalog.pg_namespace WHERE nspname=$1)",
+        let (current, exists): (String, bool) = sqlx::query_as(
+            "SELECT current_database(), EXISTS(SELECT 1 FROM pg_catalog.pg_namespace WHERE nspname=$1)",
         )
         .bind(schema)
         .fetch_one(&mut *connection)
         .await
         .map_err(sql_error)?;
-        if exists {
-            Ok(schema.clone())
+        if database == &current && exists {
+            Ok((current, schema.clone()))
         } else {
             Err(not_found())
         }
@@ -991,6 +994,29 @@ fn after_cursor(request: &CatalogRequest, sort: &str, tie: &str) -> bool {
         .as_ref()
         .is_none_or(|cursor| cursor.keyset_parts().is_ok_and(|parts| (sort, tie) > parts))
 }
+fn group_page(request: &CatalogRequest, counts: [i64; 2]) -> Result<CatalogPage, DatabaseError> {
+    let mut groups = CockroachAdapter::EXPLORER_GROUPS
+        .iter()
+        .zip(counts)
+        .map(|(&group, count)| {
+            let count = u64::try_from(count)
+                .map_err(|_| DatabaseError::internal("CockroachDB returned a negative count"))?;
+            Ok(CatalogGroupSummary {
+                group,
+                object_count: CatalogCount::Exact(count),
+            })
+        })
+        .collect::<Result<Vec<_>, DatabaseError>>()?;
+    // Keep the original group cursor and total across paged results.
+    let count = groups.len() as u64;
+    let key = |group: &CatalogGroupSummary| format!("{:?}", group.group);
+    groups.retain(|group| {
+        let value = key(group);
+        after_cursor(request, &value, &value)
+    });
+    let next = finalize_keyset_page(&mut groups, request.page_size, key, key).map_err(invariant)?;
+    CatalogPage::groups(request, groups, CatalogCount::Exact(count), next).map_err(invariant)
+}
 fn entry_page(
     request: &CatalogRequest,
     mut entries: Vec<CatalogEntry>,
@@ -1036,9 +1062,42 @@ fn decode_error(error: sqlx::Error) -> DatabaseError {
 
 #[cfg(test)]
 mod tests {
-    use super::CockroachAdapter;
-    use crate::db::ErrorCategory;
+    use super::*;
     use crate::profile::{SshOptions, import_connection_url};
+
+    #[test]
+    fn grouped_counts_preserve_empty_groups_and_cursor_order() {
+        let profile_id = Uuid::new_v4();
+        let schema = CatalogId::new(profile_id, CatalogKind::Schema, ["db", "public"]);
+        let mut request = CatalogRequest {
+            key: CatalogRequestKey {
+                connection: ConnectionIdentity {
+                    profile_id,
+                    generation: 1,
+                },
+                catalog_epoch: 1,
+                request_id: 1,
+                target: CatalogTarget::groups(schema).unwrap(),
+                cursor: None,
+            },
+            scope: CatalogScope::for_profile(DatabaseKind::CockroachDb, "db", None),
+            page_size: 1,
+        };
+        assert!(group_page(&request, [-1, 3]).is_err());
+        for (group, count) in [(ObjectGroup::Tables, 0), (ObjectGroup::Views, 3)] {
+            let page = group_page(&request, [0, 3]).unwrap();
+            assert_eq!(page.total_count, CatalogCount::Exact(2));
+            assert_eq!(
+                page.group_summaries,
+                [CatalogGroupSummary {
+                    group,
+                    object_count: CatalogCount::Exact(count),
+                }]
+            );
+            request.key.cursor = page.next_cursor;
+        }
+        assert!(request.key.cursor.is_none());
+    }
 
     #[tokio::test]
     async fn direct_connect_rejects_ssh_profiles_before_network_io() {

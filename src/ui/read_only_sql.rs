@@ -14,13 +14,9 @@ use super::{
     register_text_selection_target, render_editor_scrollbars, theme::Theme,
 };
 
-fn editor_columns(
-    inner: Rect,
-    snapshot: &EditorRenderSnapshot,
-    show_line_numbers: bool,
-) -> [Rect; 2] {
+fn editor_columns(inner: Rect, line_count: usize, show_line_numbers: bool) -> [Rect; 2] {
     let gutter_width = if show_line_numbers {
-        snapshot.logical_line_count.max(1).to_string().len() + 1
+        line_count.max(1).to_string().len() + 1
     } else {
         0
     } as u16;
@@ -36,10 +32,24 @@ pub(crate) fn editor_viewport(
     snapshot: &EditorRenderSnapshot,
     show_line_numbers: bool,
 ) -> EditorViewport {
-    let body = editor_columns(inner, snapshot, show_line_numbers)[1];
+    text_viewport(
+        inner,
+        snapshot.logical_line_count,
+        show_line_numbers,
+        snapshot.prompt.is_some(),
+    )
+}
+
+pub(crate) fn text_viewport(
+    inner: Rect,
+    line_count: usize,
+    show_line_numbers: bool,
+    prompt_active: bool,
+) -> EditorViewport {
+    let body = editor_columns(inner, line_count, show_line_numbers)[1];
     EditorViewport {
         width: usize::from(body.width),
-        height: usize::from(body.height).saturating_sub(usize::from(snapshot.prompt.is_some())),
+        height: usize::from(body.height).saturating_sub(usize::from(prompt_active)),
     }
 }
 
@@ -63,7 +73,11 @@ impl ReadOnlySqlEditor<'_> {
         state: &mut UiState,
     ) {
         let inner = self.block.inner(area);
-        let [gutter, body] = editor_columns(inner, self.snapshot, self.show_line_numbers);
+        let [gutter, body] = editor_columns(
+            inner,
+            self.snapshot.logical_line_count,
+            self.show_line_numbers,
+        );
         let gutter_width = self.snapshot.logical_line_count.max(1).to_string().len() + 1;
         let viewport_height = editor_viewport(inner, self.snapshot, self.show_line_numbers).height;
         let selection_body = Rect::new(body.x, body.y, body.width, viewport_height as u16);

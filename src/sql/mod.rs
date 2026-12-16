@@ -40,6 +40,7 @@ pub use completion::{
     complete_with_mode, completion_dependencies, qualifier_segments_at, quote_identifier,
     relation_ids_for_completion, should_offer_completion, should_offer_completion_for_dialect,
 };
+pub(crate) use derived_result::postgres_editable_query;
 pub use derived_result::{
     DerivedQueryError, PaginatedSql, bounded_query, build_derived_paginated_query,
     build_derived_query, build_paginated_query, derived_query_capable,

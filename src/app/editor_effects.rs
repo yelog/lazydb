@@ -5,6 +5,12 @@ impl App {
         let effects = self.editor.drain_effects();
         let mut commands = Vec::new();
         for effect in effects {
+            // A modal preview must never run commands against the workspace behind it.
+            if matches!(self.overlay, Some(Overlay::TextDetail(_)))
+                && !matches!(effect, EditorEffect::Yanked(_))
+            {
+                continue;
+            }
             if let Some(review_id) = self.review_preview_session_id()
                 && matches!(
                     &effect,

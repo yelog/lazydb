@@ -97,9 +97,9 @@ impl RowValues {
     pub(super) fn edit(
         &mut self,
         column: usize,
-        value: CellValue,
+        value: Arc<CellValue>,
     ) -> Option<Option<Arc<CellValue>>> {
-        let mut previous = (self.base().get(column)? != &value).then(|| Arc::new(value));
+        let mut previous = (self.base().get(column)? != value.as_ref()).then_some(value);
         self.swap_override(column, &mut previous);
         Some(previous)
     }

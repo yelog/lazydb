@@ -343,6 +343,60 @@ fn text_detail_selection_and_copy_keep_the_selection_and_reject_stale_sources() 
 }
 
 #[test]
+fn text_detail_keeps_vim_and_search_input_inside_the_read_only_session() {
+    use lazydb::input::keymap::{Keymap, map_paste};
+
+    let mut app = App::new(Vec::new());
+    app.update(Action::NewConsole);
+    let tab = app.active_tab;
+    let focus = app.focus;
+    let text = "alpha\nquick brown fox";
+    app.update(Action::OpenTextDetail(
+        lazydb::model::text_detail::TextDetailRequest::new(
+            "VALUE",
+            Uuid::nil(),
+            0,
+            text,
+            text,
+            None,
+        ),
+    ));
+    let Some(Overlay::TextDetail(view)) = &app.overlay else {
+        unreachable!()
+    };
+    let id = view.session_id;
+    let mut keys = Keymap::default();
+    assert!(map_paste("ignored".into(), &app).is_empty());
+    for c in "gt rV>".chars() {
+        mapped_editor_key(&mut app, &mut keys, KeyCode::Char(c));
+    }
+    mapped_editor_key(&mut app, &mut keys, KeyCode::Esc);
+    assert_eq!(app.active_tab, tab);
+    assert_eq!(app.focus, focus);
+    assert_eq!(app.editor_text(id).unwrap(), text);
+    for c in ['g', '2', 'f', 'y'] {
+        mapped_editor_key(&mut app, &mut keys, KeyCode::Char(c));
+        mapped_editor_key(&mut app, &mut keys, KeyCode::Esc);
+        assert!(matches!(app.overlay, Some(Overlay::TextDetail(_))));
+    }
+    mapped_editor_key(&mut app, &mut keys, KeyCode::Char('?'));
+    for action in map_paste("brown".into(), &app) {
+        app.update(action);
+    }
+    mapped_editor_key(&mut app, &mut keys, KeyCode::Enter);
+    for c in ['v', 'e'] {
+        mapped_editor_key(&mut app, &mut keys, KeyCode::Char(c));
+    }
+    let yank = keys
+        .map(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE), &app)
+        .unwrap();
+    assert!(
+        matches!(app.update(yank).as_slice(), [Command::WriteClipboard(p)] if p.text == "brown")
+    );
+    assert_eq!(app.editor_text(id).unwrap(), text);
+}
+
+#[test]
 fn completing_mouse_selection_updates_text_detail_before_copying() {
     let mut app = App::new(Vec::new());
     let source_session_id = app.active_console().id;

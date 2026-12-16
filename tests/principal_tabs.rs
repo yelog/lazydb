@@ -5,15 +5,19 @@
 //! stale responses.
 
 use lazydb::{
-    action::Action,
+    action::{Action, Command},
     app::App,
     db::principal::{
         PrincipalDdl, PrincipalDetails, PrincipalEntry, PrincipalId, PrincipalKind,
-        PrincipalMembership, PrincipalPermission, PrincipalReadTarget, PrincipalScope,
+        PrincipalMembership, PrincipalPage, PrincipalPermission, PrincipalReadTarget,
+        PrincipalScope,
     },
     identity::ConnectionIdentity,
     model::{
-        principal::{PrincipalDdlRequest, PrincipalDetailsRequest, PrincipalView},
+        explorer::ExplorerNodeId,
+        principal::{
+            PrincipalDdlRequest, PrincipalDetailsRequest, PrincipalListRequest, PrincipalView,
+        },
         tab::WorkspaceTab,
     },
     profile::import_connection_url,
@@ -77,6 +81,163 @@ fn unopened_connection_does_not_render_users_and_roles() {
     let screen = render(&app, 120, 40);
     assert!(screen.contains("orbital-lab"));
     assert!(!screen.contains("Users & Roles"));
+}
+
+fn connect_and_select_users(app: &mut App, profile_id: Uuid) -> ConnectionIdentity {
+    let commands = app.update(Action::RequestConnect(profile_id));
+    let [Command::Connect { generation, .. }] = commands.as_slice() else {
+        panic!("expected a connection request, got {commands:?}");
+    };
+    let commands = app.update(Action::ConnectionSucceeded {
+        profile_id,
+        generation: *generation,
+        server: lazydb::db::ServerInfo {
+            kind: lazydb::profile::DatabaseKind::Postgres,
+            version: "16".into(),
+            database: "test".into(),
+            current_user: Some("alice".into()),
+        },
+        mutation_capabilities: Default::default(),
+    });
+    assert!(
+        !commands
+            .iter()
+            .any(|cmd| matches!(cmd, Command::LoadPrincipals(_)))
+    );
+    app.explorer
+        .normalized
+        .expanded
+        .insert(ExplorerNodeId::Profile(profile_id));
+    assert!(
+        app.explorer
+            .select_id(ExplorerNodeId::PrincipalGroup { profile_id })
+    );
+    app.explorer.catalog_sessions[&profile_id]
+}
+
+fn app_with_users() -> (App, ConnectionIdentity) {
+    let profile = import_connection_url("postgres://alice@localhost/test", Some("users"))
+        .unwrap()
+        .profile;
+    let profile_id = profile.id;
+    let mut app = App::new(vec![profile]);
+    app.set_explorer_auto_reveal_active_tab(false);
+    let connection = connect_and_select_users(&mut app, profile_id);
+    (app, connection)
+}
+
+fn user_request(app: &mut App, action: Action) -> PrincipalListRequest {
+    let commands = app.update(action);
+    let [Command::LoadPrincipals(request)] = commands.as_slice() else {
+        panic!("expected one principal request, got {commands:?}");
+    };
+    request.clone()
+}
+
+fn load_users(app: &mut App, connection: ConnectionIdentity, request_id: u64) {
+    let profile_id = connection.profile_id;
+    app.update(Action::PrincipalPageLoaded {
+        profile_id,
+        request_id,
+        page: PrincipalPage {
+            connection,
+            entries: vec![entry(profile_id)],
+            complete: true,
+        },
+    });
+}
+
+#[test]
+fn principal_expansion_reuses_inflight_and_loaded_results_across_inputs() {
+    for action in [
+        Action::ExplorerExpand,
+        Action::ExplorerToggle,
+        Action::ExplorerOpenSelected,
+    ] {
+        let (mut app, connection) = app_with_users();
+        let profile_id = connection.profile_id;
+        let group = ExplorerNodeId::PrincipalGroup { profile_id };
+        let request = user_request(&mut app, action);
+        assert_eq!(request.generation, connection.generation);
+        assert!(app.explorer.visible().iter().any(|row| {
+            row.id == ExplorerNodeId::PrincipalNotice { profile_id } && row.label == "Loading..."
+        }));
+        assert!(app.update(Action::ExplorerExpand).is_empty());
+        assert!(app.update(Action::ExplorerCollapse).is_empty());
+        assert!(
+            app.update(Action::ExplorerToggleNode(group.clone()))
+                .is_empty()
+        );
+        assert!(app.explorer.normalized.expanded.contains(&group));
+        load_users(&mut app, connection, request.request_id);
+        assert!(
+            app.explorer
+                .visible()
+                .iter()
+                .any(|row| row.label == "alice")
+        );
+        assert!(app.update(Action::ExplorerCollapse).is_empty());
+        assert!(app.update(Action::ExplorerExpand).is_empty());
+    }
+}
+
+#[test]
+fn principal_notice_retries_and_selection_returns_to_group_after_success() {
+    let (mut app, connection) = app_with_users();
+    let profile_id = connection.profile_id;
+    let request = user_request(&mut app, Action::ExplorerExpand);
+    app.update(Action::PrincipalPageFailed {
+        profile_id,
+        request_id: request.request_id,
+        message: "timeout".into(),
+    });
+    let notice = ExplorerNodeId::PrincipalNotice { profile_id };
+    assert!(
+        app.explorer
+            .visible()
+            .iter()
+            .any(|row| row.id == notice && row.label == "timeout")
+    );
+    assert!(app.explorer.select_id(notice));
+    let retry = user_request(&mut app, Action::ExplorerOpenSelected);
+    assert!(app.update(Action::ExplorerOpenSelected).is_empty());
+    load_users(&mut app, connection, request.request_id);
+    assert_eq!(
+        app.explorer.normalized.profiles[&profile_id].principals_pending,
+        Some(retry.request_id)
+    );
+    load_users(&mut app, connection, retry.request_id);
+    assert_eq!(
+        app.explorer.selected_id(),
+        Some(&ExplorerNodeId::PrincipalGroup { profile_id })
+    );
+}
+
+#[test]
+fn disconnect_discards_the_list_and_rejects_late_principal_callbacks() {
+    let (mut app, connection) = app_with_users();
+    let profile_id = connection.profile_id;
+    let initial = user_request(&mut app, Action::ExplorerExpand);
+    load_users(&mut app, connection, initial.request_id);
+    let refresh = user_request(&mut app, Action::ExplorerRefresh);
+    app.update(Action::DisconnectCompleted { connection });
+    let profile = &app.explorer.normalized.profiles[&profile_id];
+    assert!(profile.principals.is_empty() && !profile.principals_loaded);
+    assert!(profile.principals_pending.is_none());
+    let current = connect_and_select_users(&mut app, profile_id);
+    let fresh = user_request(&mut app, Action::ExplorerExpand);
+    assert_ne!(current, connection);
+    app.update(Action::PrincipalPageFailed {
+        profile_id,
+        request_id: refresh.request_id,
+        message: "retired".into(),
+    });
+    load_users(&mut app, connection, fresh.request_id);
+    let profile = &app.explorer.normalized.profiles[&profile_id];
+    assert!(profile.principals_error.is_none() && profile.principals.is_empty());
+    assert_eq!(profile.principals_pending, Some(fresh.request_id));
+    load_users(&mut app, current, fresh.request_id);
+    assert!(app.explorer.normalized.profiles[&profile_id].principals_loaded);
 }
 
 #[test]

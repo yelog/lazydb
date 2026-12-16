@@ -5,7 +5,12 @@ use serde::{Deserialize, Serialize};
 mod stream;
 pub(crate) use stream::{QueryOptions, QueryStream};
 
-use super::{RelationPreview, mutation::RowVersion, value::CellValue};
+use super::{
+    RelationPreview,
+    catalog::CatalogId,
+    mutation::{MetadataFingerprint, RowVersion},
+    value::CellValue,
+};
 use crate::model::pagination::{PageRequest, ResultPagination};
 
 pub const RELATION_PREVIEW_LIMIT: usize = 500;
@@ -44,6 +49,32 @@ pub struct QueryStats {
     /// The server completed the request but reported failures within its response.
     pub response_error: Option<String>,
     pub bigquery: Option<Box<BigQueryJobStats>>,
+    /// Only present on a completed, updatable interactive result. Kept out of
+    /// the serializable ResultSet and never published in streaming previews.
+    pub edit: Option<Box<QueryEditMetadata>>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct QueryEditMetadata {
+    pub tables: Vec<QueryEditTable>,
+    /// In result order. An expression or an unidentifiable row has no binding.
+    pub columns: Vec<Option<QueryEditColumn>>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct QueryEditTable {
+    pub relation: CatalogId,
+    pub metadata: MetadataFingerprint,
+    /// Result column positions in primary key order, independent of aliases.
+    pub key_columns: Vec<usize>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct QueryEditColumn {
+    pub table: usize,
+    /// Position in the complete table metadata, not the displayed result.
+    pub column: usize,
+    pub editable: bool,
 }
 
 impl QueryStats {
@@ -56,6 +87,7 @@ impl QueryStats {
             truncated: false,
             response_error: None,
             bigquery: None,
+            edit: None,
         }
     }
 
@@ -319,6 +351,7 @@ impl QueryOutcomeAccumulator {
                 truncated: self.truncated,
                 response_error: None,
                 bigquery: None,
+                edit: None,
             },
         }
     }

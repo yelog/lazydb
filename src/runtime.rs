@@ -246,6 +246,7 @@ impl WorkspaceSaveQueue {
 }
 
 pub struct Runtime {
+    catalog_cache: crate::catalog_cache::CatalogCache,
     data_operations: data_ops::DataOperationsRuntime,
     registry: Arc<Mutex<ProfileRegistry>>,
     profile_store: ProfileStore,
@@ -402,6 +403,7 @@ impl Runtime {
             profile_mutation: Arc::new(Mutex::new(())),
             event_sender,
             connection: Arc::new(Mutex::new(HashMap::new())),
+            catalog_cache: Default::default(),
             connector: configured_database_connector(),
             duckdb_sessions: Arc::new(Mutex::new(duckdb::DuckDbSessions::default())),
             connection_attempts: Arc::new(StdMutex::new(ConnectionAttempts::default())),
@@ -3855,6 +3857,7 @@ impl Runtime {
         let known_relation_targets = Arc::clone(&self.known_relation_targets);
         let latest_catalog_requests = Arc::clone(&self.latest_catalog_requests);
         let duckdb_sessions = Arc::clone(&self.duckdb_sessions);
+        let catalog_cache = self.catalog_cache.clone();
         let connector = self.connector.clone();
         let expected = ConnectionIdentity {
             profile_id,
@@ -3947,6 +3950,13 @@ impl Runtime {
             let connect_timeout = connector.connect_timeout(&profile);
             let connecting = async {
                 timeout(connect_timeout, async {
+                    if let Some(schema) = catalog_cache.begin_login(expected, &profile, &target) {
+                        let (database, login) = connector
+                            .connect_explorer_target(&profile, password.as_ref(), &target, &schema)
+                            .await?;
+                        let capabilities = database.catalog_mutation_capabilities();
+                        return Ok((database, login, capabilities, Some(schema)));
+                    }
                     let connected = match reusable_embedded {
                         Some(database) => database,
                         None if duckdb_owner.is_some() => duckdb_owner.as_ref().unwrap().clone(),
@@ -3976,7 +3986,16 @@ impl Runtime {
                         }
                     };
                     let mutation_capabilities = database.catalog_mutation_capabilities();
-                    Ok::<_, crate::db::DatabaseError>((database, server, mutation_capabilities))
+                    Ok::<_, crate::db::DatabaseError>((
+                        database,
+                        crate::db::ExplorerLogin {
+                            server,
+                            tables: None,
+                            allow_cache: false,
+                        },
+                        mutation_capabilities,
+                        None,
+                    ))
                 })
                 .await
                 .map_err(|_| {
@@ -3994,7 +4013,7 @@ impl Runtime {
                 candidate = connecting => candidate,
             };
             match candidate {
-                Ok(Ok((database, server, mutation_capabilities))) => {
+                Ok(Ok((database, mut login, mutation_capabilities, preview))) => {
                     let mutation_guard = mutation.lock().await;
                     if !profile_revision_is_current(&registry, &profile, profile_revision).await {
                         if profile.kind != crate::profile::DatabaseKind::DuckDb {
@@ -4063,10 +4082,13 @@ impl Runtime {
                         finish_attempt();
                         return;
                     };
+                    if let Some(schema) = preview {
+                        catalog_cache.install(expected, &profile, &target, schema, &mut login);
+                    }
                     let _ = sender.send(Action::ConnectionSucceeded {
                         profile_id,
                         generation,
-                        server,
+                        server: login.server,
                         mutation_capabilities,
                     });
                     drop(mutation_guard);
@@ -4131,7 +4153,7 @@ impl Runtime {
             };
             match timeout(
                 EXPLORER_METADATA_TIMEOUT,
-                database.load_catalog_page(&request),
+                database.load_explorer_page(&request),
             )
             .await
             {
@@ -5310,31 +5332,31 @@ impl Runtime {
                 profile_id: request.profile_id,
                 generation: request.generation,
             };
+            let failed = |message| Action::PrincipalPageFailed {
+                profile_id: request.profile_id,
+                request_id: request.request_id,
+                message,
+            };
             let Some(database) = active_database(connection, identity).await else {
-                let _ = sender.send(Action::PrincipalPageFailed {
-                    profile_id: request.profile_id,
-                    request_id: request.request_id,
-                    message: "principal request connection is no longer active".to_owned(),
-                });
+                let _ = sender.send(failed(
+                    "principal request connection is no longer active".into(),
+                ));
                 return;
             };
-            match database.list_principals().await {
-                Ok(mut page) => {
+            let action = match timeout(EXPLORER_METADATA_TIMEOUT, database.list_principals()).await
+            {
+                Ok(Ok(mut page)) => {
                     page.connection = identity;
-                    let _ = sender.send(Action::PrincipalPageLoaded {
+                    Action::PrincipalPageLoaded {
                         profile_id: request.profile_id,
                         request_id: request.request_id,
                         page,
-                    });
+                    }
                 }
-                Err(error) => {
-                    let _ = sender.send(Action::PrincipalPageFailed {
-                        profile_id: request.profile_id,
-                        request_id: request.request_id,
-                        message: error.to_string(),
-                    });
-                }
-            }
+                Ok(Err(error)) => failed(error.to_string()),
+                Err(_) => failed("Loading users and roles timed out. Press Enter to retry.".into()),
+            };
+            let _ = sender.send(action);
         }));
     }
 
@@ -7278,6 +7300,8 @@ async fn save_profile_transaction(
                 || old.database != profile.database
                 || old.default_schema != profile.default_schema
                 || old.sqlite_path != profile.sqlite_path
+                || old.duckdb_path != profile.duckdb_path
+                || old.mongodb_options != profile.mongodb_options
                 || old.snowflake_options != profile.snowflake_options
                 || old.bigquery_options != profile.bigquery_options
                 || (matches!(

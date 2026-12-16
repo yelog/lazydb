@@ -63,7 +63,12 @@ pub(crate) fn decode_cell(row: &PgRow, index: usize) -> CellValue {
         "UUID" => row
             .try_get::<Uuid, _>(index)
             .map(|value| CellValue::Text(value.to_string())),
-        "JSON" | "JSONB" => row
+        // PostgreSQL JSON retains surrounding whitespace and duplicate keys.
+        // Keep the exact wire text for optimistic comparison against ::text.
+        "JSON" => row
+            .try_get_unchecked::<String, _>(index)
+            .map(CellValue::Text),
+        "JSONB" => row
             .try_get::<Json<Box<JsonRawValue>>, _>(index)
             .map(|value| CellValue::Text(value.0.get().to_owned())),
         "TEXT[]" | "VARCHAR[]" | "CHAR[]" | "NAME[]" => row

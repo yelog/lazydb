@@ -287,6 +287,17 @@ pub struct DashboardConfig {
 #[serde(deny_unknown_fields)]
 pub struct ExplorerConfig {
     pub auto_reveal_active_tab: bool,
+    #[serde(default)]
+    pub catalog_cache: CatalogCacheMode,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq)]
+#[serde(rename_all = "lowercase")]
+pub enum CatalogCacheMode {
+    Off,
+    #[default]
+    Memory,
+    Disk,
 }
 
 impl Default for ExplorerConfig {
