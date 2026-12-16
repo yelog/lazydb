@@ -110,7 +110,7 @@ pub(crate) fn render(
     let mut spans = vec![Span::styled(
         brand,
         Style::new()
-            .fg(theme.background)
+            .fg(theme.on_accent())
             .bg(theme.accent)
             .add_modifier(Modifier::BOLD),
     )];

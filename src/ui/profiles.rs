@@ -626,7 +626,7 @@ fn render_field(
             let option_area = Rect::new(x, value_area.y, width, 1);
             let style = if category == draft.category() {
                 Style::new()
-                    .fg(theme.background)
+                    .fg(theme.on_accent())
                     .bg(theme.accent)
                     .add_modifier(Modifier::BOLD)
             } else {
@@ -807,7 +807,7 @@ fn render_driver_options(
         let option_area = Rect::new(x, area.y, width, 1);
         let style = if kind == selected {
             Style::new()
-                .fg(if busy { theme.muted } else { theme.background })
+                .fg(theme.on_accent())
                 .bg(theme.accent)
                 .add_modifier(Modifier::BOLD)
         } else {
@@ -815,15 +815,14 @@ fn render_driver_options(
                 .fg(if busy { theme.muted } else { theme.text })
                 .bg(theme.surface)
         };
-        let background = style.bg.unwrap_or(theme.surface);
-        let icon_color = if busy {
-            theme.muted
+        let icon_style = if busy || kind == selected {
+            style
         } else {
-            icons.database_color(kind)
+            style.fg(icons.database_color(kind))
         };
         frame.render_widget(
             Paragraph::new(Line::from(vec![
-                Span::styled(icon, Style::new().fg(icon_color).bg(background)),
+                Span::styled(icon, icon_style),
                 Span::styled(" ", style),
                 Span::styled(name, style),
             ])),
@@ -1159,10 +1158,7 @@ fn render_buttons(
         let style = if !enabled {
             Style::new().fg(theme.muted).bg(theme.surface_raised)
         } else if *selected {
-            Style::new()
-                .fg(theme.background)
-                .bg(theme.accent)
-                .add_modifier(Modifier::BOLD)
+            theme.dialog_focused_button(DialogTone::Normal)
         } else if *button == ProfileButton::Cancel {
             Style::new()
                 .fg(theme.muted)

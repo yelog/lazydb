@@ -269,6 +269,11 @@ for replacements while LazyDB runs. It must contain `"version": 1` and a
 unsupported versions, invalid colors, unreadable or non-regular paths, and
 input larger than 16 KiB are rejected.
 
+Use `"default"` for `background` and `surface` to inherit the terminal
+background. On solid accent and error fills, LazyDB chooses a contrasting
+foreground from the palette, falling back to black or white when needed.
+Active tab icons share their label color. Inactive tabs keep driver colors.
+
 Invalid or unavailable files preserve the last valid theme, or the built-in
 theme if none has loaded. `--color never` takes precedence and uses the plain
 built-in theme without reading or watching the file. A valid replacement is

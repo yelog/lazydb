@@ -85,6 +85,21 @@ impl Default for Theme {
     }
 }
 
+fn luminance(color: Color) -> Option<f64> {
+    let Color::Rgb(r, g, b) = color else {
+        return None;
+    };
+    let linear = |channel: u8| {
+        let value = f64::from(channel) / 255.0;
+        if value <= 0.04045 {
+            value / 12.92
+        } else {
+            ((value + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    Some(0.2126 * linear(r) + 0.7152 * linear(g) + 0.0722 * linear(b))
+}
+
 impl Theme {
     pub const fn for_color_mode(mode: crate::cli::ColorMode) -> Self {
         match mode {
@@ -173,12 +188,35 @@ impl Theme {
         Style::new().fg(self.text).bg(self.background)
     }
 
-    /// Style used by the focused cell in a data grid.
-    ///
-    /// The accent is intentionally paired with the dark application
-    /// background rather than the normal light data foreground. In plain
-    /// color mode there is no palette color to rely on, so reverse video is
-    /// the only reliable focus indicator.
+    /// Reset as a foreground selects the terminal's text color, even when the
+    /// theme uses Reset for transparency. Prefer a readable solid palette color.
+    pub(super) fn on_fill(self, fill: Color) -> Color {
+        let Some(bg) = luminance(fill) else {
+            return self.background;
+        };
+        let contrast = |fg: f64| (fg.max(bg) + 0.05) / (fg.min(bg) + 0.05);
+        for color in [
+            self.background,
+            self.surface,
+            self.surface_raised,
+            self.text,
+        ] {
+            if luminance(color).is_some_and(|fg| contrast(fg) >= 4.5) {
+                return color;
+            }
+        }
+        if contrast(0.0) >= contrast(1.0) {
+            Color::Rgb(0, 0, 0)
+        } else {
+            Color::Rgb(255, 255, 255)
+        }
+    }
+
+    pub(super) fn on_accent(self) -> Color {
+        self.on_fill(self.accent)
+    }
+
+    /// Plain mode uses reverse video because it has no palette colors.
     pub fn grid_active_cell(self) -> Style {
         if self.accent == Color::Reset {
             Style::new()
@@ -188,7 +226,7 @@ impl Theme {
                 .remove_modifier(Modifier::DIM)
         } else {
             Style::new()
-                .fg(self.background)
+                .fg(self.on_accent())
                 .bg(self.accent)
                 .add_modifier(Modifier::BOLD)
                 .remove_modifier(Modifier::DIM | Modifier::REVERSED)
@@ -222,12 +260,13 @@ impl Theme {
     }
 
     pub fn dialog_focused_button(self, tone: crate::ui::dialog::DialogTone) -> Style {
+        let fill = match tone {
+            crate::ui::dialog::DialogTone::Normal => self.accent,
+            crate::ui::dialog::DialogTone::Danger => self.error,
+        };
         Style::new()
-            .fg(self.background)
-            .bg(match tone {
-                crate::ui::dialog::DialogTone::Normal => self.accent,
-                crate::ui::dialog::DialogTone::Danger => self.error,
-            })
+            .fg(self.on_fill(fill))
+            .bg(fill)
             .add_modifier(Modifier::BOLD)
     }
 
@@ -268,10 +307,56 @@ impl Theme {
 
 #[cfg(test)]
 mod tests {
-    use ratatui::style::Color;
+    use ratatui::style::{Color, Modifier};
 
     use super::{SyntaxColor, Theme, syntax_color_for_highlight};
     use crate::sql::HighlightKind;
+
+    #[test]
+    fn transparent_highlights_use_legible_palette_colors_for_each_fill() {
+        let mut theme = Theme::deep_space();
+        theme.background = Color::Reset;
+        theme.surface = Color::Reset;
+        theme.error = Color::Rgb(110, 12, 40);
+        assert_eq!(theme.grid_active_cell().fg, Some(theme.surface_raised));
+        let danger = theme.dialog_focused_button(crate::ui::dialog::DialogTone::Danger);
+        assert_eq!(danger.bg, Some(theme.error));
+        assert_eq!(danger.fg, Some(theme.text));
+
+        theme.surface_raised = Color::Rgb(249, 250, 252);
+        theme.accent = Color::Rgb(10, 35, 110);
+        assert_eq!(theme.on_accent(), theme.surface_raised);
+    }
+
+    #[test]
+    fn unreadable_palette_falls_back_to_solid_black_or_white() {
+        for (fill, expected) in [
+            (Color::Rgb(160, 180, 170), Color::Rgb(0, 0, 0)),
+            (Color::Rgb(50, 20, 40), Color::Rgb(255, 255, 255)),
+        ] {
+            let theme = Theme {
+                background: fill,
+                surface: fill,
+                surface_raised: fill,
+                text: fill,
+                accent: fill,
+                ..Theme::default()
+            };
+            assert_eq!(theme.on_accent(), expected);
+        }
+    }
+
+    #[test]
+    fn plain_focus_preserves_the_terminal_colors_and_reverses_the_cell() {
+        let theme = Theme::plain();
+        assert_eq!(theme.on_accent(), Color::Reset);
+        assert!(
+            theme
+                .grid_active_cell()
+                .add_modifier
+                .contains(Modifier::REVERSED)
+        );
+    }
 
     #[test]
     fn sql_highlight_kinds_use_the_editor_syntax_palette() {

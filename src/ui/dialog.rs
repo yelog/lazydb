@@ -2,7 +2,7 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::{
     Frame,
     layout::{Alignment, Rect},
-    style::{Color, Modifier, Style},
+    style::Style,
     text::{Line, Span},
     widgets::{Block, BorderType, Borders, Clear, Paragraph, Wrap},
 };
@@ -271,38 +271,14 @@ fn render_button(
     focused: bool,
     theme: Theme,
 ) {
-    let tone_color = match button.tone {
-        DialogTone::Normal => theme.accent,
-        DialogTone::Danger => theme.error,
-    };
     let style = if !button.enabled {
-        Style::new().fg(theme.muted).bg(theme.surface)
+        theme.dialog_disabled_button()
     } else if focused {
-        Style::new()
-            .fg(theme.background)
-            .bg(tone_color)
-            .add_modifier(Modifier::BOLD)
+        theme.dialog_focused_button(button.tone)
     } else if matches!(button.emphasis, DialogEmphasis::Primary) {
-        Style::new()
-            .fg(tone_color)
-            .bg(theme.surface)
-            .add_modifier(Modifier::BOLD)
+        theme.dialog_primary_button(button.tone)
     } else {
-        Style::new()
-            .fg(if matches!(button.tone, DialogTone::Danger) {
-                theme.error
-            } else {
-                theme.text
-            })
-            .bg(theme.surface)
+        theme.dialog_button(button.tone)
     };
     frame.render_widget(Paragraph::new(Span::styled(label, style)), area);
-}
-
-#[allow(dead_code)]
-fn _semantic_color(tone: DialogTone, theme: Theme) -> Color {
-    match tone {
-        DialogTone::Normal => theme.accent,
-        DialogTone::Danger => theme.error,
-    }
 }

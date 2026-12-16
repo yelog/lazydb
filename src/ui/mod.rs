@@ -1562,6 +1562,54 @@ mod theme_render_tests {
     }
 
     #[test]
+    fn active_tab_icon_uses_the_label_foreground_on_a_transparent_theme() {
+        use crate::{
+            model::{execution_target::ExecutionTarget, relation::RelationTab, tab::ConsoleTab},
+            profile::import_connection_url,
+        };
+        use ratatui::style::Color;
+
+        let profile = import_connection_url("postgres://localhost/app", Some("demo"))
+            .unwrap()
+            .profile;
+        let icons = IconSet::default();
+        let brand = icons.database_color(profile.kind);
+        let console_icon = icons.database(profile.kind);
+        let mut console = ConsoleTab::new("console");
+        console.execution_target = Some(ExecutionTarget::from_profile(&profile));
+        let mut table = RelationTab::new("orders");
+        table.descriptor.key.profile_id = profile.id;
+        let table_icon = icons.catalog(table.descriptor.kind);
+        let mut app = App::new(vec![profile]);
+        app.tabs = vec![
+            super::WorkspaceTab::Relation(table),
+            super::WorkspaceTab::Sql(console),
+        ];
+        app.active_tab = 0;
+        let theme = Theme {
+            background: Color::Reset,
+            surface: Color::Reset,
+            accent: brand,
+            ..Theme::default()
+        };
+        let mut terminal = Terminal::new(TestBackend::new(80, 1)).unwrap();
+        let mut state = UiState::new();
+        terminal
+            .draw(|frame| super::render_tabs(frame, frame.area(), &app, theme, &mut state, icons))
+            .unwrap();
+
+        let cells = terminal.backend().buffer().content();
+        let cell = |symbol: &str| cells.iter().find(|cell| cell.symbol() == symbol).unwrap();
+        let active = cell(table_icon);
+        assert_eq!(active.bg, theme.accent);
+        assert_eq!(active.fg, cell("o").fg);
+        assert_ne!(active.fg, Color::Reset);
+        assert_ne!(active.fg, theme.accent);
+        assert_eq!(cell(console_icon).fg, brand);
+        assert_eq!(cell(console_icon).bg, theme.surface);
+    }
+
+    #[test]
     fn sequence_navigation_highlight_matches_the_visual_grid_column() {
         let mut app = App::new(Vec::new());
         app.focus = crate::model::workspace::Focus::Results;
@@ -2125,6 +2173,16 @@ impl CompletionColumns {
     }
 }
 
+fn completion_row_styles(theme: Theme, selected: bool) -> (Style, Style) {
+    if selected {
+        let style = Style::new().fg(theme.on_accent()).bg(theme.accent);
+        (style, style)
+    } else {
+        let style = Style::new().fg(theme.text).bg(theme.surface_raised);
+        (style, style.fg(theme.muted))
+    }
+}
+
 /// Builds one popup row: icon, left-aligned label, right-aligned type detail
 /// and trailing padding so a selected row highlights as a full-width bar.
 fn completion_row(
@@ -2228,11 +2286,7 @@ fn render_completion_popup(
         .skip(start)
         .take(capacity)
         .map(|(index, candidate)| {
-            let row_style = if index == popup.selected {
-                Style::new().fg(theme.background).bg(theme.accent)
-            } else {
-                Style::new().fg(theme.text).bg(theme.surface_raised)
-            };
+            let (row_style, detail_style) = completion_row_styles(theme, index == popup.selected);
             let match_query = editor_text
                 .as_deref()
                 .and_then(|text| text.get(candidate.replace.start..candidate.replace.end));
@@ -2247,11 +2301,7 @@ fn render_completion_popup(
                 label_spans,
                 candidate.detail.as_deref().unwrap_or(""),
                 row_style,
-                row_style.fg(if index == popup.selected {
-                    theme.background
-                } else {
-                    theme.muted
-                }),
+                detail_style,
             )
         })
         .collect::<Vec<_>>();
@@ -2349,12 +2399,8 @@ pub(crate) fn render_data_query_completion_popup(
         .take(usize::from(area.height.saturating_sub(POPUP_BORDER_HEIGHT)).min(10))
         .enumerate()
         .map(|(index, (name, detail))| {
-            let selected = index == completion.selected;
-            let row_style = if selected {
-                Style::new().fg(theme.background).bg(theme.accent)
-            } else {
-                Style::new().fg(theme.text).bg(theme.surface_raised)
-            };
+            let (row_style, detail_style) =
+                completion_row_styles(theme, index == completion.selected);
             completion_row(
                 columns,
                 inner_width,
@@ -2362,11 +2408,7 @@ pub(crate) fn render_data_query_completion_popup(
                 vec![Span::styled(name.clone(), row_style)],
                 detail,
                 row_style,
-                row_style.fg(if selected {
-                    theme.background
-                } else {
-                    theme.muted
-                }),
+                detail_style,
             )
         })
         .collect::<Vec<_>>();
@@ -2684,7 +2726,7 @@ fn render_tabs(
         (area, Rect::default(), Rect::default())
     };
     let active_style = Style::new()
-        .fg(theme.background)
+        .fg(theme.on_accent())
         .bg(theme.accent)
         .add_modifier(Modifier::BOLD);
     let inactive_style = Style::new().fg(theme.muted).bg(theme.surface);
@@ -2728,7 +2770,11 @@ fn render_tabs(
             .saturating_add(title.cell_width())
             .saturating_add(suffix.cell_width());
         if !prefix.is_empty() {
-            let icon_style = tab.icon_color.map_or(style, |color| style.fg(color));
+            let icon_style = if active {
+                style
+            } else {
+                tab.icon_color.map_or(style, |color| style.fg(color))
+            };
             spans.push(Span::styled(prefix, icon_style));
         }
         if !title.is_empty() {
@@ -6564,10 +6610,7 @@ fn render_mongo_transaction_exit(
         .iter()
         .flat_map(|(label, action)| {
             let style = if *action == choice {
-                Style::new()
-                    .fg(theme.background)
-                    .bg(theme.accent)
-                    .add_modifier(Modifier::BOLD)
+                theme.dialog_focused_button(DialogTone::Normal)
             } else {
                 Style::new().fg(theme.text).bg(theme.surface)
             };
@@ -6638,10 +6681,7 @@ fn render_transaction_exit_actions(
         let width = label.cell_width();
         let selected = enabled && choice == action;
         let style = if selected {
-            Style::new()
-                .fg(theme.background)
-                .bg(theme.accent)
-                .add_modifier(Modifier::BOLD)
+            theme.dialog_focused_button(DialogTone::Normal)
         } else if enabled {
             Style::new().fg(theme.text).bg(theme.surface)
         } else {
@@ -6694,10 +6734,7 @@ fn render_unknown_transaction_actions(
         .saturating_add(area.width.saturating_sub(total_width) / 2);
     frame.render_widget(
         Paragraph::new(abandon).style(if choice == TransactionExitChoice::Abandon {
-            Style::new()
-                .fg(theme.background)
-                .bg(theme.error)
-                .add_modifier(Modifier::BOLD)
+            theme.dialog_focused_button(DialogTone::Danger)
         } else {
             Style::new().fg(theme.text).bg(theme.surface)
         }),
@@ -7017,10 +7054,7 @@ fn render_profile_group_actions(
     );
     frame.render_widget(
         Paragraph::new(confirm).style(if enabled && !cancel_selected {
-            Style::new()
-                .fg(theme.background)
-                .bg(theme.accent)
-                .add_modifier(Modifier::BOLD)
+            theme.dialog_focused_button(DialogTone::Normal)
         } else {
             Style::new().fg(theme.muted).bg(theme.surface_raised)
         }),
@@ -7028,10 +7062,7 @@ fn render_profile_group_actions(
     );
     frame.render_widget(
         Paragraph::new(cancel).style(if enabled && cancel_selected {
-            Style::new()
-                .fg(theme.background)
-                .bg(theme.accent)
-                .add_modifier(Modifier::BOLD)
+            theme.dialog_focused_button(DialogTone::Normal)
         } else {
             Style::new()
                 .fg(theme.muted)

@@ -669,7 +669,7 @@ fn render_document_fields(
         .take(list_height)
         .map(|(index, field)| {
             let style = if index == selected {
-                Style::new().fg(theme.background).bg(theme.accent)
+                Style::new().fg(theme.on_accent()).bg(theme.accent)
             } else {
                 Style::new().fg(theme.text)
             };
@@ -982,12 +982,12 @@ fn render_boolean_editor(
 ) {
     let selected = editor.input.boolean_selection();
     let true_style = if selected == Some(true) {
-        Style::new().fg(theme.background).bg(theme.accent)
+        Style::new().fg(theme.on_accent()).bg(theme.accent)
     } else {
         Style::new().fg(theme.muted)
     };
     let false_style = if selected == Some(false) {
-        Style::new().fg(theme.background).bg(theme.accent)
+        Style::new().fg(theme.on_accent()).bg(theme.accent)
     } else {
         Style::new().fg(theme.muted)
     };

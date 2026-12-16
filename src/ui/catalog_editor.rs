@@ -2497,7 +2497,7 @@ fn render_table_constraint_strip(
                     .fg(if !editable {
                         theme.muted
                     } else if active {
-                        theme.background
+                        theme.on_accent()
                     } else {
                         theme.action
                     })
@@ -3310,7 +3310,7 @@ fn render_catalog_action(
                 .fg(if !enabled {
                     theme.muted
                 } else if active {
-                    theme.background
+                    theme.on_accent()
                 } else {
                     theme.action
                 })

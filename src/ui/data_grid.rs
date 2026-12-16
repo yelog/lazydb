@@ -320,6 +320,7 @@ pub(crate) fn render(
         };
         let mut x = data_start_x(table_area, number_width);
         let buffer = frame.buffer_mut();
+        let active_cell = theme.grid_active_cell();
         for column in visible.iter() {
             let value = grid_cell(result, edit, grid.selected_row, column.index)
                 .unwrap_or(&CellValue::Null);
@@ -337,7 +338,7 @@ pub(crate) fn render(
                 }
                 buffer[(cell_x, y)].set_bg(selected_row_background);
                 if column.index == grid.selected_column {
-                    buffer[(cell_x, y)].set_style(theme.grid_active_cell());
+                    buffer[(cell_x, y)].set_style(active_cell);
                 }
             }
             x = x.saturating_add(column.rendered_width).saturating_add(1);
