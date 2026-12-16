@@ -670,11 +670,21 @@ impl TemporalDraft {
         {
             return;
         }
+        if self.render().is_empty() {
+            *self = Self::from_kind_and_text(self.kind, "").expect("temporal kind");
+            self.input.set_cursor(0);
+        }
         let Some((start, end)) = self.segment_range(self.segment) else {
             return;
         };
+        if start >= end {
+            return;
+        }
         let mut text = self.input.value().to_owned();
         let cursor = self.input.cursor().clamp(start, end.saturating_sub(1));
+        if text.get(cursor..cursor + 1).is_none() {
+            return;
+        }
         text.replace_range(cursor..cursor + 1, &character.to_string());
         self.input.set(text);
         self.input.set_cursor((cursor + 1).min(end));
@@ -807,7 +817,7 @@ impl CellEditorBuffer {
     ) -> Self {
         match value {
             CellValue::Null => description.map_or_else(
-                || Self::text(CellEditorPresence::Null, TextInput::from("null")),
+                || Self::text(CellEditorPresence::Null, TextInput::default()),
                 |description| Self::typed_null(description.kind),
             ),
             _ => description.map_or_else(
@@ -866,6 +876,9 @@ impl CellEditorBuffer {
 
     pub(crate) fn activate_value(&mut self) {
         self.presence = CellEditorPresence::Value;
+        if let Some(json) = self.json_buffer_mut() {
+            json.sql_null = false;
+        }
     }
 
     pub(crate) fn set_unprovided(&mut self) {
@@ -924,7 +937,18 @@ impl CellEditorBuffer {
         self.finish_edit_group();
         let before = self.snapshot();
         let changed = match &mut self.content {
-            CellEditorContent::Text(input) => input.apply(edit),
+            CellEditorContent::Text(input) => {
+                input.apply(edit)
+                    || (self.presence == CellEditorPresence::Null
+                        && input.value().is_empty()
+                        && matches!(
+                            edit,
+                            crate::model::text_input::TextInputEdit::Backspace
+                                | crate::model::text_input::TextInputEdit::Delete
+                                | crate::model::text_input::TextInputEdit::DeleteToStart
+                                | crate::model::text_input::TextInputEdit::Clear
+                        ))
+            }
             CellEditorContent::Typed { draft, .. } => match draft {
                 TypedDraft::Boolean(input) => input.apply(edit),
                 TypedDraft::Temporal(draft) => match edit {
@@ -947,7 +971,7 @@ impl CellEditorBuffer {
         );
         if changed && !is_navigation {
             self.record_presence_transition(before);
-            self.presence = CellEditorPresence::Value;
+            self.activate_value();
         }
         changed
     }
@@ -1193,6 +1217,38 @@ impl CellEditorBuffer {
         self.presence == CellEditorPresence::Unprovided
     }
 
+    pub(crate) fn empty_value(&self, type_name: &str, current: &CellValue) -> CellValue {
+        let normalized = normalize_type_name(type_name);
+        if matches!(self.content, CellEditorContent::Typed { .. })
+            || normalized.ends_with("[]")
+            || matches!(normalized.as_str(), "json" | "jsonb")
+            || is_non_text_scalar(&normalized)
+        {
+            return CellValue::Null;
+        }
+        let base = normalized.split(['(', ' ']).next().unwrap_or_default();
+        match base {
+            "char" | "character" | "varchar" | "bpchar" | "nchar" | "nvarchar" | "string"
+            | "text" | "ntext" | "tinytext" | "mediumtext" | "longtext" | "citext" | "name" => {
+                CellValue::Text(String::new())
+            }
+            "binary" | "varbinary" | "bytea" | "blob" | "tinyblob" | "mediumblob" | "longblob"
+            | "image" => CellValue::Bytes(Vec::new()),
+            _ => match current {
+                CellValue::Bytes(_) => CellValue::Bytes(Vec::new()),
+                CellValue::Integer(_)
+                | CellValue::Unsigned(_)
+                | CellValue::Float(_)
+                | CellValue::Boolean(_)
+                | CellValue::Date(_)
+                | CellValue::Time(_)
+                | CellValue::DateTime(_)
+                | CellValue::Timestamp(_) => CellValue::Null,
+                _ => CellValue::Text(String::new()),
+            },
+        }
+    }
+
     /// Parse a typed draft without consulting the value that originally populated it.
     pub(crate) fn typed_value(&self) -> Option<Result<CellValue, String>> {
         let result = match &self.content {
@@ -1267,7 +1323,7 @@ impl CellEditorBuffer {
         } = self
         {
             let next = if value { "true" } else { "false" };
-            if input.value() != next {
+            if input.value() != next || self.presence != CellEditorPresence::Value {
                 *input = TextInput::from(next);
                 self.presence = CellEditorPresence::Value;
                 self.record_presence_transition(before);
@@ -1454,6 +1510,63 @@ pub(crate) fn classify_column_type(
 
 fn normalize_type_name(type_name: &str) -> String {
     type_name.trim().to_ascii_lowercase()
+}
+
+pub(crate) fn is_non_text_scalar(normalized: &str) -> bool {
+    const TYPES: &[&str] = &[
+        "bool",
+        "boolean",
+        "bit",
+        "tinyint",
+        "smallint",
+        "mediumint",
+        "int",
+        "integer",
+        "bigint",
+        "hugeint",
+        "utinyint",
+        "usmallint",
+        "uinteger",
+        "ubigint",
+        "uhugeint",
+        "int2",
+        "int4",
+        "int8",
+        "int64",
+        "serial",
+        "bigserial",
+        "float",
+        "float4",
+        "float8",
+        "double",
+        "real",
+        "numeric",
+        "decimal",
+        "money",
+        "smallmoney",
+        "year",
+        "date",
+        "time",
+        "timetz",
+        "time_ns",
+        "datetime",
+        "datetime2",
+        "datetimeoffset",
+        "smalldatetime",
+        "timestamp",
+        "timestamptz",
+        "timestamp_s",
+        "timestamp_ms",
+        "timestamp_ns",
+        "interval",
+        "uuid",
+        "uniqueidentifier",
+        "inet",
+        "cidr",
+        "point",
+    ];
+    let base = normalized.split(['(', ' ']).next().unwrap_or_default();
+    TYPES.contains(&base)
 }
 
 fn format_time(value: NaiveTime) -> String {
@@ -1702,7 +1815,7 @@ mod tests {
             CellEditorBuffer::from_value(&CellValue::Null, description),
             CellEditorBuffer {
                 presence: CellEditorPresence::Null,
-                content: CellEditorContent::Text(TextInput::from("null")),
+                content: CellEditorContent::Text(TextInput::default()),
                 ..CellEditorBuffer::default()
             }
         );

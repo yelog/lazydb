@@ -2,6 +2,7 @@ use super::{animation, loading};
 use super::{panel_block, render_text_input, theme::Theme};
 use crate::{
     app::App,
+    db::value::CellValue,
     model::{
         editor::{EditorRenderSnapshot, EditorViewport},
         relation::{RelationLoad, RelationSnapshotProvenance, RelationView},
@@ -32,16 +33,9 @@ fn cell_editor_column_context(
     tab: &crate::model::relation::RelationTab,
     column_index: usize,
 ) -> CellEditorColumnContext {
-    let result_column = match &tab.data {
-        RelationLoad::Ready(snapshot) => snapshot.value.result.result_sets.last(),
-        RelationLoad::Loading { previous, .. }
-        | RelationLoad::Failed { previous, .. }
-        | RelationLoad::Cancelled { previous } => previous
-            .as_ref()
-            .and_then(|snapshot| snapshot.value.result.result_sets.last()),
-        RelationLoad::Empty => None,
-    }
-    .and_then(|result| result.columns.get(column_index));
+    let result_column = crate::model::relation::relation_snapshot(&tab.data)
+        .and_then(|snapshot| snapshot.value.result.result_sets.last())
+        .and_then(|result| result.columns.get(column_index));
 
     let fallback_name = format!("Column {}", column_index + 1);
     let name = result_column
@@ -53,22 +47,7 @@ fn cell_editor_column_context(
         .filter(|type_name| !type_name.is_empty())
         .unwrap_or_else(|| "Unavailable".to_owned());
 
-    let entry = app
-        .explorer
-        .completion_indexes
-        .get(&tab.descriptor.key.profile_id)
-        .and_then(|index| {
-            index
-                .relation_columns(&tab.descriptor.key.object_id)
-                .find(|entry| entry.qualified_name.object == name)
-        })
-        .or_else(|| match &tab.ddl {
-            RelationLoad::Ready(snapshot) => snapshot.value.children.entries.iter().find(|entry| {
-                entry.kind == crate::db::catalog::CatalogKind::Column
-                    && entry.qualified_name.object == name
-            }),
-            _ => None,
-        });
+    let entry = result_column.and_then(|column| app.relation_column_entry(tab, &column.name));
 
     let (type_label, default, comment) = entry.map_or_else(
         || {
@@ -271,7 +250,15 @@ pub(crate) fn render(
         let presence_label = match editor.input.presence() {
             crate::model::cell_editor::CellEditorPresence::Unprovided => "DEFAULT (unprovided)",
             crate::model::cell_editor::CellEditorPresence::Null => "NULL (explicit)",
-            crate::model::cell_editor::CellEditorPresence::Value => "",
+            crate::model::cell_editor::CellEditorPresence::Value => {
+                match app.relation_empty_value(tab, editor) {
+                    Some(Ok(CellValue::Text(_))) => "Empty string ('')",
+                    Some(Ok(CellValue::Bytes(_))) => "Empty binary value",
+                    Some(Ok(CellValue::Null)) => "NULL (empty input)",
+                    Some(Err(message)) if editor.error.is_none() => message,
+                    _ => "",
+                }
+            }
         };
         if !presence_label.is_empty() {
             frame.render_widget(

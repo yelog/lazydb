@@ -624,6 +624,7 @@ pub enum HelpShortcutId {
     EditorComplete,
     EditorDeleteWord,
     RelationEditCell,
+    RelationClearCell,
     RelationInsertRow,
     RelationVisualLine,
     RelationPaste,
@@ -852,7 +853,7 @@ const fn footer_priority(id: HelpShortcutId) -> Option<u8> {
         | RelationDdlCopy
         | RelationEditCell => 5,
         ExplorerFindOpen | EditorComplete | ResultsCopyCell | RelationCopyCell
-        | RelationDdlData | RelationInsertRow => 6,
+        | RelationDdlData | RelationClearCell | RelationInsertRow => 6,
         ExplorerSearchOpen | EditorDeleteWord | ResultsCopyRow | RelationVisualLine => 7,
         ResultsToggleView | RelationPaste | ExplorerRefresh | RelationBusyData => 8,
         DataQueryWhere | RelationWhere | RelationCommit => 9,
@@ -909,6 +910,7 @@ enum ShortcutRequirement {
     DataQueryAvailable,
     RecordViewAvailable,
     RelationEditAvailable,
+    RelationCellClearAvailable,
     ProfileScopeReady,
     ActiveSqlConsole,
     ExplorerAddAvailable,
@@ -2160,6 +2162,14 @@ static SHORTCUT_CATALOG: &[Shortcut] = &[
         display
     ),
     row!(
+        RelationClearCell,
+        [RelationDataBrowse],
+        "Backspace",
+        "set cell to SQL NULL",
+        RelationCellClearAvailable,
+        executable
+    ),
+    row!(
         RelationInsertRow,
         [RelationDataBrowse],
         "a",
@@ -3366,6 +3376,7 @@ pub struct ShortcutCapabilities {
     relation_layout: bool,
     data_query_available: bool,
     relation_edit_available: bool,
+    relation_cell_clear_available: bool,
     record_view_available: bool,
     profile_scope_loading: bool,
     active_sql_console: bool,
@@ -3383,6 +3394,7 @@ impl ShortcutCapabilities {
             relation_layout: true,
             data_query_available: true,
             relation_edit_available: true,
+            relation_cell_clear_available: true,
             record_view_available: true,
             profile_scope_loading: false,
             active_sql_console: true,
@@ -3424,6 +3436,7 @@ pub(crate) fn shortcut_capabilities(app: &App) -> ShortcutCapabilities {
         relation_layout: app.is_active_relation_tab(),
         data_query_available,
         relation_edit_available,
+        relation_cell_clear_available: app.relation_cell_clear_available(),
         record_view_available: rows > 0 && columns > 0,
         profile_scope_loading: app
             .profile_manager
@@ -3543,6 +3556,9 @@ fn available(shortcut: &Shortcut, capabilities: ShortcutCapabilities) -> bool {
         ShortcutRequirement::DataQueryAvailable => capabilities.data_query_available,
         ShortcutRequirement::RecordViewAvailable => capabilities.record_view_available,
         ShortcutRequirement::RelationEditAvailable => capabilities.relation_edit_available,
+        ShortcutRequirement::RelationCellClearAvailable => {
+            capabilities.relation_cell_clear_available
+        }
         ShortcutRequirement::ProfileScopeReady => !capabilities.profile_scope_loading,
         ShortcutRequirement::ActiveSqlConsole => capabilities.active_sql_console,
         ShortcutRequirement::ExplorerAddAvailable => capabilities.explorer_add_available,
@@ -3931,10 +3947,11 @@ fn footer_rank(
             Id::ResultsMoveRight => Some(4),
             Id::RelationCopyCell => Some(5),
             Id::RelationEditCell => Some(7),
-            Id::RelationInsertRow => Some(8),
-            Id::RelationVisualLine => Some(9),
-            Id::RelationPaste => Some(10),
-            Id::RelationCommit => Some(11),
+            Id::RelationClearCell => Some(8),
+            Id::RelationInsertRow => Some(9),
+            Id::RelationVisualLine => Some(10),
+            Id::RelationPaste => Some(11),
+            Id::RelationCommit => Some(12),
             _ => None,
         },
         ShortcutContext::RelationDataBrowse => match id {
@@ -5241,6 +5258,7 @@ mod tests {
         let browse_ids = browse.iter().map(|row| row.id).collect::<Vec<_>>();
         assert!(browse_ids.contains(&HelpShortcutId::RelationDeleteRow));
         assert!(browse_ids.contains(&HelpShortcutId::RelationEditCell));
+        assert!(!browse_ids.contains(&HelpShortcutId::RelationClearCell));
         assert!(!browse_ids.contains(&HelpShortcutId::RelationEditApply));
         assert!(!browse_ids.contains(&HelpShortcutId::RelationVisualMove));
         assert!(!browse_ids.contains(&HelpShortcutId::RelationBusyData));
@@ -5459,13 +5477,26 @@ mod tests {
         let editable = ShortcutCapabilities {
             relation_data: true,
             relation_edit_available: true,
+            relation_cell_clear_available: true,
             data_query_available: true,
             record_view_available: true,
             ..ShortcutCapabilities::default()
         };
         assert_eq!(
             footer_sequences(ShortcutContext::RelationDataBrowse, editable),
-            vec!["h", "j", "k", "l", "y", "e", "a", "V", "p", "Ctrl-s"]
+            vec![
+                "h",
+                "j",
+                "k",
+                "l",
+                "y",
+                "e",
+                "Backspace",
+                "a",
+                "V",
+                "p",
+                "Ctrl-s",
+            ]
         );
         assert_eq!(
             footer_sequences(ShortcutContext::RelationDataEdit, editable),
@@ -5494,7 +5525,7 @@ mod tests {
         };
         let rows = footer_sequences(ShortcutContext::RelationDataBrowse, read_only);
         assert_eq!(rows, vec!["h", "j", "k", "l", "v", "y", "Y", "/", "s", "r"]);
-        for editing in ["e", "a", "V", "p", "Ctrl-s"] {
+        for editing in ["e", "Backspace", "a", "V", "p", "Ctrl-s"] {
             assert!(!rows.contains(&editing));
         }
     }
@@ -5576,6 +5607,7 @@ mod tests {
         ]]));
         let editable = shortcut_capabilities(&app);
         assert!(editable.relation_edit_available);
+        assert!(editable.relation_cell_clear_available);
         assert!(editable.record_view_available);
 
         let WorkspaceTab::Relation(tab) = &mut app.tabs[0] else {
@@ -5584,6 +5616,7 @@ mod tests {
         tab.edit.as_mut().unwrap().mode = RelationGridMode::Busy;
         let busy = shortcut_capabilities(&app);
         assert!(!busy.relation_edit_available);
+        assert!(!busy.relation_cell_clear_available);
         let rows = footer_sequences(ShortcutContext::RelationDataBrowse, busy);
         assert!(!rows.contains(&"i"));
         assert!(!rows.contains(&"Ctrl-s"));

@@ -1300,6 +1300,268 @@ fn existing_null_boolean_cell_uses_the_typed_editor() {
     ));
 }
 
+mod cell_clear {
+    use super::*;
+    use lazydb::{
+        app::App,
+        model::{
+            relation_edit::{RelationEditSession, RelationGridMode},
+            workspace::Focus,
+        },
+    };
+
+    fn fixture(native_type: &str, nullable: bool, value: CellValue) -> App {
+        let mut app = app_with_relation_columns_with_types(&[("value", native_type)]);
+        configure_postgres_profile(&mut app);
+        app.focus = Focus::Results;
+        let WorkspaceTab::Relation(tab) = &mut app.tabs[1] else {
+            unreachable!()
+        };
+        tab.edit = Some(RelationEditSession::from_rows(vec![vec![value]]));
+        let column = CatalogEntry::relation_child(
+            CatalogId::new(Uuid::nil(), CatalogKind::Column, ["users", "value"]),
+            tab.descriptor.key.object_id.clone(),
+            qualified("value"),
+            "column",
+            OptionalMetadata::Unsupported,
+            CatalogMetadata::Column(ColumnMetadata::new(1, native_type, nullable)),
+        )
+        .unwrap();
+        app.explorer
+            .completion_indexes
+            .entry(Uuid::nil())
+            .or_default()
+            .append(&[column]);
+        app
+    }
+
+    fn session(app: &App) -> &RelationEditSession {
+        relation_tab(app).edit.as_ref().unwrap()
+    }
+
+    fn apply_empty(app: &mut App) {
+        app.update(Action::RelationEditCell);
+        app.update(Action::RelationEditDeleteToStart);
+        assert!(app.update(Action::RelationEditConfirm).is_empty());
+    }
+
+    #[test]
+    fn editor_hint_and_sql_review_distinguish_empty_text_from_null() {
+        use lazydb::model::workspace::Overlay;
+        use ratatui::{Terminal, backend::TestBackend};
+
+        for (native_type, original, hint, literal) in [
+            (
+                "integer",
+                CellValue::Integer(42),
+                "NULL (empty input)",
+                "NULL",
+            ),
+            (
+                "text",
+                CellValue::Text("abc".into()),
+                "Empty string ('')",
+                "''",
+            ),
+        ] {
+            let mut app = fixture(native_type, true, original);
+            app.update(Action::RelationEditCell);
+            app.update(Action::RelationEditDeleteToStart);
+            let mut terminal = Terminal::new(TestBackend::new(128, 35)).unwrap();
+            terminal
+                .draw(|frame| lazydb::ui::render(frame, &app))
+                .unwrap();
+            let screen: String = terminal
+                .backend()
+                .buffer()
+                .content
+                .iter()
+                .map(|cell| cell.symbol())
+                .collect();
+            assert!(screen.contains(hint), "{native_type}");
+            app.update(Action::RelationEditConfirm);
+            assert!(app.update(Action::OpenTransactionControl).is_empty());
+            let Some(Overlay::RelationTransactionConfirm(review)) = &app.overlay else {
+                panic!("expected SQL review")
+            };
+            assert!(
+                review
+                    .sql
+                    .contains(&format!("SET \"value\" = {literal} WHERE")),
+                "{}",
+                review.sql
+            );
+        }
+    }
+
+    #[test]
+    fn grid_clear_is_one_undoable_null_and_editor_clear_is_empty_text() {
+        let mut app = fixture("varchar(50)", true, CellValue::Text("abc".into()));
+        assert!(app.update(Action::RelationClearCell).is_empty());
+        assert!(app.update(Action::RelationClearCell).is_empty());
+        assert_eq!(session(&app).rows[0].current[0], CellValue::Null);
+        assert_eq!(session(&app).undo_depth, 1);
+        app.update(Action::RelationUndo);
+        assert_eq!(
+            session(&app).rows[0].current[0],
+            CellValue::Text("abc".into())
+        );
+        app.update(Action::RelationRedo);
+        app.update(Action::RelationEditCell);
+        app.update(Action::RelationEditConfirm);
+        assert_eq!(session(&app).rows[0].current[0], CellValue::Null);
+        app.update(Action::RelationEditCell);
+        app.update(Action::RelationEditBackspace);
+        app.update(Action::RelationEditConfirm);
+        assert_eq!(
+            session(&app).rows[0].current[0],
+            CellValue::Text(String::new())
+        );
+    }
+
+    #[test]
+    fn editor_preserves_empty_text_whitespace_and_literal_null() {
+        for nullable in [true, false] {
+            let mut app = fixture("text", nullable, CellValue::Text("abc".into()));
+            apply_empty(&mut app);
+            assert_eq!(
+                session(&app).rows[0].current[0],
+                CellValue::Text(String::new())
+            );
+        }
+        for text in ["null", "NULL", "  "] {
+            let mut app = fixture("text", true, CellValue::Null);
+            app.update(Action::RelationEditCell);
+            for character in text.chars() {
+                app.update(Action::RelationEditInsert(character));
+            }
+            app.update(Action::RelationEditConfirm);
+            assert_eq!(
+                session(&app).rows[0].current[0],
+                CellValue::Text(text.into())
+            );
+        }
+    }
+
+    #[test]
+    fn json_null_typed_over_sql_null_is_a_json_value() {
+        let mut app = fixture("jsonb", true, CellValue::Null);
+        app.update(Action::RelationEditCell);
+        app.update(Action::RelationEditDeleteToStart);
+        for character in "null".chars() {
+            app.update(Action::RelationEditInsert(character));
+        }
+        app.update(Action::RelationEditConfirm);
+        assert_eq!(
+            session(&app).rows[0].current[0],
+            CellValue::Text("null".into())
+        );
+    }
+
+    #[test]
+    fn editor_backspace_clears_the_last_digit_or_boolean_selection_before_confirm() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        use lazydb::input::keymap::Keymap;
+
+        for (native_type, original) in [
+            ("integer", CellValue::Integer(7)),
+            ("boolean", CellValue::Boolean(false)),
+        ] {
+            let mut app = fixture(native_type, true, original.clone());
+            let mut keymap = Keymap::default();
+            for code in [KeyCode::Char('e'), KeyCode::Backspace, KeyCode::Enter] {
+                assert_eq!(session(&app).rows[0].current[0], original);
+                let event = KeyEvent::new(code, KeyModifiers::NONE);
+                let action = keymap.map(event, &app).unwrap();
+                assert!(app.update(action).is_empty());
+            }
+            assert_eq!(session(&app).rows[0].current[0], CellValue::Null);
+        }
+    }
+
+    #[test]
+    fn empty_non_text_inputs_use_null_only_when_allowed() {
+        for (native_type, original) in [
+            ("integer", CellValue::Integer(42)),
+            ("numeric(18, 2)", CellValue::Text("1.23".into())),
+            ("date", CellValue::Date("2026-01-01".parse().unwrap())),
+            ("jsonb", CellValue::Text("42".into())),
+        ] {
+            let mut app = fixture(native_type, true, original);
+            apply_empty(&mut app);
+            assert_eq!(
+                session(&app).rows[0].current[0],
+                CellValue::Null,
+                "{native_type}"
+            );
+            assert!(matches!(session(&app).mode, RelationGridMode::Browse));
+        }
+        let mut app = fixture("bytea", true, CellValue::Bytes(vec![1]));
+        apply_empty(&mut app);
+        assert_eq!(
+            session(&app).rows[0].current[0],
+            CellValue::Bytes(Vec::new())
+        );
+    }
+
+    #[test]
+    fn required_integer_rejects_grid_empty_and_explicit_null_and_allows_correction() {
+        let mut app = fixture("integer", false, CellValue::Integer(42));
+        app.update(Action::RelationClearCell);
+        assert!(
+            app.notifications
+                .history()
+                .next()
+                .unwrap()
+                .body
+                .contains("NOT NULL")
+        );
+        apply_empty(&mut app);
+        for explicit in [false, true] {
+            if explicit {
+                app.update(Action::RelationEditSetNull);
+                app.update(Action::RelationEditConfirm);
+            }
+            let RelationGridMode::EditCell(editor) = &session(&app).mode else {
+                panic!("rejected edit should remain open")
+            };
+            assert!(editor.error.as_deref().unwrap().contains("NOT NULL"));
+            assert_eq!(session(&app).rows[0].current[0], CellValue::Integer(42));
+            assert_eq!(session(&app).undo_depth, 0);
+        }
+        app.update(Action::RelationEditInsert('0'));
+        app.update(Action::RelationEditConfirm);
+        assert_eq!(session(&app).rows[0].current[0], CellValue::Integer(0));
+    }
+
+    #[test]
+    fn missing_nullability_requires_explicit_null() {
+        let mut app = fixture("int4", true, CellValue::Integer(7));
+        app.explorer.completion_indexes.clear();
+        apply_empty(&mut app);
+        let RelationGridMode::EditCell(editor) = &session(&app).mode else {
+            panic!("unknown nullability should require an explicit choice")
+        };
+        assert!(editor.error.as_deref().unwrap().contains("Alt-N"));
+        app.update(Action::RelationEditSetNull);
+        app.update(Action::RelationEditConfirm);
+        assert_eq!(session(&app).rows[0].current[0], CellValue::Null);
+    }
+
+    #[test]
+    fn clearing_an_insert_supplies_null_and_undo_restores_omission() {
+        let mut app = fixture("integer", true, CellValue::Integer(42));
+        app.update(Action::RelationInsertRow);
+        app.update(Action::RelationEditConfirm);
+        assert!(session(&app).rows[0].supplied_columns.is_empty());
+        app.update(Action::RelationClearCell);
+        assert!(session(&app).rows[0].supplied_columns.contains(&0));
+        assert_eq!(session(&app).rows[0].current[0], CellValue::Null);
+        app.update(Action::RelationUndo);
+        assert!(session(&app).rows[0].supplied_columns.is_empty());
+    }
+}
+
 #[test]
 fn invalid_relation_cell_input_stays_in_editor_state() {
     let mut app = app_with_relation_columns(&["id"]);

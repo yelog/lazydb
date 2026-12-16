@@ -4896,6 +4896,10 @@ fn map_relation_data(event: KeyEvent, app: &App) -> Option<Action> {
                 (KeyModifiers::NONE, KeyCode::Left) => Some(Action::RelationEditBooleanMove(-1)),
                 (KeyModifiers::NONE, KeyCode::Right) => Some(Action::RelationEditBooleanMove(1)),
                 (KeyModifiers::NONE, KeyCode::Char(' ')) => Some(Action::RelationEditBooleanToggle),
+                (KeyModifiers::NONE, KeyCode::Backspace | KeyCode::Delete)
+                | (KeyModifiers::CONTROL, KeyCode::Char('u')) => {
+                    Some(Action::RelationEditDeleteToStart)
+                }
                 (KeyModifiers::NONE, KeyCode::Char('t' | 'T')) => {
                     Some(Action::RelationEditBooleanSet(true))
                 }
@@ -4989,6 +4993,9 @@ fn map_relation_data(event: KeyEvent, app: &App) -> Option<Action> {
         },
         _ => match event.code {
             KeyCode::Char('e') => Some(Action::RelationEditCell),
+            KeyCode::Backspace if event.modifiers.is_empty() => app
+                .relation_cell_clear_available()
+                .then_some(Action::RelationClearCell),
             KeyCode::Char('V') => Some(Action::RelationVisualLine),
             KeyCode::Char('d') => {
                 // Keep d available for the dd sequence instead of deleting immediately.

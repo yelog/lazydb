@@ -643,6 +643,7 @@ cannot be parsed.
 | `Y` | Copy current row as TSV |
 | `dd` | Mark the current row for deletion |
 | `e` | Edit selected cell when editing is available |
+| `Backspace` | Stage SQL `NULL` for the selected cell in an editable SQL relation |
 | `a` | Insert row when editing is available |
 | `V` | Enter Visual Line when editing is available |
 | `p` | Paste row when editing is available |
@@ -651,6 +652,9 @@ cannot be parsed.
 | `Ctrl-r` | Redo row changes when editing is available |
 | `/` / `s` | Focus WHERE/ORDER BY when query capability is available |
 | `r` | Refresh relation |
+
+Grid `Backspace` skips the editor. Use `u` to undo the change or `Ctrl-s` to
+review it before committing. This shortcut is unavailable in MongoDB collections.
 
 `y` copies the current cell immediately. `Y` copies the current row as TSV.
 `Enter`, `[` and `]` are not executable Relation Data bindings in the current
@@ -666,11 +670,31 @@ for supported collection types and conflict handling.
 
 | Keys | Behavior |
 | --- | --- |
-| `Enter` | Apply cell edit |
+| `Enter` | Apply a single-line cell edit or insert a newline in JSON |
+| `Ctrl-s` | Apply a JSON cell edit |
 | `Esc` | Cancel cell edit |
 | Printable text, Backspace, Delete | Edit the cell value |
 | `Ctrl-w`, `Ctrl-u`, `Ctrl-h` | Delete word, to start, or backspace |
+| `Alt-n` | Set the draft to SQL `NULL` |
+| `Alt-v` | Use the current value or template |
+| `Alt-d` | Leave this column out of an insert so the database can apply its default |
 | Terminal paste (Cmd-V by default on macOS terminals) | Paste into the cell draft; text/JSON use the cursor or selection, Boolean/temporal values replace the whole draft |
+
+To store an empty string (`''`) in a text column, press `e`, delete all the
+text, then press `Enter`. Inside the editor, `Backspace` deletes text or
+clears the selection in a boolean field.
+Clearing a binary value in the editor preserves an empty byte sequence.
+
+If a column is known to allow `NULL` and its type cannot store an empty
+string (for example, a number, date, or timestamp), confirming an empty
+value stages SQL `NULL`. If LazyDB cannot determine the type or nullability,
+it skips this conversion. Use `Alt-n` to request SQL `NULL` explicitly.
+A `NOT NULL` column rejects SQL `NULL` from both the grid and the editor.
+
+When you add a row with `a`, LazyDB omits untouched columns from the
+`INSERT` so database defaults can apply. In a blank text draft, use `Alt-v`
+to supply an empty string or `Alt-n` to supply SQL `NULL`. In a JSON column,
+typing `null` supplies the JSON literal `null`.
 
 Cell paste is one undoable edit and does not confirm the cell. The terminal must
 send a paste event; this is separate from forwarding Cmd as a keyboard modifier.

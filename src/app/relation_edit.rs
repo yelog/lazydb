@@ -1,4 +1,8 @@
 use super::*;
+use crate::db::catalog::{CatalogEntry, ColumnMetadata};
+use crate::model::cell_editor::{CellEditorBuffer, CellEditorPresence};
+
+const NOT_NULL_ERROR: &str = "This column is NOT NULL";
 
 impl App {
     fn active_relation_is_tidb(&self) -> bool {
@@ -29,7 +33,6 @@ impl App {
     }
 
     fn relation_capabilities(&self) -> Option<crate::db::mutation::RelationMutationCapabilities> {
-        let kind = self.active_profile()?.kind;
         let WorkspaceTab::Relation(tab) = self.tabs.get(self.active_tab)? else {
             return None;
         };
@@ -37,9 +40,37 @@ impl App {
             return None;
         };
         Some(crate::db::mutation::relation_mutation_capabilities(
-            kind,
+            self.relation_profile(tab)?.kind,
             &crate::db::mutation::metadata_fingerprint(&ddl.value),
         ))
+    }
+
+    fn relation_profile(&self, tab: &RelationTab) -> Option<&ConnectionProfile> {
+        self.profiles
+            .iter()
+            .find(|profile| profile.id == tab.descriptor.key.profile_id)
+    }
+
+    pub(crate) fn relation_column_entry<'a>(
+        &'a self,
+        tab: &'a RelationTab,
+        name: &str,
+    ) -> Option<&'a CatalogEntry> {
+        let key = &tab.descriptor.key;
+        if let RelationLoad::Ready(ddl) = &tab.ddl
+            && ddl.value.relation.id == key.object_id
+            && crate::model::relation::relation_snapshot(&tab.data)
+                .is_some_and(|data| data.attribution.connection == ddl.attribution.connection)
+        {
+            return ddl.value.children.entries.iter().find(|entry| {
+                entry.kind == CatalogKind::Column && entry.qualified_name.object == name
+            });
+        }
+        self.explorer
+            .completion_indexes
+            .get(&key.profile_id)?
+            .relation_columns(&key.object_id)
+            .find(|entry| entry.qualified_name.object == name)
     }
 
     fn relation_operation_available<T>(
@@ -51,47 +82,56 @@ impl App {
         )
     }
 
-    pub(super) fn relation_edit_cell(&mut self) -> Vec<Command> {
+    pub(crate) fn relation_cell_clear_available(&self) -> bool {
+        let Some(WorkspaceTab::Relation(tab)) = self.tabs.get(self.active_tab) else {
+            return false;
+        };
+        self.focus == Focus::Results
+            && tab.view == RelationView::Data
+            && tab.descriptor.kind == CatalogKind::Table
+            && tab.query.focus.is_none()
+            && tab.mongodb_documents.is_none()
+            && !tab.stale_native_identity
+            && !matches!(tab.data, RelationLoad::Loading { .. })
+            && tab.transaction_state == TransactionState::Idle
+            && tab.edit.as_ref().is_some_and(|edit| {
+                matches!(edit.mode, RelationGridMode::Browse)
+                    && !edit.has_pending_work()
+                    && edit.rows.get(tab.grid.selected_row).is_some_and(|row| {
+                        !matches!(row.state, EditableRowState::Deleted)
+                            && tab.grid.selected_column < row.current.len()
+                    })
+            })
+            && self.relation_profile(tab).is_none_or(|profile| {
+                !profile.read_only && crate::db::capabilities::supports_grid_mutations(profile.kind)
+            })
+    }
+
+    pub(super) fn relation_edit_cell(&mut self, clear_to_null: bool) -> Vec<Command> {
+        if clear_to_null && (self.overlay.is_some() || !self.relation_cell_clear_available()) {
+            return Vec::new();
+        }
         if self.active_relation_is_tidb() {
             return Vec::new();
         }
         if self.active_relation_is_mongodb() {
             return self.relation_edit_document();
         }
-        let database_kind = self.active_profile().map(|profile| profile.kind);
-        let result = self.relation_result();
-        let row = self.active_grid_row();
-        let column = self
-            .tabs
-            .get(self.active_tab)
-            .and_then(|tab| match tab {
-                WorkspaceTab::Relation(tab) => Some(tab.grid.selected_column),
-                _ => None,
-            })
-            .unwrap_or(0);
-        let meta = result.and_then(|result| result.columns.get(column));
-        let is_geometry_column =
-            meta.is_some_and(|column| column.type_name.eq_ignore_ascii_case("GEOMETRY"));
-        let description = database_kind.zip(meta).and_then(|(kind, column)| {
-            crate::model::cell_editor::classify_column_type(kind, &column.type_name)
-        });
-        let is_insert = self
-            .tabs
-            .get(self.active_tab)
-            .and_then(|tab| match tab {
-                WorkspaceTab::Relation(tab) => tab
-                    .edit
-                    .as_ref()
-                    .and_then(|edit| edit.rows.get(row))
-                    .map(|row| {
-                        matches!(
-                            row.state,
-                            crate::model::relation_edit::EditableRowState::InsertDraft
-                        )
-                    }),
-                _ => None,
-            })
-            .unwrap_or(false);
+        let Some(WorkspaceTab::Relation(tab)) = self.tabs.get(self.active_tab) else {
+            return Vec::new();
+        };
+        let row = tab.grid.selected_row;
+        let column = tab.grid.selected_column;
+        let Some(record) = tab.edit.as_ref().and_then(|edit| edit.rows.get(row)) else {
+            return Vec::new();
+        };
+        let Some(value) = record.current.get(column) else {
+            return Vec::new();
+        };
+        let meta = self
+            .relation_result()
+            .and_then(|result| result.columns.get(column));
+        let is_insert = matches!(record.state, EditableRowState::InsertDraft);
         if !is_insert
             && self
                 .relation_capabilities()
@@ -106,21 +146,8 @@ impl App {
             );
             return Vec::new();
         }
-        let Some(WorkspaceTab::Relation(tab)) = self.tabs.get_mut(self.active_tab) else {
-            return Vec::new();
-        };
-        if tab.view != RelationView::Data {
-            return Vec::new();
-        }
-        let Some(value) = tab
-            .edit
-            .as_ref()
-            .and_then(|edit| edit.rows.get(row))
-            .and_then(|r| r.current.get(column))
-        else {
-            return Vec::new();
-        };
-        if is_geometry_column || matches!(value, crate::db::value::CellValue::MySqlGeometry { .. })
+        if meta.is_some_and(|column| column.type_name.eq_ignore_ascii_case("GEOMETRY"))
+            || matches!(value, CellValue::MySqlGeometry { .. })
         {
             self.notify_warning(
                 "Relation edit",
@@ -128,27 +155,28 @@ impl App {
             );
             return Vec::new();
         }
-        let is_unprovided = tab
-            .edit
-            .as_ref()
-            .and_then(|edit| edit.rows.get(row))
-            .is_some_and(|row| {
-                matches!(
-                    row.state,
-                    crate::model::relation_edit::EditableRowState::InsertDraft
-                ) && !row.supplied_columns.contains(&column)
+        if matches!(value, CellValue::Unsupported { .. }) {
+            self.notify_warning("Relation edit", "This cell type is not editable");
+            return Vec::new();
+        }
+        if clear_to_null {
+            self.apply_relation_cell(row, column, Ok(Some(CellValue::Null)));
+            return Vec::new();
+        }
+        let description = self
+            .relation_profile(tab)
+            .zip(meta)
+            .and_then(|(profile, column)| {
+                crate::model::cell_editor::classify_column_type(profile.kind, &column.type_name)
             });
-        let input = if is_unprovided {
-            description.map_or_else(
-                crate::model::cell_editor::CellEditorBuffer::unprovided,
-                |description| {
-                    crate::model::cell_editor::CellEditorBuffer::typed_unprovided(description.kind)
-                },
-            )
+        let input = if is_insert && !record.supplied_columns.contains(&column) {
+            description.map_or_else(CellEditorBuffer::unprovided, |description| {
+                CellEditorBuffer::typed_unprovided(description.kind)
+            })
         } else {
-            crate::model::cell_editor::CellEditorBuffer::from_value(value, description)
+            CellEditorBuffer::from_value(value, description)
         };
-        if let Some(edit) = tab.edit.as_mut() {
+        if let Some(edit) = self.relation_session_mut() {
             edit.mode = RelationGridMode::EditCell(Box::new(CellEditorState {
                 row,
                 column,
@@ -649,11 +677,12 @@ impl App {
         if let Some(edit) = self.relation_session_mut() {
             match &mut edit.mode {
                 RelationGridMode::EditCell(state) => {
-                    state
+                    if state
                         .input
-                        .apply_text_edit(crate::model::text_input::TextInputEdit::Insert(
-                            character,
-                        ));
+                        .apply_text_edit(crate::model::text_input::TextInputEdit::Insert(character))
+                    {
+                        state.error = None;
+                    }
                 }
                 RelationGridMode::EditDocument(state) => match state.view {
                     // One keystroke belongs to one surface: the EJSON text or
@@ -820,7 +849,9 @@ impl App {
         if let Some(edit_session) = self.relation_session_mut() {
             match &mut edit_session.mode {
                 RelationGridMode::EditCell(state) => {
-                    state.input.apply_text_edit(edit);
+                    if state.input.apply_text_edit(edit) {
+                        state.error = None;
+                    }
                 }
                 RelationGridMode::EditDocument(state) => match state.view {
                     DocumentEditorView::Ejson => {
@@ -899,6 +930,7 @@ impl App {
             && let RelationGridMode::EditCell(state) = &mut edit.mode
         {
             operation(&mut state.input);
+            state.error = None;
         }
     }
 
@@ -953,73 +985,138 @@ impl App {
         }) {
             return self.mongo_relation_document_save();
         }
-        let Some((state, old, type_name)) =
-            self.tabs.get(self.active_tab).and_then(|tab| match tab {
-                WorkspaceTab::Relation(tab) => {
-                    let edit = tab.edit.as_ref()?;
-                    let RelationGridMode::EditCell(state) = edit.mode.clone() else {
-                        return None;
-                    };
-                    let row = edit.rows.get(state.row)?;
-                    let old = row.current.get(state.column)?.clone();
-                    let type_name = self
-                        .relation_result()?
-                        .columns
-                        .get(state.column)?
-                        .type_name
-                        .clone();
-                    Some((state, old, type_name))
-                }
-                _ => None,
-            })
+        let Some(WorkspaceTab::Relation(tab)) = self.tabs.get(self.active_tab) else {
+            return Vec::new();
+        };
+        let Some(RelationGridMode::EditCell(state)) = tab.edit.as_ref().map(|edit| &edit.mode)
         else {
             return Vec::new();
         };
-        let value = match state.input.presence() {
-            crate::model::cell_editor::CellEditorPresence::Unprovided => {
-                if let Some(edit) = self.relation_session_mut() {
-                    let is_insert = edit.rows.get(state.row).is_some_and(|row| {
-                        matches!(
-                            row.state,
-                            crate::model::relation_edit::EditableRowState::InsertDraft
-                        )
-                    });
-                    if is_insert {
-                        edit.restore_unprovided(state.row, state.column);
-                        edit.mode = RelationGridMode::Browse;
-                    }
-                }
-                return Vec::new();
-            }
-            crate::model::cell_editor::CellEditorPresence::Null => state
-                .input
-                .value_for_presence()
-                .and_then(|value| value.ok_or_else(|| "null value was not provided".into())),
-            crate::model::cell_editor::CellEditorPresence::Value => {
-                state.input.typed_value().unwrap_or_else(|| {
-                    parse_relation_value(state.input.value().unwrap_or(""), &old, &type_name)
-                })
-            }
+        let Some(current) = tab
+            .edit
+            .as_ref()
+            .and_then(|edit| edit.rows.get(state.row))
+            .and_then(|row| row.current.get(state.column))
+        else {
+            return Vec::new();
         };
-        let value = match value {
-            Ok(value) => value,
+        let Some(column) = self
+            .relation_result()
+            .and_then(|result| result.columns.get(state.column))
+        else {
+            return Vec::new();
+        };
+        let input = &state.input;
+        let value = if let Some(empty) = self.relation_empty_value(tab, state) {
+            empty.map(Some).map_err(str::to_owned)
+        } else if input.presence == CellEditorPresence::Value
+            && matches!(
+                input.content,
+                crate::model::cell_editor::CellEditorContent::Text(_)
+            )
+        {
+            let text = input.value().unwrap_or_default();
+            parse_relation_value(text, current, &column.type_name).map(Some)
+        } else {
+            input.value_for_presence()
+        };
+        self.apply_relation_cell(state.row, state.column, value);
+        Vec::new()
+    }
+
+    fn relation_column_metadata<'a>(
+        &'a self,
+        tab: &'a RelationTab,
+        column: usize,
+    ) -> Option<&'a ColumnMetadata> {
+        let name = &self.relation_result()?.columns.get(column)?.name;
+        match &self.relation_column_entry(tab, name)?.metadata {
+            CatalogMetadata::Column(metadata) => Some(metadata),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn relation_empty_value(
+        &self,
+        tab: &RelationTab,
+        state: &CellEditorState,
+    ) -> Option<Result<CellValue, &'static str>> {
+        if state.input.presence != CellEditorPresence::Value || state.input.value() != Some("") {
+            return None;
+        }
+        let current = tab
+            .edit
+            .as_ref()?
+            .rows
+            .get(state.row)?
+            .current
+            .get(state.column)?;
+        let column = self.relation_result()?.columns.get(state.column)?;
+        let metadata = self.relation_column_metadata(tab, state.column);
+        let type_name = metadata
+            .map(|meta| meta.native_type.as_str())
+            .filter(|name| !name.trim().is_empty())
+            .unwrap_or(&column.type_name);
+        let value = state.input.empty_value(type_name, current);
+        Some(match (value, metadata) {
+            (CellValue::Null, None) => {
+                Err("Nullability unknown. Use Alt-N to set NULL explicitly.")
+            }
+            (CellValue::Null, Some(meta)) if !meta.nullable => Err(NOT_NULL_ERROR),
+            (value, _) => Ok(value),
+        })
+    }
+
+    fn apply_relation_cell(
+        &mut self,
+        row: usize,
+        column: usize,
+        value: Result<Option<CellValue>, String>,
+    ) {
+        let Some(WorkspaceTab::Relation(tab)) = self.tabs.get(self.active_tab) else {
+            return;
+        };
+        let value = if matches!(value, Ok(Some(CellValue::Null)))
+            && self
+                .relation_column_metadata(tab, column)
+                .is_some_and(|meta| !meta.nullable)
+        {
+            Err(NOT_NULL_ERROR.into())
+        } else {
+            value
+        };
+        let Some(edit) = self.relation_session_mut() else {
+            return;
+        };
+        let Some(record) = edit.rows.get(row) else {
+            return;
+        };
+        match value {
             Err(message) => {
-                if let Some(WorkspaceTab::Relation(tab)) = self.tabs.get_mut(self.active_tab) {
-                    if let Some(RelationGridMode::EditCell(state)) =
-                        tab.edit.as_mut().map(|edit| &mut edit.mode)
-                    {
-                        state.error = Some(message);
-                    }
+                if let RelationGridMode::EditCell(state) = &mut edit.mode {
+                    state.error = Some(message);
+                } else {
+                    self.notify_warning("Relation edit", message);
                 }
-                return Vec::new();
+                return;
             }
-        };
-        if let Some(edit) = self.relation_session_mut() {
-            if edit.update_cell(state.row, state.column, value) {
-                edit.mode = RelationGridMode::Browse;
+            Ok(None) => {
+                if !matches!(record.state, EditableRowState::InsertDraft) {
+                    return;
+                }
+                edit.restore_unprovided(row, column);
+            }
+            Ok(Some(value)) => {
+                let unprovided = matches!(record.state, EditableRowState::InsertDraft)
+                    && !record.supplied_columns.contains(&column);
+                if (unprovided || record.current.get(column) != Some(&value))
+                    && !edit.update_cell(row, column, value)
+                {
+                    return;
+                }
             }
         }
-        Vec::new()
+        edit.mode = RelationGridMode::Browse;
     }
 
     fn relation_write_session(&self) -> Option<(ConnectionIdentity, ExecutionTarget)> {
@@ -1969,7 +2066,7 @@ impl App {
         tab.grid.selected_column = 0;
         // Drop the tab/edit borrow before reopening through the canonical cell path.
         let _ = tab;
-        self.relation_edit_cell()
+        self.relation_edit_cell(false)
     }
     pub(super) fn relation_undo(&mut self) -> Vec<Command> {
         if self.active_mongo_relation_delete_pending() {

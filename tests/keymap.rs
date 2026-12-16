@@ -1238,6 +1238,96 @@ fn paste_ignores_relation_query_focus_outside_results_and_busy_grid() {
 }
 
 #[test]
+fn relation_backspace_clears_only_while_browsing_an_editable_cell() {
+    use lazydb::{db::value::CellValue, model::relation_edit::RelationEditSession};
+
+    let mut keymap = Keymap::default();
+    let mut app = App::new(Vec::new());
+    app.focus = Focus::Results;
+    let backspace = key(KeyCode::Backspace);
+    assert_eq!(keymap.map(backspace, &app), None);
+
+    app.tabs = vec![WorkspaceTab::Relation(RelationTab::new("items"))];
+    assert_eq!(keymap.map(backspace, &app), None);
+    let WorkspaceTab::Relation(tab) = &mut app.tabs[0] else {
+        unreachable!()
+    };
+    tab.edit = Some(RelationEditSession::from_rows(vec![vec![CellValue::Text(
+        "item".into(),
+    )]]));
+    assert_eq!(keymap.map(backspace, &app), Some(Action::RelationClearCell));
+    for event in [
+        ctrl('h'),
+        control(KeyCode::Backspace),
+        KeyEvent::new(KeyCode::Backspace, KeyModifiers::ALT),
+        KeyEvent::new(KeyCode::Backspace, KeyModifiers::SHIFT),
+    ] {
+        assert_eq!(keymap.map(event, &app), None, "{event:?}");
+    }
+
+    app.update(Action::RelationVisualLine);
+    assert_eq!(keymap.map(backspace, &app), None);
+    app.update(Action::RelationEditCancel);
+    app.update(Action::RelationEditCell);
+    for event in [backspace, ctrl('h')] {
+        assert_eq!(keymap.map(event, &app), Some(Action::RelationEditBackspace));
+    }
+    app.update(Action::RelationEditCancel);
+    app.update(Action::FocusDataQueryInput(DataQueryInput::Where));
+    assert_eq!(
+        keymap.map(backspace, &app),
+        Some(Action::DataQueryBackspace)
+    );
+}
+
+#[test]
+fn relation_backspace_help_only_offers_null_for_writable_sql_relations() {
+    use lazydb::{
+        db::value::CellValue, help::HelpShortcutId, model::relation_edit::RelationEditSession,
+    };
+
+    for (url, read_only, available) in [
+        (":memory:", false, true),
+        (":memory:", true, false),
+        ("mongodb://localhost/app", false, false),
+    ] {
+        let mut profile = import_connection_url(url, None).unwrap().profile;
+        profile.read_only = read_only;
+        let mut relation = RelationTab::new("items");
+        relation.descriptor.key.profile_id = profile.id;
+        relation.edit = Some(RelationEditSession::from_rows(vec![vec![
+            CellValue::Integer(1),
+        ]]));
+        let mut app = App::new(vec![profile]);
+        app.tabs = vec![WorkspaceTab::Relation(relation)];
+        app.focus = Focus::Results;
+        assert_eq!(
+            Keymap::default().map(key(KeyCode::Backspace), &app),
+            available.then_some(Action::RelationClearCell)
+        );
+        app.update(Action::ShowHelp);
+        app.update(Action::HelpPaste("Backspace SQL NULL".into()));
+        assert_eq!(
+            app.help_selected_id(),
+            available.then_some(HelpShortcutId::RelationClearCell)
+        );
+        if available {
+            app.update(Action::ExecuteHelpShortcut(
+                HelpShortcutId::RelationClearCell,
+            ));
+            assert!(app.overlay.is_none());
+            let WorkspaceTab::Relation(tab) = &app.tabs[0] else {
+                unreachable!()
+            };
+            assert_eq!(
+                tab.edit.as_ref().unwrap().rows[0].current[0],
+                CellValue::Null
+            );
+        }
+    }
+}
+
+#[test]
 fn busy_relation_keys_do_not_fall_through_to_query_inputs() {
     let mut app = App::new(Vec::new());
     let mut relation = RelationTab::new("items");
@@ -1252,6 +1342,7 @@ fn busy_relation_keys_do_not_fall_through_to_query_inputs() {
         control(KeyCode::Char('s')),
         key(KeyCode::Char('s')),
         key(KeyCode::Char('/')),
+        key(KeyCode::Backspace),
     ] {
         assert_eq!(keymap.map(event, &app), None, "busy key: {event:?}");
     }

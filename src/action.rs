@@ -912,6 +912,7 @@ pub enum Action {
         last_visible: usize,
     },
     RelationEditCell,
+    RelationClearCell,
     RelationEditBooleanMove(isize),
     RelationEditBooleanToggle,
     RelationEditBooleanSet(bool),

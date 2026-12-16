@@ -2608,6 +2608,7 @@ impl App {
             Id::RelationResetWidth => vec![Action::GridResetColumnWidth],
             Id::RelationRefresh => vec![Action::RefreshActiveRelation],
             Id::RelationEditCell => vec![Action::RelationEditCell],
+            Id::RelationClearCell => vec![Action::RelationClearCell],
             Id::RelationDeleteRow => vec![Action::RelationDeleteCurrent],
             Id::RelationInsertRow => vec![Action::RelationInsertRow],
             Id::RelationUndo => vec![Action::RelationUndo],
@@ -3811,6 +3812,7 @@ impl App {
                         | Action::CancelDataQueryInput
                         | Action::CycleDataColumnSort(_)
                         | Action::RelationEditCell
+                        | Action::RelationClearCell
                         | Action::RelationEditBooleanMove(_)
                         | Action::RelationEditBooleanToggle
                         | Action::RelationEditBooleanSet(_)
@@ -17842,7 +17844,8 @@ impl App {
                 self.active_console_mut().result_view = view;
                 Vec::new()
             }
-            Action::RelationEditCell => self.relation_edit_cell(),
+            Action::RelationEditCell => self.relation_edit_cell(false),
+            Action::RelationClearCell => self.relation_edit_cell(true),
             Action::RelationEditBooleanMove(direction) => {
                 self.relation_edit_boolean(|input| input.move_boolean(direction));
                 Vec::new()
@@ -24230,7 +24233,14 @@ fn parse_relation_value(
     type_name: &str,
 ) -> Result<crate::db::value::CellValue, String> {
     use crate::db::value::CellValue;
-    if !matches!(old, CellValue::Text(_)) && value.eq_ignore_ascii_case("null") {
+    let type_name = type_name.trim().to_ascii_lowercase();
+    if value.eq_ignore_ascii_case("null")
+        && match old {
+            CellValue::Text(_) => false,
+            CellValue::Null => crate::model::cell_editor::is_non_text_scalar(&type_name),
+            _ => true,
+        }
+    {
         return Ok(CellValue::Null);
     }
     match old {
@@ -24266,17 +24276,17 @@ fn parse_relation_value(
             .parse()
             .map(CellValue::Timestamp)
             .map_err(|_| "invalid timestamp; expected an RFC 3339 timestamp".into()),
-        _ if type_name.to_ascii_lowercase().contains("bool") => value
+        _ if type_name.contains("bool") => value
             .parse()
             .map(CellValue::Boolean)
             .map_err(|_| "invalid boolean".into()),
-        _ if type_name.to_ascii_lowercase().contains("int") => value
+        _ if type_name.contains("int") => value
             .parse()
             .map(CellValue::Integer)
             .map_err(|_| "invalid integer".into()),
         _ if ["real", "float", "double", "numeric", "decimal"]
             .iter()
-            .any(|kind| type_name.to_ascii_lowercase().contains(kind)) =>
+            .any(|kind| type_name.contains(kind)) =>
         {
             value
                 .parse()
@@ -26619,6 +26629,39 @@ mod tests {
         app.active_tab = app.tabs.len() - 1;
 
         (app, relation_id)
+    }
+
+    #[test]
+    fn relation_clear_stages_sql_null_for_only_the_selected_cell() {
+        let (mut app, relation_id) = relation_with_three_deleted_rows();
+        app.focus = Focus::Results;
+        let WorkspaceTab::Relation(tab) = &mut app.tabs[app.active_tab] else {
+            unreachable!()
+        };
+        assert!(tab.edit.as_mut().unwrap().undo());
+        tab.grid.selected_column = 1;
+        assert!(app.update(Action::RelationClearCell).is_empty());
+        let commands = app.update(Action::RelationCommit);
+        let [Command::LoadRelationDdl(request)] = commands.as_slice() else {
+            panic!("expected metadata request, got {commands:?}")
+        };
+        let commands = app.update(Action::RelationSucceeded {
+            request: request.clone(),
+            snapshot: Box::new(RelationSnapshot::Ddl(Box::new(test_relation_ddl(
+                request.clone(),
+                relation_id,
+            )))),
+        });
+        let [Command::RelationMutation { request }] = commands.as_slice() else {
+            panic!("expected a single mutation, got {commands:?}")
+        };
+        let RelationMutation::UpdateCell(change) = &request.operation else {
+            panic!("expected a cell update")
+        };
+        assert_eq!(change.row.values, vec![CellValue::Integer(1)]);
+        assert_eq!(change.column, 1);
+        assert_eq!(change.original, CellValue::Text("row-1".into()));
+        assert_eq!(change.value, crate::db::mutation::InputValue::Null);
     }
 
     #[test]
