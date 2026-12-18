@@ -305,12 +305,18 @@ built-in theme without reading or watching the file. A valid replacement is
 applied without restarting the TUI; polling means it is not necessarily
 visible immediately.
 
-The standalone `lazydb.nvim` plugin follows this protocol by default. With
-`theme.follow = true`, it probes `lazydb capabilities --json`, publishes a
-private owner-only snapshot atomically, and passes `--theme-file` to LazyDB.
-`theme.follow = false` skips the probe. `:LazyDBRefreshTheme` and
-`require("lazydb").refresh_theme()` publish current Neovim highlights
-immediately; ColorScheme and background changes are coalesced automatically.
+The `lazydb.nvim` plugin follows Neovim colors by default. To use the same
+built-in theme as a direct terminal launch, set `theme = { follow = false }`
+in the [plugin options](sql-language-server.md#neovim-integration). This skips
+the theme probe and omits `--theme-file`. Leave `color` unset to use LazyDB's
+configured color mode. After reloading the plugin configuration, run
+`:LazyDBRestart` in each tab with an existing session to apply the change.
+
+With `theme.follow = true`, the plugin probes `lazydb capabilities --json`,
+publishes a private owner-only snapshot atomically, and passes `--theme-file`
+to LazyDB. `:LazyDBRefreshTheme` and `require("lazydb").refresh_theme()`
+immediately publish a new snapshot for sessions that follow Neovim. The plugin
+coalesces `ColorScheme` and `background` changes automatically.
 Probe, permission, publication, and unsupported-CLI failures fall back to the
 built-in theme and leave the session running. The result remains limited by
 Neovim highlight groups and terminal color support.

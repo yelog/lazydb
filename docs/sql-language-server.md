@@ -16,6 +16,7 @@ return {
     cmd = { "LazyDB", "LazyDBToggle", "LazyDBHide", "LazyDBStop", "LazyDBRestart" },
     opts = {
       executable = "lazydb",
+      theme = { follow = true },
       window = { width = 0.92, height = 0.90, border = "rounded" },
     },
   },
@@ -24,8 +25,8 @@ return {
 
 Use `:checkhealth lazydb` to verify the executable and CLI API. The plugin
 repository maintains native package installation instructions and the complete
-command reference. See [external themes](configuration.md#external-theme-file)
-for following Neovim colors.
+command reference. Set `theme.follow` to `false` to use
+[LazyDB's built-in terminal theme](configuration.md#external-theme-file).
 
 ## Start the Language Server
 
