@@ -89,6 +89,8 @@ const SUPPORTED_COMMANDS: &[&str] = &[
     "results-page-size",
     "results-open-record",
     "results-copy-cell",
+    "results-json-cell",
+    "results-json-row",
     "results-copy-row",
     "results-copy-row-headers",
     "results-toggle-view",
@@ -210,6 +212,8 @@ pub struct UiConfig {
     pub motion: MotionMode,
     #[serde(default)]
     pub help_panel: HelpPanelView,
+    #[serde(default)]
+    pub record_view: RecordViewMode,
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq)]
@@ -225,6 +229,30 @@ impl HelpPanelView {
         match self {
             Self::Help => "help",
             Self::Omni => "omni",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq)]
+#[serde(rename_all = "lowercase")]
+pub enum RecordViewMode {
+    #[default]
+    Fields,
+    Json,
+}
+
+impl RecordViewMode {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Fields => "fields",
+            Self::Json => "json",
+        }
+    }
+
+    pub const fn toggled(self) -> Self {
+        match self {
+            Self::Fields => Self::Json,
+            Self::Json => Self::Fields,
         }
     }
 }
@@ -892,7 +920,7 @@ mod tests {
 
     use super::{
         AppConfig, ClipboardBackend, ConfigError, ConnectionAccessDefault, DEFAULT_CONFIG_TOML,
-        ExplorerConfig, HelpPanelView, SshConfig,
+        ExplorerConfig, HelpPanelView, RecordViewMode, SshConfig,
     };
     use crate::{cli::MotionMode, ui::icons::IconMode};
 
@@ -947,6 +975,7 @@ mod tests {
 
         assert_eq!(config.ui.icons, IconMode::NerdFont);
         assert_eq!(config.ui.help_panel, HelpPanelView::Help);
+        assert_eq!(config.ui.record_view, RecordViewMode::Fields);
         assert_eq!(config.keybindings.sequence_timeout_ms, 750);
         assert_eq!(
             config.connections.default_access,
@@ -977,6 +1006,27 @@ mod tests {
             AppConfig::from_toml(&omni).unwrap().ui.help_panel,
             HelpPanelView::Omni
         );
+    }
+
+    #[test]
+    fn record_view_setting_defaults_for_legacy_config_and_accepts_json() {
+        let legacy = DEFAULT_CONFIG_TOML.replace("record_view = \"fields\"\n", "");
+        assert_eq!(
+            AppConfig::from_toml(&legacy).unwrap().ui.record_view,
+            RecordViewMode::Fields
+        );
+        let json =
+            DEFAULT_CONFIG_TOML.replace("record_view = \"fields\"", "record_view = \"json\"");
+        assert_eq!(
+            AppConfig::from_toml(&json).unwrap().ui.record_view,
+            RecordViewMode::Json
+        );
+        let invalid =
+            DEFAULT_CONFIG_TOML.replace("record_view = \"fields\"", "record_view = \"table\"");
+        assert!(matches!(
+            AppConfig::from_toml(&invalid),
+            Err(ConfigError::Decode(_))
+        ));
     }
 
     #[test]
@@ -1417,6 +1467,14 @@ mod tests {
         assert!(bindings.matches(
             "results-move-right",
             KeyEvent::new(KeyCode::Char('l'), KeyModifiers::NONE)
+        ));
+        assert!(bindings.matches(
+            "results-json-cell",
+            KeyEvent::new(KeyCode::Char('f'), KeyModifiers::NONE)
+        ));
+        assert!(bindings.matches(
+            "results-json-row",
+            KeyEvent::new(KeyCode::Char('J'), KeyModifiers::NONE)
         ));
         assert!(bindings.matches_sequence(
             "open-dashboard",

@@ -1,5 +1,7 @@
 use uuid::Uuid;
 
+use super::editor_language::EditorLanguage;
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct TextDetailRequest {
     pub title: String,
@@ -8,6 +10,7 @@ pub struct TextDetailRequest {
     pub display_text: String,
     pub copy_text: String,
     pub return_overlay: Option<Box<super::workspace::Overlay>>,
+    pub language: EditorLanguage,
 }
 
 impl TextDetailRequest {
@@ -26,7 +29,13 @@ impl TextDetailRequest {
             display_text: display_text.into(),
             copy_text: copy_text.into(),
             return_overlay,
+            language: EditorLanguage::Plain,
         }
+    }
+
+    pub fn with_language(mut self, language: EditorLanguage) -> Self {
+        self.language = language;
+        self
     }
 }
 
@@ -39,11 +48,13 @@ pub struct TextDetailState {
     pub revision: u64,
     pub copy_text: String,
     pub return_overlay: Option<Box<super::workspace::Overlay>>,
+    pub language: EditorLanguage,
 }
 
 #[cfg(test)]
 mod tests {
     use super::TextDetailRequest;
+    use crate::model::editor_language::EditorLanguage;
     use uuid::Uuid;
 
     #[test]
@@ -51,5 +62,13 @@ mod tests {
         let request = TextDetailRequest::new("x", Uuid::nil(), 4, "safe", "full", None);
         assert_eq!(request.display_text, "safe");
         assert_eq!(request.copy_text, "full");
+        assert_eq!(request.language, EditorLanguage::Plain);
+    }
+
+    #[test]
+    fn request_preserves_requested_view_language() {
+        let request = TextDetailRequest::new("x", Uuid::nil(), 4, "{}", "{}", None)
+            .with_language(EditorLanguage::Json);
+        assert_eq!(request.language, EditorLanguage::Json);
     }
 }

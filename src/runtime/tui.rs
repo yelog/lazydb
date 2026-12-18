@@ -213,6 +213,7 @@ pub async fn run_tui(cli: Cli) -> Result<RunOutcome> {
     }
     app.set_dashboard_refresh_interval_millis(settings.dashboard_refresh_interval_millis());
     app.set_help_panel_view(settings.ui.help_panel);
+    app.set_record_view_mode(settings.ui.record_view);
     app.set_key_bindings(settings.keybindings.key_bindings()?);
     app.reveal_startup_profile(startup.selected);
     app.focus = crate::model::workspace::Focus::Explorer;

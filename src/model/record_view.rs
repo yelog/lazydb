@@ -1,8 +1,22 @@
+use uuid::Uuid;
+
+use crate::config::RecordViewMode;
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RecordJsonPreview {
+    pub session_id: Uuid,
+    pub fingerprint: u64,
+    pub formatted: bool,
+    pub copy_text: String,
+}
+
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct RecordViewState {
     pub selected_field: usize,
     pub field_offset: usize,
     pub visible_fields: usize,
+    pub mode: RecordViewMode,
+    pub json: Option<RecordJsonPreview>,
 }
 
 impl RecordViewState {

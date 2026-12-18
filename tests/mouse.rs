@@ -207,6 +207,405 @@ fn text_detail_drag_and_footer_buttons_use_the_rendered_coordinates() {
     assert!(app.overlay.is_none());
 }
 
+fn record_view_mouse_app(mode: lazydb::config::RecordViewMode, large: bool) -> App {
+    let mut app = App::new(Vec::new());
+    app.update(Action::NewConsole);
+    let (columns, rows) = if large {
+        let columns = (0..26)
+            .map(|index| ColumnMeta {
+                name: format!("field_{index:02}"),
+                type_name: "TEXT".into(),
+            })
+            .collect::<Vec<_>>();
+        let row = (0..26)
+            .map(|index| {
+                if index == 0 {
+                    CellValue::Text("x".repeat(160))
+                } else {
+                    CellValue::Text(format!("value-{index:02}"))
+                }
+            })
+            .collect::<Vec<_>>();
+        (columns, vec![row])
+    } else {
+        (
+            vec![
+                ColumnMeta {
+                    name: "id".into(),
+                    type_name: "INTEGER".into(),
+                },
+                ColumnMeta {
+                    name: "name".into(),
+                    type_name: "TEXT".into(),
+                },
+                ColumnMeta {
+                    name: "active".into(),
+                    type_name: "BOOLEAN".into(),
+                },
+            ],
+            vec![vec![
+                CellValue::Integer(42),
+                CellValue::Text("Ada".into()),
+                CellValue::Boolean(true),
+            ]],
+        )
+    };
+    app.active_console_mut().outcome = Some(QueryOutcome {
+        result_sets: vec![ResultSet {
+            columns,
+            rows,
+            affected_rows: 0,
+        }],
+        stats: QueryStats::new(Duration::ZERO, Duration::ZERO, 1),
+    });
+    app.focus = Focus::Results;
+    app.set_record_view_mode(mode);
+    app.update(Action::OpenRecordView);
+    app
+}
+
+#[test]
+fn record_view_fields_mouse_buttons_and_toggle_work_without_click_through() {
+    let mut app = record_view_mouse_app(lazydb::config::RecordViewMode::Fields, false);
+    let mut ui = UiState::new();
+    let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
+    terminal
+        .draw(|frame| ui::render_with_state(frame, &app, &mut ui))
+        .unwrap();
+    let toggle = ui
+        .hit_regions
+        .iter()
+        .find(|region| region.target == HitTarget::RecordViewToggleMode)
+        .expect("Record View toggle hit region")
+        .clone();
+    let label = (toggle.area.x..toggle.area.right())
+        .map(|x| terminal.backend().buffer()[(x, toggle.area.y)].symbol())
+        .collect::<String>();
+    assert_eq!(label.trim(), "Tab -> JSON");
+
+    assert_eq!(
+        click_action(&ui, &app, &HitTarget::RecordViewCopyCell),
+        Action::CopyRecordViewCell
+    );
+    assert_eq!(
+        click_action(&ui, &app, &HitTarget::RecordViewCopyRow),
+        Action::CopyRecordViewRow {
+            include_headers: false
+        }
+    );
+    assert_eq!(
+        click_action(&ui, &app, &HitTarget::RecordViewViewValue),
+        Action::ViewRecordViewValue
+    );
+    assert_eq!(
+        click_action(&ui, &app, &HitTarget::RecordViewToggleMode),
+        Action::ToggleRecordViewMode
+    );
+    let copied = app.update(click_action(&ui, &app, &HitTarget::RecordViewCopyCell));
+    assert!(
+        matches!(copied.as_slice(), [Command::WriteClipboard(payload)] if payload.text == "42")
+    );
+
+    let body = Rect::new(20, toggle.area.y + 5, 10, 2);
+    ui.hit_regions.push(HitRegion {
+        area: body,
+        target: HitTarget::Focus(Focus::Results),
+    });
+    assert_eq!(
+        map_mouse(
+            mouse(MouseEventKind::Down(MouseButton::Left), body.x, body.y),
+            &ui,
+            &app
+        ),
+        None,
+        "Record View must not pass clicks through to the grid"
+    );
+}
+
+#[test]
+fn record_view_json_mouse_controls_selection_scroll_and_scrollbars() {
+    use lazydb::config::RecordViewMode;
+
+    let mut app = record_view_mouse_app(RecordViewMode::Json, true);
+    let session_id = match app.overlay.as_ref() {
+        Some(Overlay::RecordView(view)) => view.json.as_ref().unwrap().session_id,
+        _ => panic!("Record View JSON did not open"),
+    };
+    let mut ui = UiState::new();
+    let mut terminal = Terminal::new(TestBackend::new(100, 24)).unwrap();
+    terminal
+        .draw(|frame| ui::render_with_state(frame, &app, &mut ui))
+        .unwrap();
+    let toggle = ui
+        .hit_regions
+        .iter()
+        .find(|region| region.target == HitTarget::RecordViewToggleMode)
+        .expect("Record View toggle hit region")
+        .clone();
+    let label = (toggle.area.x..toggle.area.right())
+        .map(|x| terminal.backend().buffer()[(x, toggle.area.y)].symbol())
+        .collect::<String>();
+    assert_eq!(label.trim(), "Tab -> Fields");
+
+    assert_eq!(
+        click_action(&ui, &app, &HitTarget::RecordViewToggleMode),
+        Action::ToggleRecordViewMode
+    );
+    assert_eq!(
+        click_action(&ui, &app, &HitTarget::RecordViewCopyAll),
+        Action::CopyRecordViewAll { session_id }
+    );
+    assert_eq!(
+        click_action(&ui, &app, &HitTarget::RecordViewClose),
+        Action::CloseRecordView
+    );
+    let copied = app.update(click_action(&ui, &app, &HitTarget::RecordViewCopyAll));
+    assert!(matches!(
+        copied.as_slice(),
+        [Command::WriteClipboard(payload)]
+            if payload.text == app.editor_text(session_id).unwrap()
+    ));
+
+    let start = ui.cursor.expect("JSON viewer cursor").position;
+    let down = map_mouse(
+        mouse(MouseEventKind::Down(MouseButton::Left), start.x, start.y),
+        &ui,
+        &app,
+    )
+    .expect("mouse down inside JSON text");
+    assert!(matches!(
+        down,
+        Action::SetEditorMouseCursor { session_id: id, .. } if id == session_id
+    ));
+    app.update(down);
+    assert_eq!(
+        map_mouse(
+            mouse(
+                MouseEventKind::Drag(MouseButton::Left),
+                start.x + 3,
+                start.y
+            ),
+            &ui,
+            &app
+        ),
+        None
+    );
+    let up = map_mouse(
+        mouse(MouseEventKind::Up(MouseButton::Left), start.x + 3, start.y),
+        &ui,
+        &app,
+    )
+    .expect("mouse up after JSON selection");
+    assert!(matches!(
+        up,
+        Action::CompleteMouseTextSelection {
+            source: TextGestureSource::RecordView,
+            session_id: id,
+            ..
+        } if id == session_id
+    ));
+    let selected = app.update(up);
+    assert!(matches!(
+        selected.as_slice(),
+        [Command::WriteClipboard(payload)]
+            if !payload.text.is_empty()
+                && payload.description.contains("Record JSON selection")
+    ));
+
+    for (kind, expected) in [
+        (
+            MouseEventKind::ScrollDown,
+            Action::ReadOnlyEditorScroll {
+                session_id,
+                rows: 3,
+                columns: 0,
+            },
+        ),
+        (
+            MouseEventKind::ScrollUp,
+            Action::ReadOnlyEditorScroll {
+                session_id,
+                rows: -3,
+                columns: 0,
+            },
+        ),
+        (
+            MouseEventKind::ScrollLeft,
+            Action::ReadOnlyEditorScroll {
+                session_id,
+                rows: 0,
+                columns: -3,
+            },
+        ),
+        (
+            MouseEventKind::ScrollRight,
+            Action::ReadOnlyEditorScroll {
+                session_id,
+                rows: 0,
+                columns: 3,
+            },
+        ),
+    ] {
+        assert_eq!(
+            map_mouse(mouse(kind, start.x, start.y), &ui, &app),
+            Some(expected)
+        );
+    }
+
+    let vertical_thumb = ui
+        .hit_regions
+        .iter()
+        .find(|region| {
+            matches!(
+                &region.target,
+                HitTarget::EditorScrollbarThumb {
+                    session_id: id,
+                    vertical: true,
+                    ..
+                } if *id == session_id
+            )
+        })
+        .expect("vertical scrollbar thumb")
+        .clone();
+    let thumb_down = map_mouse(
+        mouse(
+            MouseEventKind::Down(MouseButton::Left),
+            vertical_thumb.area.x,
+            vertical_thumb.area.y,
+        ),
+        &ui,
+        &app,
+    )
+    .expect("scrollbar thumb down");
+    assert!(matches!(
+        thumb_down,
+        Action::EditorSetScrollAxis {
+            session_id: id,
+            vertical: true,
+            ..
+        } if id == session_id
+    ));
+    let thumb_drag = map_mouse(
+        mouse(
+            MouseEventKind::Drag(MouseButton::Left),
+            vertical_thumb.area.x,
+            vertical_thumb.area.y + 2,
+        ),
+        &ui,
+        &app,
+    );
+    assert!(matches!(
+        thumb_drag,
+        Some(Action::EditorSetScrollAxis {
+            session_id: id,
+            vertical: true,
+            ..
+        }) if id == session_id
+    ));
+    map_mouse(
+        mouse(
+            MouseEventKind::Up(MouseButton::Left),
+            vertical_thumb.area.x,
+            vertical_thumb.area.y + 2,
+        ),
+        &ui,
+        &app,
+    );
+    ui.mouse_gesture.borrow_mut().take();
+    ui.editor_scrollbar_drag.borrow_mut().take();
+
+    let horizontal_thumb = ui
+        .hit_regions
+        .iter()
+        .find(|region| {
+            matches!(
+                &region.target,
+                HitTarget::EditorScrollbarThumb {
+                    session_id: id,
+                    vertical: false,
+                    ..
+                } if *id == session_id
+            )
+        })
+        .expect("horizontal scrollbar thumb")
+        .clone();
+    let horizontal_down = map_mouse(
+        mouse(
+            MouseEventKind::Down(MouseButton::Left),
+            horizontal_thumb.area.x,
+            horizontal_thumb.area.y,
+        ),
+        &ui,
+        &app,
+    )
+    .expect("horizontal scrollbar thumb down");
+    assert!(matches!(
+        horizontal_down,
+        Action::EditorSetScrollAxis {
+            session_id: id,
+            vertical: false,
+            ..
+        } if id == session_id
+    ));
+    map_mouse(
+        mouse(
+            MouseEventKind::Up(MouseButton::Left),
+            horizontal_thumb.area.x,
+            horizontal_thumb.area.y,
+        ),
+        &ui,
+        &app,
+    );
+    ui.mouse_gesture.borrow_mut().take();
+    ui.editor_scrollbar_drag.borrow_mut().take();
+
+    let page = ui
+        .hit_regions
+        .iter()
+        .find(|region| {
+            region.area.width > 0
+                && region.area.height > 0
+                && matches!(
+                    &region.target,
+                    HitTarget::EditorScrollbarPage {
+                        session_id: id,
+                        ..
+                    } if *id == session_id
+                )
+        })
+        .expect("scrollbar page")
+        .clone();
+    let page_action = map_mouse(
+        mouse(
+            MouseEventKind::Down(MouseButton::Left),
+            page.area.x,
+            page.area.y,
+        ),
+        &ui,
+        &app,
+    )
+    .expect("scrollbar page click");
+    assert!(matches!(
+        page_action,
+        Action::EditorScrollBy { session_id: id, .. } if id == session_id
+    ));
+
+    let blank = Rect::new(20, toggle.area.y + 1, 4, 1);
+    ui.hit_regions.push(HitRegion {
+        area: blank,
+        target: HitTarget::Focus(Focus::Results),
+    });
+    assert_eq!(
+        map_mouse(
+            mouse(MouseEventKind::Down(MouseButton::Left), blank.x, blank.y),
+            &ui,
+            &app
+        ),
+        None,
+        "Record View JSON must not pass clicks through to the grid"
+    );
+}
+
 #[test]
 fn mouse_down_drag_up_routes_profile_input_selection() {
     let app = App::new(Vec::new());

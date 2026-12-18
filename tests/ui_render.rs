@@ -21,7 +21,7 @@ use lazydb::{
         value::CellValue,
     },
     identity::ConnectionIdentity,
-    input::mouse::map_mouse,
+    input::{keymap::Keymap, mouse::map_mouse},
     model::{
         catalog_editor::{
             CatalogEditorOperation, CatalogEditorPage, CatalogEditorState, CatalogMutationOption,
@@ -3092,6 +3092,267 @@ fn record_view_copy_uses_selected_field_instead_of_grid_column() {
 }
 
 #[test]
+fn record_view_creates_json_session_lazily_and_releases_it() {
+    let mut app = fixture();
+    app.focus = Focus::Results;
+    app.update(Action::OpenRecordView);
+    assert!(
+        matches!(
+            app.overlay.as_ref(),
+            Some(Overlay::RecordView(view))
+                if view.mode == lazydb::config::RecordViewMode::Fields && view.json.is_none()
+        ),
+        "Fields mode must not allocate a JSON session"
+    );
+
+    let commands = app.update(Action::ToggleRecordViewMode);
+    assert!(
+        matches!(
+            commands.as_slice(),
+            [lazydb::action::Command::PersistRecordViewMode(
+                lazydb::config::RecordViewMode::Json
+            )]
+        ),
+        "unexpected commands: {commands:?}"
+    );
+    let session_id = match app.overlay.as_ref() {
+        Some(Overlay::RecordView(view)) => {
+            assert_eq!(view.mode, lazydb::config::RecordViewMode::Json);
+            let preview = view.json.as_ref().expect("JSON session after toggle");
+            assert!(preview.formatted);
+            preview.session_id
+        }
+        _ => panic!("Record View did not switch to JSON"),
+    };
+    assert!(app.editor_text(session_id).unwrap().contains("\"id\": 42"));
+    let output = render(&app, 120, 36);
+    assert!(output.contains("RECORD VIEW"), "{output}");
+    assert!(output.contains("Tab -> Fields"), "{output}");
+    assert!(output.contains("READ ONLY  JSON  NORMAL"), "{output}");
+
+    app.update(Action::CloseRecordView);
+    assert!(app.overlay.is_none());
+    assert!(app.editor_text(session_id).is_err());
+}
+
+#[test]
+fn record_view_json_preference_opens_directly_in_json_mode() {
+    let mut app = fixture();
+    app.set_record_view_mode(lazydb::config::RecordViewMode::Json);
+    app.focus = Focus::Results;
+    app.update(Action::OpenRecordView);
+
+    let session_id = match app.overlay.as_ref() {
+        Some(Overlay::RecordView(view)) => {
+            assert_eq!(view.mode, lazydb::config::RecordViewMode::Json);
+            let preview = view.json.as_ref().expect("JSON session opened directly");
+            assert!(preview.formatted);
+            preview.session_id
+        }
+        _ => panic!("Record View did not open"),
+    };
+    assert!(
+        app.editor_text(session_id)
+            .unwrap()
+            .contains("\"name\": \"Ada\"")
+    );
+    let output = render(&app, 120, 36);
+    assert!(output.contains("RECORD VIEW"), "{output}");
+    assert!(output.contains("Tab -> Fields"), "{output}");
+    assert!(output.contains("READ ONLY  JSON  NORMAL"), "{output}");
+
+    app.update(Action::CloseRecordView);
+    assert!(app.editor_text(session_id).is_err());
+}
+
+#[test]
+fn record_view_style_toggle_preserves_json_scroll_and_record_switch_resets_it() {
+    let mut app = fixture();
+    let columns = (0..30)
+        .map(|index| ColumnMeta {
+            name: format!("field_{index:02}"),
+            type_name: "TEXT".into(),
+        })
+        .collect::<Vec<_>>();
+    let rows = (1..=2)
+        .map(|row| {
+            (0..30)
+                .map(|index| CellValue::Text(format!("row-{row}-{index:02}")))
+                .collect::<Vec<_>>()
+        })
+        .collect::<Vec<_>>();
+    app.active_console_mut().outcome = Some(QueryOutcome {
+        result_sets: vec![ResultSet {
+            columns,
+            rows,
+            affected_rows: 0,
+        }],
+        stats: QueryStats::new(Duration::ZERO, Duration::ZERO, 2),
+    });
+    app.set_record_view_mode(lazydb::config::RecordViewMode::Json);
+    app.focus = Focus::Results;
+    app.update(Action::OpenRecordView);
+
+    let first_session = match app.overlay.as_ref() {
+        Some(Overlay::RecordView(view)) => view.json.as_ref().unwrap().session_id,
+        _ => panic!("Record View did not open"),
+    };
+    let mut keymap = Keymap::default();
+    let end = keymap
+        .map(KeyEvent::new(KeyCode::Char('G'), KeyModifiers::NONE), &app)
+        .expect("G moves to the end in the JSON viewer");
+    app.update(end);
+    app.update(Action::EditorSetScrollAxis {
+        session_id: first_session,
+        vertical: true,
+        offset: 16,
+    });
+    let scrolled = render(&app, 100, 24);
+    assert!(scrolled.contains("row-1-29"), "{scrolled}");
+    assert!(!scrolled.contains("row-1-00"), "{scrolled}");
+    let scrolled_status = scrolled
+        .lines()
+        .find(|line| line.contains("READ ONLY  JSON  NORMAL"))
+        .expect("JSON status line")
+        .to_owned();
+
+    app.update(Action::ToggleRecordViewMode);
+    match app.overlay.as_ref() {
+        Some(Overlay::RecordView(view)) => {
+            assert_eq!(view.mode, lazydb::config::RecordViewMode::Fields);
+            assert_eq!(view.json.as_ref().unwrap().session_id, first_session);
+        }
+        _ => panic!("Record View closed"),
+    }
+    app.update(Action::ToggleRecordViewMode);
+    match app.overlay.as_ref() {
+        Some(Overlay::RecordView(view)) => {
+            assert_eq!(view.mode, lazydb::config::RecordViewMode::Json);
+            assert_eq!(view.json.as_ref().unwrap().session_id, first_session);
+        }
+        _ => panic!("Record View closed"),
+    }
+    let restored = render(&app, 100, 24);
+    assert!(restored.contains("row-1-29"), "{restored}");
+    assert!(!restored.contains("row-1-00"), "{restored}");
+    assert_eq!(
+        restored
+            .lines()
+            .find(|line| line.contains("READ ONLY  JSON  NORMAL"))
+            .expect("JSON status line")
+            .trim(),
+        scrolled_status.trim()
+    );
+
+    app.update(Action::RecordViewMoveRow(1));
+    let second_session = match app.overlay.as_ref() {
+        Some(Overlay::RecordView(view)) => {
+            let preview = view.json.as_ref().expect("second record JSON session");
+            assert_ne!(preview.session_id, first_session);
+            assert!(app.editor_text(first_session).is_err());
+            preview.session_id
+        }
+        _ => panic!("Record View closed"),
+    };
+    let second_text = app.editor_text(second_session).unwrap();
+    assert!(second_text.contains("row-2-00"), "{second_text}");
+    assert!(!second_text.contains("row-1-"), "{second_text}");
+    let reset = render(&app, 100, 24);
+    assert!(reset.contains("row-2-00"), "{reset}");
+    assert!(!reset.contains("row-2-29"), "{reset}");
+}
+
+#[test]
+fn grid_json_row_is_temporary_and_fields_json_shortcut_persists_once() {
+    let mut app = fixture();
+    app.focus = Focus::Results;
+    app.active_console_mut().grid.selected_column = 0;
+
+    let commands = app.update(Action::ViewJsonRow);
+    assert!(commands.is_empty());
+    assert_eq!(
+        app.record_view_mode(),
+        lazydb::config::RecordViewMode::Fields
+    );
+    assert!(matches!(
+        app.overlay.as_ref(),
+        Some(Overlay::RecordView(view))
+            if view.mode == lazydb::config::RecordViewMode::Json && view.json.is_some()
+    ));
+    app.update(Action::CloseRecordView);
+
+    app.update(Action::OpenRecordView);
+    assert!(matches!(
+        app.overlay.as_ref(),
+        Some(Overlay::RecordView(view))
+            if view.mode == lazydb::config::RecordViewMode::Fields && view.json.is_none()
+    ));
+    let commands = app.update(Action::ViewJsonRow);
+    assert!(
+        matches!(
+            commands.as_slice(),
+            [lazydb::action::Command::PersistRecordViewMode(
+                lazydb::config::RecordViewMode::Json
+            )]
+        ),
+        "unexpected commands: {commands:?}"
+    );
+    assert_eq!(app.record_view_mode(), lazydb::config::RecordViewMode::Json);
+    assert!(app.update(Action::ViewJsonRow).is_empty());
+
+    app.update(Action::CloseRecordView);
+    app.set_record_view_mode(lazydb::config::RecordViewMode::Fields);
+    assert!(app.update(Action::ViewJsonRow).is_empty());
+    assert_eq!(
+        app.record_view_mode(),
+        lazydb::config::RecordViewMode::Fields
+    );
+    assert!(app.update(Action::ToggleRecordViewMode).is_empty());
+    assert_eq!(
+        app.record_view_mode(),
+        lazydb::config::RecordViewMode::Fields
+    );
+    assert!(matches!(
+        app.overlay.as_ref(),
+        Some(Overlay::RecordView(view)) if view.mode == lazydb::config::RecordViewMode::Fields
+    ));
+}
+
+#[test]
+fn record_view_settings_write_failure_warns_without_changing_mode() {
+    let mut app = fixture();
+    app.set_record_view_mode(lazydb::config::RecordViewMode::Json);
+    app.focus = Focus::Results;
+    app.update(Action::OpenRecordView);
+
+    let commands = app.update(Action::RecordViewSettingsWriteFailed(
+        "permission denied".into(),
+    ));
+    assert!(commands.is_empty());
+    assert_eq!(app.record_view_mode(), lazydb::config::RecordViewMode::Json);
+    assert!(matches!(
+        app.overlay.as_ref(),
+        Some(Overlay::RecordView(view)) if view.mode == lazydb::config::RecordViewMode::Json
+    ));
+    let notification = app
+        .notifications
+        .history()
+        .next()
+        .expect("write failure warning");
+    assert_eq!(
+        notification.level,
+        lazydb::model::notification::NotificationLevel::Warning
+    );
+    assert_eq!(notification.title, "Settings");
+    assert!(
+        notification
+            .body
+            .contains("Could not save Record View preference")
+    );
+    assert!(notification.body.contains("permission denied"));
+}
+
+#[test]
 fn record_view_value_detail_displays_complete_value_without_query_io() {
     let mut app = fixture();
     let long_value = "0123456789".repeat(20);
@@ -3206,6 +3467,408 @@ fn grid_value_detail_uses_complete_value_without_query_io() {
     assert_eq!(app.editor_text(detail.session_id).unwrap(), long_value);
     assert_eq!(detail.copy_text, long_value);
     assert_eq!(app.active_console().generation, generation);
+}
+
+#[test]
+fn grid_json_cell_and_row_details_format_values_without_query_io() {
+    use lazydb::{input::keymap::Keymap, model::editor_language::EditorLanguage};
+
+    let mut app = fixture();
+    let raw = r#"{"name":"Ada","tags":[1,2]}"#;
+    app.active_console_mut().outcome = Some(QueryOutcome {
+        result_sets: vec![ResultSet {
+            columns: vec![
+                ColumnMeta {
+                    name: "id".into(),
+                    type_name: "INTEGER".into(),
+                },
+                ColumnMeta {
+                    name: "payload".into(),
+                    type_name: "TEXT".into(),
+                },
+                ColumnMeta {
+                    name: "active".into(),
+                    type_name: "BOOLEAN".into(),
+                },
+            ],
+            rows: vec![vec![
+                CellValue::Integer(7),
+                CellValue::Text(raw.into()),
+                CellValue::Boolean(true),
+            ]],
+            affected_rows: 0,
+        }],
+        stats: QueryStats::new(Duration::ZERO, Duration::ZERO, 1),
+    });
+    app.active_console_mut().grid.selected_column = 1;
+    app.focus = Focus::Results;
+    let generation = app.active_console().generation;
+    let mut keymap = Keymap::default();
+
+    let cell_action = keymap
+        .map(KeyEvent::new(KeyCode::Char('f'), KeyModifiers::NONE), &app)
+        .expect("f opens JSON cell detail");
+    assert_eq!(cell_action, Action::ViewJsonCell);
+    assert!(app.update(cell_action).is_empty());
+    let Some(Overlay::TextDetail(detail)) = app.overlay.as_ref() else {
+        panic!("JSON cell detail did not open");
+    };
+    assert_eq!(detail.title, "payload · JSON");
+    assert_eq!(detail.language, EditorLanguage::Json);
+    assert_eq!(detail.copy_text, raw);
+    let formatted = app.editor_text(detail.session_id).unwrap();
+    assert!(formatted.contains('\n'));
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&formatted).unwrap(),
+        serde_json::json!({"name": "Ada", "tags": [1, 2]})
+    );
+    let output = render(&app, 120, 36);
+    assert!(output.contains("payload · JSON"), "{output}");
+    assert!(output.contains("READ ONLY  JSON  NORMAL"), "{output}");
+    assert!(output.contains("\"name\": \"Ada\""), "{output}");
+    assert_eq!(app.active_console().generation, generation);
+
+    app.update(Action::CloseTextDetail);
+    assert!(app.overlay.is_none());
+
+    let row_action = keymap
+        .map(KeyEvent::new(KeyCode::Char('J'), KeyModifiers::SHIFT), &app)
+        .expect("J opens Record View JSON");
+    assert_eq!(row_action, Action::ViewJsonRow);
+    assert!(app.update(row_action).is_empty());
+    assert_eq!(
+        app.record_view_mode(),
+        lazydb::config::RecordViewMode::Fields
+    );
+    let Some(Overlay::RecordView(view)) = app.overlay.as_ref() else {
+        panic!("Record View JSON did not open");
+    };
+    assert_eq!(view.mode, lazydb::config::RecordViewMode::Json);
+    let preview = view.json.as_ref().expect("JSON preview session");
+    assert!(preview.formatted);
+    let formatted_row = app.editor_text(preview.session_id).unwrap();
+    assert_eq!(preview.copy_text, formatted_row);
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&formatted_row).unwrap(),
+        serde_json::json!({
+            "id": 7,
+            "payload": {"name": "Ada", "tags": [1, 2]},
+            "active": true,
+        })
+    );
+    let output = render(&app, 120, 36);
+    assert!(output.contains("RECORD VIEW"), "{output}");
+    assert!(output.contains("Tab -> Fields"), "{output}");
+    assert!(output.contains("READ ONLY  JSON  NORMAL"), "{output}");
+    assert!(output.contains("\"id\": 7"), "{output}");
+    assert_eq!(app.active_console().generation, generation);
+}
+
+#[test]
+fn grid_json_cell_falls_back_to_raw_text_with_plain_language() {
+    use lazydb::model::editor_language::EditorLanguage;
+
+    let mut app = fixture();
+    let raw = "not-json\nsecond line";
+    app.active_console_mut().outcome = Some(QueryOutcome {
+        result_sets: vec![ResultSet {
+            columns: vec![ColumnMeta {
+                name: "payload".into(),
+                type_name: "TEXT".into(),
+            }],
+            rows: vec![vec![CellValue::Text(raw.into())]],
+            affected_rows: 0,
+        }],
+        stats: QueryStats::new(Duration::ZERO, Duration::ZERO, 1),
+    });
+    app.focus = Focus::Results;
+    let generation = app.active_console().generation;
+
+    app.update(Action::ViewJsonCell);
+
+    let Some(Overlay::TextDetail(detail)) = app.overlay.as_ref() else {
+        panic!("raw JSON cell detail did not open");
+    };
+    assert_eq!(detail.title, "payload · JSON (raw)");
+    assert_eq!(detail.language, EditorLanguage::Plain);
+    assert_eq!(app.editor_text(detail.session_id).unwrap(), raw);
+    assert_eq!(detail.copy_text, raw);
+    let output = render(&app, 120, 36);
+    assert!(output.contains("payload · JSON (raw)"), "{output}");
+    assert!(!output.contains("READ ONLY  JSON"), "{output}");
+    assert_eq!(app.active_console().generation, generation);
+}
+
+#[test]
+fn record_view_json_uses_selected_field_and_restores_record_view() {
+    use lazydb::{input::keymap::Keymap, model::editor_language::EditorLanguage};
+
+    let mut app = fixture();
+    let raw = r#"{"name":"Ada","active":true}"#;
+    app.active_console_mut().outcome = Some(QueryOutcome {
+        result_sets: vec![ResultSet {
+            columns: vec![
+                ColumnMeta {
+                    name: "id".into(),
+                    type_name: "INTEGER".into(),
+                },
+                ColumnMeta {
+                    name: "payload".into(),
+                    type_name: "TEXT".into(),
+                },
+                ColumnMeta {
+                    name: "active".into(),
+                    type_name: "BOOLEAN".into(),
+                },
+            ],
+            rows: vec![vec![
+                CellValue::Integer(7),
+                CellValue::Text(raw.into()),
+                CellValue::Boolean(true),
+            ]],
+            affected_rows: 0,
+        }],
+        stats: QueryStats::new(Duration::ZERO, Duration::ZERO, 1),
+    });
+    app.active_console_mut().grid.selected_column = 0;
+    app.focus = Focus::Results;
+    app.update(Action::OpenRecordView);
+    app.update(Action::RecordViewViewportChanged {
+        tab_id: app.active_console().id,
+        visible_fields: 18,
+    });
+    app.update(Action::RecordViewMoveFields(1));
+    let record = app.overlay.clone();
+    let generation = app.active_console().generation;
+    let mut keymap = Keymap::default();
+
+    let output = render(&app, 120, 36);
+    assert!(output.contains("f JSON"), "{output}");
+    assert!(output.contains("J row JSON"), "{output}");
+
+    let cell_action = keymap
+        .map(KeyEvent::new(KeyCode::Char('f'), KeyModifiers::NONE), &app)
+        .expect("f opens JSON field detail from Record View");
+    assert_eq!(cell_action, Action::ViewJsonCell);
+    app.update(cell_action);
+    let Some(Overlay::TextDetail(detail)) = app.overlay.as_ref() else {
+        panic!("JSON field detail did not open");
+    };
+    assert_eq!(detail.title, "payload · JSON");
+    assert_eq!(detail.language, EditorLanguage::Json);
+    assert_eq!(detail.copy_text, raw);
+    assert_eq!(detail.return_overlay.as_deref(), record.as_ref());
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&app.editor_text(detail.session_id).unwrap())
+            .unwrap(),
+        serde_json::json!({"name": "Ada", "active": true})
+    );
+    app.update(Action::CloseTextDetail);
+    assert_eq!(app.overlay, record);
+
+    let row_action = keymap
+        .map(KeyEvent::new(KeyCode::Char('J'), KeyModifiers::SHIFT), &app)
+        .expect("J switches Record View to JSON");
+    assert_eq!(row_action, Action::ViewJsonRow);
+    let commands = app.update(row_action);
+    assert!(
+        matches!(
+            commands.as_slice(),
+            [lazydb::action::Command::PersistRecordViewMode(
+                lazydb::config::RecordViewMode::Json
+            )]
+        ),
+        "unexpected commands: {commands:?}"
+    );
+    assert_eq!(app.record_view_mode(), lazydb::config::RecordViewMode::Json);
+    let Some(Overlay::RecordView(view)) = app.overlay.as_ref() else {
+        panic!("Record View did not switch to JSON");
+    };
+    assert_eq!(view.mode, lazydb::config::RecordViewMode::Json);
+    assert_eq!(view.selected_field, 1);
+    let preview = view.json.as_ref().expect("JSON preview session");
+    assert!(preview.formatted);
+    let formatted_row = app.editor_text(preview.session_id).unwrap();
+    assert_eq!(preview.copy_text, formatted_row);
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&formatted_row).unwrap(),
+        serde_json::json!({"id": 7, "payload": {"name": "Ada", "active": true}, "active": true})
+    );
+    let output = render(&app, 120, 36);
+    assert!(output.contains("RECORD VIEW"), "{output}");
+    assert!(output.contains("Tab -> Fields"), "{output}");
+    assert!(output.contains("READ ONLY  JSON  NORMAL"), "{output}");
+    assert!(output.contains("\"id\": 7"), "{output}");
+    assert_eq!(app.active_console().generation, generation);
+}
+
+#[test]
+fn record_view_help_json_shortcut_uses_the_selected_field() {
+    use lazydb::{help::HelpShortcutId, model::editor_language::EditorLanguage};
+
+    let mut app = fixture();
+    app.active_console_mut()
+        .outcome
+        .as_mut()
+        .unwrap()
+        .result_sets[0]
+        .rows[0][1] = CellValue::Text(r#"{"name":"Ada"}"#.into());
+    app.active_console_mut().grid.selected_column = 0;
+    app.focus = Focus::Results;
+    app.update(Action::OpenRecordView);
+    app.update(Action::RecordViewViewportChanged {
+        tab_id: app.active_console().id,
+        visible_fields: 18,
+    });
+    app.update(Action::RecordViewMoveFields(1));
+    let record = app.overlay.clone();
+
+    app.update(Action::ShowHelp);
+    app.update(Action::HelpPaste("view selected value as JSON".into()));
+    assert_eq!(
+        app.help_selected_id(),
+        Some(HelpShortcutId::ResultsJsonCell)
+    );
+    app.update(Action::ExecuteHelpShortcut(HelpShortcutId::ResultsJsonCell));
+
+    let Some(Overlay::TextDetail(detail)) = app.overlay.as_ref() else {
+        panic!("JSON field detail did not open from Record View Help");
+    };
+    assert_eq!(detail.title, "name · JSON");
+    assert_eq!(detail.language, EditorLanguage::Json);
+    assert_eq!(detail.return_overlay.as_deref(), record.as_ref());
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&app.editor_text(detail.session_id).unwrap())
+            .unwrap(),
+        serde_json::json!({"name": "Ada"})
+    );
+}
+
+#[test]
+fn relation_pending_edits_are_visible_in_json_cell_and_row_details() {
+    use lazydb::model::{
+        relation::{OwnedSnapshot, RelationLoad},
+        relation_edit::RelationEditSession,
+    };
+
+    let mut app = fixture();
+    let generation = app.active_console().generation;
+    let mut outcome = app.active_console().outcome.clone().unwrap();
+    outcome.result_sets[0].rows[0][1] = CellValue::Text(r#"{"name":"Ada"}"#.into());
+    let mut relation = RelationTab::new("users");
+    relation.data = RelationLoad::Ready(OwnedSnapshot::new(
+        lazydb::db::RelationPreview {
+            sql: "SELECT id, name, active FROM users".into(),
+            result: outcome,
+            pagination: lazydb::model::pagination::ResultPagination::from_page(
+                lazydb::model::pagination::PageRequest::first(
+                    lazydb::model::pagination::PageSize::default(),
+                ),
+                0,
+            ),
+            row_versions: None,
+        },
+        lazydb::identity::ConnectionIdentity {
+            profile_id: uuid::Uuid::nil(),
+            generation: 0,
+        },
+        lazydb::profile::CatalogScope::for_profile(DatabaseKind::Sqlite, "db", None),
+    ));
+    let pending = r#"{"name":"Grace","pending":true}"#;
+    let edit = RelationEditSession::from_rows(vec![vec![
+        CellValue::Integer(42),
+        CellValue::Text(r#"{"name":"Ada"}"#.into()),
+        CellValue::Boolean(true),
+    ]]);
+    relation.edit = Some(edit);
+    relation.edit.as_mut().unwrap().rows[0].current = vec![
+        CellValue::Integer(42),
+        CellValue::Text(pending.into()),
+        CellValue::Boolean(true),
+    ]
+    .into();
+    relation.grid.selected_column = 1;
+    app.tabs.push(WorkspaceTab::Relation(relation));
+    app.active_tab = app.tabs.len() - 1;
+    app.focus = Focus::Results;
+
+    app.update(Action::ViewJsonCell);
+    let Some(Overlay::TextDetail(detail)) = app.overlay.as_ref() else {
+        panic!("relation JSON cell detail did not open");
+    };
+    assert_eq!(detail.title, "name · JSON");
+    assert_eq!(detail.copy_text, pending);
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&app.editor_text(detail.session_id).unwrap())
+            .unwrap(),
+        serde_json::json!({"name": "Grace", "pending": true})
+    );
+    app.update(Action::CloseTextDetail);
+
+    app.update(Action::ViewJsonRow);
+    assert_eq!(
+        app.record_view_mode(),
+        lazydb::config::RecordViewMode::Fields
+    );
+    let tab_id = app.tabs[app.active_tab].id();
+    let old_session = match app.overlay.as_ref() {
+        Some(Overlay::RecordView(view)) => {
+            assert_eq!(view.mode, lazydb::config::RecordViewMode::Json);
+            let preview = view.json.as_ref().expect("relation JSON preview session");
+            assert!(preview.formatted);
+            let formatted = app.editor_text(preview.session_id).unwrap();
+            assert_eq!(preview.copy_text, formatted);
+            assert_eq!(
+                serde_json::from_str::<serde_json::Value>(&formatted).unwrap(),
+                serde_json::json!({
+                    "id": 42,
+                    "name": {"name": "Grace", "pending": true},
+                    "active": true,
+                })
+            );
+            preview.session_id
+        }
+        _ => panic!("relation Record View JSON did not open"),
+    };
+    let output = render(&app, 120, 36);
+    assert!(output.contains("RECORD VIEW"), "{output}");
+    assert!(output.contains("Tab -> Fields"), "{output}");
+    assert!(output.contains("\"pending\": true"), "{output}");
+    assert_eq!(app.tabs[0].as_console().unwrap().generation, generation);
+
+    let updated = r#"{"name":"Lin","pending":false}"#;
+    if let WorkspaceTab::Relation(relation) = &mut app.tabs[app.active_tab] {
+        relation.edit.as_mut().unwrap().rows[0].current = vec![
+            CellValue::Integer(42),
+            CellValue::Text(updated.into()),
+            CellValue::Boolean(true),
+        ]
+        .into();
+    }
+    app.update(Action::RecordViewViewportChanged {
+        tab_id,
+        visible_fields: 18,
+    });
+    let new_session = match app.overlay.as_ref() {
+        Some(Overlay::RecordView(view)) => {
+            let preview = view.json.as_ref().expect("refreshed JSON preview session");
+            assert_ne!(preview.session_id, old_session);
+            assert!(app.editor_text(old_session).is_err());
+            let formatted = app.editor_text(preview.session_id).unwrap();
+            assert_eq!(
+                serde_json::from_str::<serde_json::Value>(&formatted).unwrap(),
+                serde_json::json!({
+                    "id": 42,
+                    "name": {"name": "Lin", "pending": false},
+                    "active": true,
+                })
+            );
+            preview.session_id
+        }
+        _ => panic!("relation Record View JSON closed unexpectedly"),
+    };
+    assert_ne!(new_session, old_session);
+    assert_eq!(app.tabs[0].as_console().unwrap().generation, generation);
 }
 
 #[test]

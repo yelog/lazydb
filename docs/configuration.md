@@ -215,7 +215,7 @@ The complete schema and current values are best read directly in
 | Section | Settings |
 | --- | --- |
 | `terminal` | `mouse`, `color`, `clipboard.backend`, `clipboard.max_bytes` |
-| `ui` | `icons`, `motion`, `help_panel` |
+| `ui` | `icons`, `motion`, `help_panel`, `record_view` |
 | `execution` | `confirmation` |
 | `connections` | `default_access`, `ssh.connect_timeout_seconds`, `ssh.server_alive_interval_seconds`, `ssh.server_alive_count_max` |
 | `dashboard` | `refresh_interval_seconds` |
@@ -227,6 +227,13 @@ The complete schema and current values are best read directly in
 Set `ui.help_panel = "help"` to open the contextual Help view first, or
 `"omni"` to open Omni first. Pressing `Tab` switches between the two views and
 updates this preference; the next Help shortcut uses the last selected view.
+Set `ui.record_view = "fields"` to open Record View as the field list
+(default), or `"json"` to open it as formatted JSON. Pressing `Tab` in Record
+View switches between the two styles, and pressing `J` from the Fields view
+switches to JSON; both update this preference so the next Record View opened
+with `Enter` uses the last selected style. Pressing `J` on a Results grid or
+Relation data view opens a temporary JSON view without changing the saved
+preference.
 Only the `vim` keybinding preset is currently supported. It denotes the full
 command and editor contract in [Keyboard Reference](keybindings.md); text-entry
 keys and modalkit's core Vim editing operations are intentionally not separate
@@ -256,8 +263,9 @@ The remaining basic Explorer commands currently configurable are
 explicit custom binding. Use Enter on `No profiles`, or `a` followed by the
 Connection option, for the default connection-creation flow.
 Additional Results commands are `results-open-record`, `results-copy-cell`,
-`results-copy-row`, `results-copy-row-headers`, `results-toggle-view`,
-`results-first-column`, and `results-last-column`.
+`results-copy-row`, `results-copy-row-headers`, `results-json-cell`,
+`results-json-row`, `results-toggle-view`, `results-first-column`, and
+`results-last-column`.
 Results row alignment is configured by `results-align-middle`,
 `results-align-top`, and `results-align-bottom`.
 An ordinary adjacent-key sequence remains active for 750 milliseconds by

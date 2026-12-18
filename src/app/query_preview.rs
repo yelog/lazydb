@@ -43,20 +43,25 @@ impl App {
         if self.preview_query_key() != Some(key) {
             return false;
         }
-        if let Some(preview) = &mut self.query_preview
+        let changed = if let Some(preview) = &mut self.query_preview
             && preview.key == key
         {
-            return stream.read_into(&mut preview.result);
+            stream.read_into(&mut preview.result)
+        } else {
+            let mut result = ResultSet::default();
+            if !stream.read_into(&mut result) {
+                return false;
+            }
+            let mut grid = self.active_console().grid.clone();
+            grid.clamp(result.rows.len(), result.columns.len());
+            grid.ensure_row_visible(result.rows.len());
+            self.query_preview = Some(Box::new(QueryPreview { key, result, grid }));
+            true
+        };
+        if changed {
+            self.sync_record_view_json_preview();
         }
-        let mut result = ResultSet::default();
-        if !stream.read_into(&mut result) {
-            return false;
-        }
-        let mut grid = self.active_console().grid.clone();
-        grid.clamp(result.rows.len(), result.columns.len());
-        grid.ensure_row_visible(result.rows.len());
-        self.query_preview = Some(Box::new(QueryPreview { key, result, grid }));
-        true
+        changed
     }
 
     pub(super) fn discard_stale_preview(&mut self) {

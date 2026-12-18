@@ -83,7 +83,7 @@ struct PendingState {
     editor_mode: EditorMode,
     tab_id: Uuid,
     generation: u64,
-    record_view_active: bool,
+    record_view_mode: Option<crate::config::RecordViewMode>,
     started_at: Instant,
 }
 
@@ -185,6 +185,45 @@ impl Keymap {
                     && !app.editor_has_pending_interaction(session_id)
                 {
                     return Some(Action::CloseTextDetail);
+                }
+            }
+            return Some(Action::ReadOnlyEditorKey { session_id, event });
+        }
+        if app.omni.is_none()
+            && let Some(Overlay::RecordView(view)) = &app.overlay
+            && view.mode == crate::config::RecordViewMode::Json
+        {
+            self.pending = None;
+            if event.modifiers.is_empty() && event.code == KeyCode::Tab {
+                return Some(Action::ToggleRecordViewMode);
+            }
+            let Some(session_id) = app.record_view_json_session_id() else {
+                if event.modifiers.is_empty()
+                    && matches!(event.code, KeyCode::Esc | KeyCode::Char('q'))
+                {
+                    return Some(Action::CloseRecordView);
+                }
+                return None;
+            };
+            let interacting = app.editor_has_pending_interaction(session_id);
+            if !interacting && event.modifiers.is_empty() {
+                match event.code {
+                    KeyCode::Esc | KeyCode::Char('q') => return Some(Action::CloseRecordView),
+                    KeyCode::Char('h') | KeyCode::Left => {
+                        return Some(Action::RecordViewMoveRow(-1));
+                    }
+                    KeyCode::Char('l') | KeyCode::Right => {
+                        return Some(Action::RecordViewMoveRow(1));
+                    }
+                    _ => {}
+                }
+            }
+            if !app.editor_prompt_active(session_id) {
+                if self.bindings.matches("quit", event) {
+                    return Some(Action::Quit);
+                }
+                if self.bindings.matches("terminal-selection", event) {
+                    return Some(Action::ToggleTerminalSelection);
                 }
             }
             return Some(Action::ReadOnlyEditorKey { session_id, event });
@@ -676,8 +715,19 @@ impl Keymap {
                 },
             };
         }
-        if matches!(app.overlay, Some(Overlay::RecordView(_))) {
+        if let Some(Overlay::RecordView(view)) = &app.overlay
+            && view.mode == crate::config::RecordViewMode::Fields
+        {
             let pending = self.pending.take();
+            if event.modifiers.is_empty() && event.code == KeyCode::Tab {
+                return Some(Action::ToggleRecordViewMode);
+            }
+            if matches_configured_key(&self.bindings, "results-json-cell", event) {
+                return Some(Action::ViewJsonCell);
+            }
+            if matches_configured_key(&self.bindings, "results-json-row", event) {
+                return Some(Action::ViewJsonRow);
+            }
             return match event.code {
                 KeyCode::Char('g') => {
                     if let Some(pending) = pending
@@ -1740,7 +1790,7 @@ impl Keymap {
                             app.tabs
                                 .get(app.active_tab)
                                 .map_or(Uuid::nil(), |tab| tab.id()),
-                            matches!(app.overlay, Some(Overlay::RecordView(_))),
+                            record_view_mode(app),
                         );
                         return None;
                     }
@@ -1824,7 +1874,7 @@ impl Keymap {
                         focus,
                         editor_mode,
                         tab_id,
-                        matches!(app.overlay, Some(Overlay::RecordView(_))),
+                        record_view_mode(app),
                     );
                 }
                 return None;
@@ -1851,7 +1901,7 @@ impl Keymap {
                         focus,
                         editor_mode,
                         tab_id,
-                        matches!(app.overlay, Some(Overlay::RecordView(_))),
+                        record_view_mode(app),
                     );
                 }
                 return Some(Action::EditorKey(event));
@@ -1869,7 +1919,7 @@ impl Keymap {
                         focus,
                         editor_mode,
                         tab_id,
-                        matches!(app.overlay, Some(Overlay::RecordView(_))),
+                        record_view_mode(app),
                     );
                     return None;
                 }
@@ -1879,17 +1929,11 @@ impl Keymap {
                         focus,
                         editor_mode,
                         tab_id,
-                        matches!(app.overlay, Some(Overlay::RecordView(_))),
+                        record_view_mode(app),
                     );
                     return None;
                 }
-                self.continue_pending(
-                    pending,
-                    focus,
-                    editor_mode,
-                    tab_id,
-                    matches!(app.overlay, Some(Overlay::RecordView(_))),
-                );
+                self.continue_pending(pending, focus, editor_mode, tab_id, record_view_mode(app));
                 return None;
             }
             if matches!(pending, Pending::Window { .. }) {
@@ -2038,13 +2082,7 @@ impl Keymap {
             if let Some(action) = map_pending(pending.clone(), event, app, &self.bindings) {
                 return Some(action);
             }
-            self.continue_pending(
-                pending,
-                focus,
-                editor_mode,
-                tab_id,
-                matches!(app.overlay, Some(Overlay::RecordView(_))),
-            );
+            self.continue_pending(pending, focus, editor_mode, tab_id, record_view_mode(app));
             return None;
         }
 
@@ -3173,7 +3211,7 @@ impl Keymap {
             app.tabs
                 .get(app.active_tab)
                 .map_or(Uuid::nil(), |tab| tab.id()),
-            matches!(app.overlay, Some(Overlay::RecordView(_))),
+            record_view_mode(app),
         );
     }
 
@@ -3183,7 +3221,7 @@ impl Keymap {
         focus: Focus,
         editor_mode: EditorMode,
         tab_id: Uuid,
-        record_view_active: bool,
+        record_view_mode: Option<crate::config::RecordViewMode>,
     ) {
         self.pending = Some(PendingState {
             pending,
@@ -3191,7 +3229,7 @@ impl Keymap {
             editor_mode,
             tab_id,
             generation: self.generation,
-            record_view_active,
+            record_view_mode,
             started_at: Instant::now(),
         });
     }
@@ -3313,6 +3351,21 @@ fn matches_tab_binding(
         command,
         KeyEvent::new(KeyCode::Char(alternate), event.modifiers),
     )
+}
+
+fn matches_configured_key(
+    bindings: &crate::config::KeyBindings,
+    command: &str,
+    event: KeyEvent,
+) -> bool {
+    if bindings.matches(command, event) {
+        return true;
+    }
+    let modifiers = match event.modifiers {
+        KeyModifiers::NONE | KeyModifiers::SHIFT => KeyModifiers::NONE,
+        _ => return false,
+    };
+    bindings.matches(command, KeyEvent::new(event.code, modifiers))
 }
 
 fn map_configured_navigation(
@@ -3521,6 +3574,14 @@ fn map_configured_navigation(
                 include_headers: false,
             });
         }
+        if is_grid_navigation_focus(app) {
+            if matches_configured_key(bindings, "results-json-cell", event) {
+                return Some(Action::ViewJsonCell);
+            }
+            if matches_configured_key(bindings, "results-json-row", event) {
+                return Some(Action::ViewJsonRow);
+            }
+        }
         if bindings.matches("results-toggle-view", event) {
             return Some(Action::ToggleResultView);
         }
@@ -3566,11 +3627,18 @@ fn map_configured_navigation(
             return map_grid_editor(event, app);
         }
     }
-    if app.focus == Focus::Results
-        && app.is_active_relation_tab()
-        && let Some(action) = map_configured_pagination(event, true, app, bindings)
-    {
-        return Some(action);
+    if app.focus == Focus::Results && app.is_active_relation_tab() {
+        if let Some(action) = map_configured_pagination(event, true, app, bindings) {
+            return Some(action);
+        }
+        if relation_grid_is_browse(app) {
+            if matches_configured_key(bindings, "results-json-cell", event) {
+                return Some(Action::ViewJsonCell);
+            }
+            if matches_configured_key(bindings, "results-json-row", event) {
+                return Some(Action::ViewJsonRow);
+            }
+        }
     }
     None
 }
@@ -3776,7 +3844,7 @@ fn map_catalog_editor_with_pending(
             app.tabs
                 .get(app.active_tab)
                 .map_or(Uuid::nil(), |tab| tab.id()),
-            false,
+            record_view_mode(app),
         );
         return None;
     }
@@ -4255,7 +4323,7 @@ fn pending_is_valid(
         && pending.focus == app.focus
         && pending.editor_mode == app.active_editor_mode()
         && pending.generation == generation
-        && pending.record_view_active == matches!(app.overlay, Some(Overlay::RecordView(_)))
+        && pending.record_view_mode == record_view_mode(app)
         && app
             .tabs
             .get(app.active_tab)
@@ -4270,6 +4338,13 @@ fn pending_is_valid(
             }
             _ => true,
         }
+}
+
+fn record_view_mode(app: &App) -> Option<crate::config::RecordViewMode> {
+    match &app.overlay {
+        Some(Overlay::RecordView(view)) => Some(view.mode),
+        _ => None,
+    }
 }
 
 fn pending_display(pending: Pending) -> Option<(crate::help::ShortcutPrefix, String)> {
@@ -4501,6 +4576,16 @@ pub fn map_paste(value: String, app: &App) -> Vec<Action> {
             })
             .into_iter()
             .collect();
+    }
+    if let Some(Overlay::RecordView(view)) = &app.overlay
+        && view.mode == crate::config::RecordViewMode::Json
+        && let Some(session_id) = app.record_view_json_session_id()
+        && app.editor_prompt_active(session_id)
+    {
+        return vec![Action::TextDetailPromptPaste {
+            session_id,
+            text: value,
+        }];
     }
     if let Some(Overlay::RelationTransactionConfirm(review)) = app.overlay.as_ref()
         && review.focus == crate::model::transaction_review::TransactionReviewFocus::SqlPreview

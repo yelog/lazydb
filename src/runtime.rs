@@ -541,6 +541,15 @@ impl Runtime {
                         .send(Action::HelpPanelSettingsWriteFailed(error.to_string()));
                 }
             }
+            Command::PersistRecordViewMode(mode) => {
+                if let Some(store) = self.settings_store.as_ref()
+                    && let Err(error) = store.save_record_view(mode)
+                {
+                    let _ = self
+                        .event_sender
+                        .send(Action::RecordViewSettingsWriteFailed(error.to_string()));
+                }
+            }
             Command::CheckSecretStoreAvailability => self.check_secret_store_availability(),
             Command::TestProfile {
                 request_id,

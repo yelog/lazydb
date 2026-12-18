@@ -158,6 +158,7 @@ pub enum Action {
     UpdateOverlayConfirm,
     UpdateOverlayActivate(crate::model::update::UpdateDialogAction),
     HelpPanelSettingsWriteFailed(String),
+    RecordViewSettingsWriteFailed(String),
     InstallUpdate,
     UpdateInstalled {
         request_id: u64,
@@ -617,6 +618,8 @@ pub enum Action {
         include_headers: bool,
     },
     ViewGridCell,
+    ViewJsonCell,
+    ViewJsonRow,
     CopyRecordViewCell,
     CopyRecordViewRow {
         include_headers: bool,
@@ -1754,6 +1757,7 @@ pub enum Action {
     GridAlignSelectedRow(crate::model::tab::GridRowAlignment),
     GridViewportChanged(crate::model::tab::DataGridViewport),
     OpenRecordView,
+    ToggleRecordViewMode,
     RecordViewMoveFields(isize),
     RecordViewJumpFirstField,
     RecordViewJumpLastField,
@@ -1765,6 +1769,9 @@ pub enum Action {
         text: String,
     },
     CopyTextDetailAll {
+        session_id: Uuid,
+    },
+    CopyRecordViewAll {
         session_id: Uuid,
     },
     CloseTextDetail,
@@ -1859,6 +1866,7 @@ pub enum Command {
         request_id: Uuid,
     },
     PersistHelpPanelView(crate::config::HelpPanelView),
+    PersistRecordViewMode(crate::config::RecordViewMode),
     LoadSqlHistory {
         overlay_id: Uuid,
         generation: u64,

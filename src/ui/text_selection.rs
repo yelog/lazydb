@@ -237,6 +237,7 @@ pub enum GestureOwner {
 pub enum TextGestureSource {
     Editor,
     TextDetail,
+    RecordView,
     SqlHistory,
     TransactionReview,
 }

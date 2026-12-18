@@ -577,6 +577,8 @@ expands it across additional lines.
 | `v` | Open Record View when data exists |
 | `y` | Copy selected cell |
 | `Y` | Copy selected row as TSV |
+| `f` | View selected cell as formatted JSON |
+| `J` | Open Record View in JSON mode for the current row (temporary) |
 | Application `Space Y` | Copy row with headers when grid navigation is active |
 | `o` | Switch to Output |
 | `0` / `^` | Select first column |
@@ -659,6 +661,8 @@ cannot be parsed.
 | `Enter` | Open Record View for the selected row |
 | `y` | Copy current cell to the clipboard |
 | `Y` | Copy current row as TSV |
+| `f` | View selected cell as formatted JSON |
+| `J` | Open Record View in JSON mode for the current row (temporary) |
 | `dd` | Mark the current row for deletion |
 | `e` | Edit selected cell when editing is available |
 | `Backspace` | Stage SQL `NULL` for the selected cell in an editable SQL relation |
@@ -822,6 +826,15 @@ return to, so `p` is not bound; everything else matches Relation DDL.
 
 ## Record View
 
+Record View is a single read-only panel with two display styles, Fields and
+JSON. Press `Tab` or click the top-right toggle to switch styles. The selected
+style is remembered in `[ui].record_view` (`"fields"` or `"json"`), so the next
+Record View opened with `Enter` or `v` uses the last selected style.
+Opening JSON from a Results grid or Relation data view with `J` is temporary
+and does not change the saved preference.
+
+### Fields
+
 | Keys | Behavior |
 | --- | --- |
 | `j/k`, Up/Down | Move through fields |
@@ -829,10 +842,43 @@ return to, so `p` is not bound; everything else matches Relation DDL.
 | `gg`, `Home` | First field |
 | `G`, `End` | Last field |
 | `Enter` | View the complete value of the selected field |
+| `f` | View the selected field as formatted JSON in a read-only viewer |
+| `J` | Switch to the JSON style and remember it |
+| `y` | Copy the selected field |
+| `Y` | Copy the current row as TSV |
+| `Tab` | Switch to the JSON style and remember it |
 | `Esc`, `q`, `v` | Close Record View |
 
+### JSON
+
+| Keys | Behavior |
+| --- | --- |
+| `Tab` | Switch to the Fields style and remember it |
+| `h/l`, Left/Right | Move to the previous / next record in Normal mode |
+| `j/k`, Up/Down | Move the cursor |
+| `w/b/e`, `0/$`, `gg/G` | Vim word, line-boundary, and file navigation |
+| `Ctrl-d/u`, `Ctrl-f/b`, PageUp/PageDown | Move by half a page or a full page |
+| `/`, `?`, `n/N` | Search forward/backward and repeat matches |
+| `v`, `V`, `Ctrl-v`, `y` | Select text and copy the selection |
+| `Esc` | Cancel search, selection, or a pending Vim prefix; in Normal mode close |
+| `q` | Close Record View in Normal mode |
+
+The JSON style embeds the same read-only Vim viewer as value previews, with
+JSON syntax highlighting. Keys such as `f` and `J` are handled by that viewer
+rather than the Fields shortcuts; in particular, `J` is not the row-JSON
+shortcut here. Switching between Fields and JSON on the same record keeps the
+JSON editor cursor and scroll position; moving to another record rebuilds the
+viewer at the top. A search prompt or visual selection takes precedence over
+`h/l` record navigation and `Esc` closing. Clicking `Copy all` copies the
+formatted row JSON.
+
+Fields `f` pretty-prints valid JSON text and falls back to raw text with
+`(raw)` in the title for invalid, oversized, or unserializable values. Cell
+JSON copies the original cell value. Row JSON preserves column order and
+scalar types, embeds structured JSON text, and falls back to raw tab-separated
+text for oversized rows or unserializable values. Duplicate column names use
+`{"column": ..., "value": ...}` entries so no values are overwritten.
 Record View is read-only and requires at least one row and one column.
-Press `Enter` on a field to open its complete value in a read-only Vim view.
 
 ### Value preview
 

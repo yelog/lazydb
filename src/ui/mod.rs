@@ -347,6 +347,9 @@ pub enum HitTarget {
     RecordViewCopyCell,
     RecordViewCopyRow,
     RecordViewViewValue,
+    RecordViewToggleMode,
+    RecordViewCopyAll,
+    RecordViewClose,
     Shortcut(Vec<crossterm::event::KeyEvent>),
 }
 

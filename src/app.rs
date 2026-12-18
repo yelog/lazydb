@@ -121,6 +121,71 @@ impl RecordValues<'_> {
     }
 }
 
+fn hash_record_cell_value(value: &CellValue, state: &mut impl std::hash::Hasher) {
+    use std::hash::Hash;
+
+    match value {
+        CellValue::Null => 0u8.hash(state),
+        CellValue::Boolean(value) => {
+            1u8.hash(state);
+            value.hash(state);
+        }
+        CellValue::Integer(value) => {
+            2u8.hash(state);
+            value.hash(state);
+        }
+        CellValue::Unsigned(value) => {
+            3u8.hash(state);
+            value.hash(state);
+        }
+        CellValue::Float(value) => {
+            4u8.hash(state);
+            value.to_bits().hash(state);
+        }
+        CellValue::Text(value) => {
+            5u8.hash(state);
+            value.hash(state);
+        }
+        CellValue::Bytes(value) => {
+            6u8.hash(state);
+            value.hash(state);
+        }
+        CellValue::MySqlGeometry { bytes, wkt } => {
+            7u8.hash(state);
+            bytes.hash(state);
+            wkt.hash(state);
+        }
+        CellValue::Unsupported { type_name, preview } => {
+            8u8.hash(state);
+            type_name.hash(state);
+            preview.hash(state);
+        }
+        CellValue::Date(_)
+        | CellValue::Time(_)
+        | CellValue::DateTime(_)
+        | CellValue::Timestamp(_) => {
+            9u8.hash(state);
+            value.clipboard_text().hash(state);
+        }
+    }
+}
+
+fn collect_record_view_sessions(overlay: &Overlay, sessions: &mut HashSet<Uuid>) {
+    match overlay {
+        Overlay::RecordView(view) => {
+            if let Some(json) = &view.json {
+                sessions.insert(json.session_id);
+            }
+        }
+        Overlay::TextDetail(detail) => {
+            if let Some(return_overlay) = detail.return_overlay.as_deref() {
+                collect_record_view_sessions(return_overlay, sessions);
+            }
+        }
+        _ => {}
+    }
+}
+
 fn pending_relation_request<T>(load: &RelationLoad<T>) -> Option<RelationRequest> {
     match load {
         RelationLoad::Loading { request, .. } => Some(request.clone()),
@@ -290,6 +355,8 @@ pub struct App {
     pub omni: Option<crate::model::omni::OmniState>,
     help_panel_view: crate::config::HelpPanelView,
     help_panel_session: Option<crate::model::help_panel::HelpPanelSession>,
+    record_view_mode: crate::config::RecordViewMode,
+    record_view_json_sessions: HashSet<Uuid>,
     pub profile_manager: Option<Box<ProfileManagerState>>,
     pub catalog_editor: Option<CatalogEditorState>,
     pub system_credential_availability: crate::persistence::secrets::SecretStoreAvailability,
@@ -1116,6 +1183,8 @@ impl App {
             omni: None,
             help_panel_view: crate::config::HelpPanelView::Help,
             help_panel_session: None,
+            record_view_mode: crate::config::RecordViewMode::Fields,
+            record_view_json_sessions: HashSet::new(),
             profile_manager: None,
             catalog_editor: None,
             system_credential_availability:
@@ -1209,6 +1278,14 @@ impl App {
 
     pub fn set_help_panel_view(&mut self, view: crate::config::HelpPanelView) {
         self.help_panel_view = view;
+    }
+
+    pub fn set_record_view_mode(&mut self, mode: crate::config::RecordViewMode) {
+        self.record_view_mode = mode;
+    }
+
+    pub fn record_view_mode(&self) -> crate::config::RecordViewMode {
+        self.record_view_mode
     }
 
     fn build_help_view(&self) -> crate::help::HelpState {
@@ -1730,6 +1807,9 @@ impl App {
         if let Some(Overlay::TextDetail(view)) = &self.overlay {
             return Some(view.session_id);
         }
+        if let Some(session_id) = self.record_view_json_session_id() {
+            return Some(session_id);
+        }
         match self.tabs.get(self.active_tab) {
             Some(WorkspaceTab::RedisBrowser(tab))
                 if self.focus == Focus::Results
@@ -1915,6 +1995,60 @@ impl App {
         ))
     }
 
+    fn detail_source(&self) -> (Uuid, u64) {
+        let source_session_id = self.active_console_opt().map_or(Uuid::nil(), |tab| tab.id);
+        let source_revision = self
+            .active_console_opt()
+            .map_or(0, |tab| self.editor_revision(tab.id));
+        (source_session_id, source_revision)
+    }
+
+    fn json_detail_request(
+        &self,
+        base_title: String,
+        projection: crate::value_preview::json::JsonProjection,
+        copy_text: String,
+        return_overlay: Option<Box<Overlay>>,
+    ) -> crate::model::text_detail::TextDetailRequest {
+        let (source_session_id, source_revision) = self.detail_source();
+        let title = if projection.formatted {
+            format!("{base_title} · JSON")
+        } else {
+            format!("{base_title} · JSON (raw)")
+        };
+        let language = if projection.formatted {
+            crate::model::editor_language::EditorLanguage::Json
+        } else {
+            crate::model::editor_language::EditorLanguage::Plain
+        };
+        crate::model::text_detail::TextDetailRequest::new(
+            title,
+            source_session_id,
+            source_revision,
+            projection.text,
+            copy_text,
+            return_overlay,
+        )
+        .with_language(language)
+    }
+
+    fn grid_json_cell_detail(&self) -> Option<crate::model::text_detail::TextDetailRequest> {
+        let (base_title, projection, copy_text) = {
+            let (columns, row, _, _) = self.active_record_snapshot()?;
+            let column = self.active_grid_column();
+            let value = row.get(column)?;
+            let base_title = columns
+                .get(column)
+                .map_or_else(|| "Cell value".into(), |column| column.name.clone());
+            (
+                base_title,
+                crate::value_preview::json::cell_json(value),
+                value.clipboard_text(),
+            )
+        };
+        Some(self.json_detail_request(base_title, projection, copy_text, None))
+    }
+
     fn copy_record_view_cell(&mut self) -> Vec<Command> {
         let Some((columns, row, _, _)) = self.active_record_snapshot() else {
             return Vec::new();
@@ -1950,7 +2084,11 @@ impl App {
     fn record_view_value_detail(&self) -> Option<crate::model::text_detail::TextDetailRequest> {
         let (columns, row, _, _) = self.active_record_snapshot()?;
         let column = match &self.overlay {
-            Some(Overlay::RecordView(view)) => view.selected_field,
+            Some(Overlay::RecordView(view))
+                if view.mode == crate::config::RecordViewMode::Fields =>
+            {
+                view.selected_field
+            }
             _ => return None,
         };
         let value = row.get(column)?;
@@ -1975,6 +2113,271 @@ impl App {
                 _ => return None,
             }))),
         ))
+    }
+
+    fn record_view_json_cell_detail(&self) -> Option<crate::model::text_detail::TextDetailRequest> {
+        let (base_title, projection, copy_text, return_overlay) = {
+            let (columns, row, _, _) = self.active_record_snapshot()?;
+            let Some(Overlay::RecordView(view)) = &self.overlay else {
+                return None;
+            };
+            let column = view.selected_field;
+            let value = row.get(column)?;
+            let base_title = columns
+                .get(column)
+                .map_or_else(|| "Cell value".into(), |column| column.name.clone());
+            (
+                base_title,
+                crate::value_preview::json::cell_json(value),
+                value.clipboard_text(),
+                Some(Box::new(Overlay::RecordView(view.clone()))),
+            )
+        };
+        Some(self.json_detail_request(base_title, projection, copy_text, return_overlay))
+    }
+
+    fn record_view_json_fingerprint(&self) -> Option<u64> {
+        use std::hash::{Hash, Hasher};
+
+        let (columns, values, row_index, _) = self.active_record_snapshot()?;
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        self.active_tab_id().hash(&mut hasher);
+        row_index.hash(&mut hasher);
+        columns.len().hash(&mut hasher);
+        for column in columns.iter() {
+            column.name.hash(&mut hasher);
+            column.type_name.hash(&mut hasher);
+        }
+        for index in 0..columns.len() {
+            match values.get(index) {
+                Some(value) => hash_record_cell_value(value, &mut hasher),
+                None => 0u8.hash(&mut hasher),
+            }
+        }
+        Some(hasher.finish())
+    }
+
+    fn record_view_json_projection(
+        &self,
+    ) -> Option<(u64, crate::value_preview::json::JsonProjection)> {
+        let fingerprint = self.record_view_json_fingerprint()?;
+        let (columns, values, _, _) = self.active_record_snapshot()?;
+        Some((
+            fingerprint,
+            crate::value_preview::json::row_json_by(&columns, |index| values.get(index)),
+        ))
+    }
+
+    pub(crate) fn record_view_json_preview_current(
+        &self,
+        view: &crate::model::record_view::RecordViewState,
+    ) -> bool {
+        view.mode == crate::config::RecordViewMode::Json
+            && view.json.as_ref().is_some_and(|preview| {
+                self.editor.has_session(preview.session_id)
+                    && self.record_view_json_fingerprint() == Some(preview.fingerprint)
+            })
+    }
+
+    pub(crate) fn record_view_json_session_id(&self) -> Option<Uuid> {
+        let Some(Overlay::RecordView(view)) = &self.overlay else {
+            return None;
+        };
+        self.record_view_json_preview_current(view)
+            .then(|| view.json.as_ref().map(|preview| preview.session_id))
+            .flatten()
+    }
+
+    fn clear_overlay_record_view_json_session(&mut self) {
+        let session_id = match self.overlay.as_mut() {
+            Some(Overlay::RecordView(view)) => view.json.take().map(|preview| preview.session_id),
+            _ => None,
+        };
+        if let Some(session_id) = session_id {
+            self.editor.close_console(session_id);
+            self.record_view_json_sessions.remove(&session_id);
+        }
+    }
+
+    fn ensure_record_view_json_session(&mut self, force: bool) {
+        let Some((fingerprint, projection)) = self.record_view_json_projection() else {
+            self.clear_overlay_record_view_json_session();
+            return;
+        };
+        let old_session_id = {
+            let Some(Overlay::RecordView(view)) = self.overlay.as_ref() else {
+                return;
+            };
+            if !force
+                && view.json.as_ref().is_some_and(|preview| {
+                    preview.fingerprint == fingerprint
+                        && self.editor.has_session(preview.session_id)
+                })
+            {
+                return;
+            }
+            view.json.as_ref().map(|preview| preview.session_id)
+        };
+        if let Some(session_id) = old_session_id {
+            self.editor.close_console(session_id);
+            self.record_view_json_sessions.remove(&session_id);
+        }
+        let display_text = crate::security::sanitize_terminal_text(&projection.text);
+        let session_id = Uuid::new_v4();
+        self.editor.open_read_only(session_id, &display_text);
+        self.record_view_json_sessions.insert(session_id);
+        if let Some(Overlay::RecordView(view)) = self.overlay.as_mut() {
+            view.json = Some(crate::model::record_view::RecordJsonPreview {
+                session_id,
+                fingerprint,
+                formatted: projection.formatted,
+                copy_text: projection.text,
+            });
+        }
+    }
+
+    pub(crate) fn sync_record_view_json_preview(&mut self) {
+        let Some(Overlay::RecordView(view)) = self.overlay.as_ref() else {
+            return;
+        };
+        let mode = view.mode;
+        let stored = view
+            .json
+            .as_ref()
+            .map(|preview| (preview.session_id, preview.fingerprint));
+        let column_count = self.active_grid_dimensions().1;
+        let Some(fingerprint) = self.record_view_json_fingerprint() else {
+            self.clear_overlay_record_view_json_session();
+            return;
+        };
+        let current = stored.is_some_and(|(session_id, stored_fingerprint)| {
+            stored_fingerprint == fingerprint && self.editor.has_session(session_id)
+        });
+        if mode == crate::config::RecordViewMode::Json {
+            if !current {
+                self.ensure_record_view_json_session(false);
+            }
+        } else if stored.is_some() && !current {
+            self.clear_overlay_record_view_json_session();
+        }
+        if let Some(Overlay::RecordView(view)) = self.overlay.as_mut() {
+            view.clamp(column_count, view.visible_fields);
+        }
+    }
+
+    fn live_record_view_session_ids(&self) -> HashSet<Uuid> {
+        let mut sessions = HashSet::new();
+        if let Some(overlay) = &self.overlay {
+            collect_record_view_sessions(overlay, &mut sessions);
+        }
+        if let Some(session) = &self.help_panel_session {
+            if let Some(overlay) = &session.origin_overlay {
+                collect_record_view_sessions(overlay, &mut sessions);
+            }
+            if let Some(overlay) = session
+                .omni
+                .as_ref()
+                .and_then(|omni| omni.origin_overlay.as_ref())
+            {
+                collect_record_view_sessions(overlay, &mut sessions);
+            }
+        }
+        if let Some(overlay) = self
+            .omni
+            .as_ref()
+            .and_then(|omni| omni.origin_overlay.as_ref())
+        {
+            collect_record_view_sessions(overlay, &mut sessions);
+        }
+        sessions
+    }
+
+    fn release_unreferenced_record_view_sessions(&mut self) {
+        let live = self.live_record_view_session_ids();
+        let stale = self
+            .record_view_json_sessions
+            .iter()
+            .copied()
+            .filter(|session_id| !live.contains(session_id))
+            .collect::<Vec<_>>();
+        for session_id in stale {
+            self.editor.close_console(session_id);
+            self.record_view_json_sessions.remove(&session_id);
+        }
+    }
+
+    fn open_record_view(&mut self, mode: crate::config::RecordViewMode) {
+        if self.focus != Focus::Results {
+            return;
+        }
+        let (rows, columns) = self.active_grid_dimensions();
+        if rows > 0 && columns > 0 {
+            self.overlay = Some(Overlay::RecordView(
+                crate::model::record_view::RecordViewState {
+                    mode,
+                    ..Default::default()
+                },
+            ));
+        }
+    }
+
+    fn switch_record_view_mode(
+        &mut self,
+        mode: crate::config::RecordViewMode,
+        persist: bool,
+    ) -> Vec<Command> {
+        let current = match &self.overlay {
+            Some(Overlay::RecordView(view)) => view.mode,
+            _ => return Vec::new(),
+        };
+        if current != mode {
+            if current == crate::config::RecordViewMode::Json
+                && let Some(Overlay::RecordView(view)) = self.overlay.as_ref()
+                && let Some(preview) = view.json.as_ref()
+            {
+                let _ = self.editor.reset_interaction(preview.session_id);
+            }
+            if let Some(Overlay::RecordView(view)) = self.overlay.as_mut() {
+                view.mode = mode;
+            }
+        }
+        if mode == crate::config::RecordViewMode::Json {
+            self.ensure_record_view_json_session(false);
+        }
+        if persist && self.record_view_mode != mode {
+            self.record_view_mode = mode;
+            return vec![Command::PersistRecordViewMode(mode)];
+        }
+        Vec::new()
+    }
+
+    fn toggle_record_view_mode(&mut self) -> Vec<Command> {
+        let Some(Overlay::RecordView(view)) = self.overlay.as_ref() else {
+            return Vec::new();
+        };
+        let mode = view.mode.toggled();
+        self.switch_record_view_mode(mode, true)
+    }
+
+    fn copy_record_view_all(&mut self, session_id: Uuid) -> Vec<Command> {
+        let Some(Overlay::RecordView(view)) = &self.overlay else {
+            return Vec::new();
+        };
+        if !self.record_view_json_preview_current(view) {
+            return Vec::new();
+        }
+        let Some(preview) = view
+            .json
+            .as_ref()
+            .filter(|preview| preview.session_id == session_id)
+        else {
+            return Vec::new();
+        };
+        vec![Command::WriteClipboard(ClipboardPayload {
+            description: "Record JSON: complete text".into(),
+            text: preview.copy_text.clone(),
+            sensitive: false,
+        })]
     }
 
     fn active_process_grid(&self) -> bool {
@@ -2270,7 +2673,25 @@ impl App {
         session_id: Uuid,
         viewport: EditorViewport,
     ) -> Result<EditorRenderSnapshot, EditorError> {
-        self.editor.render_plain_snapshot(session_id, viewport)
+        let language = match &self.overlay {
+            Some(Overlay::TextDetail(view)) if view.session_id == session_id => view.language,
+            Some(Overlay::RecordView(view))
+                if view.mode == crate::config::RecordViewMode::Json
+                    && view
+                        .json
+                        .as_ref()
+                        .is_some_and(|preview| preview.session_id == session_id) =>
+            {
+                if view.json.as_ref().is_some_and(|preview| preview.formatted) {
+                    crate::model::editor_language::EditorLanguage::Json
+                } else {
+                    crate::model::editor_language::EditorLanguage::Plain
+                }
+            }
+            _ => crate::model::editor_language::EditorLanguage::Plain,
+        };
+        self.editor
+            .render_preview_snapshot(session_id, viewport, language)
     }
 
     pub(crate) fn sync_text_detail_viewport(
@@ -2278,7 +2699,19 @@ impl App {
         session_id: Uuid,
         viewport: EditorViewport,
     ) -> bool {
-        matches!(&self.overlay, Some(Overlay::TextDetail(view)) if view.session_id == session_id)
+        let current = matches!(
+            &self.overlay,
+            Some(Overlay::TextDetail(view)) if view.session_id == session_id
+        ) || matches!(
+            &self.overlay,
+            Some(Overlay::RecordView(view))
+                if view.mode == crate::config::RecordViewMode::Json
+                    && view
+                        .json
+                        .as_ref()
+                        .is_some_and(|preview| preview.session_id == session_id)
+        );
+        current
             && self
                 .editor
                 .viewport(session_id)
@@ -2376,21 +2809,36 @@ impl App {
         if !crate::help::shortcut_is_executable(id) {
             return Vec::new();
         }
-        if !crate::help::shortcut_is_available_in_app(self, id) {
+        let Some(help_overlay) = self.overlay.take() else {
+            return Vec::new();
+        };
+        if !matches!(help_overlay, Overlay::Help(_)) {
+            self.overlay = Some(help_overlay);
             return Vec::new();
         }
+        self.overlay = self
+            .help_panel_session
+            .as_mut()
+            .and_then(|session| session.origin_overlay.take());
+        if !crate::help::shortcut_is_available_in_app(self, id) {
+            let origin_overlay = self.overlay.take();
+            if let Some(session) = self.help_panel_session.as_mut() {
+                session.origin_overlay = origin_overlay;
+            }
+            self.overlay = Some(help_overlay);
+            return Vec::new();
+        }
+        self.help_panel_session = None;
         if let Some(command) = crate::help::pane_command_for_shortcut(id) {
             let action = crate::input::panes::action_for_help(command, self);
             self.overlay = None;
-            self.help_panel_session = None;
             return action
                 .into_iter()
                 .flat_map(|action| self.update(action))
                 .collect();
         }
-        self.overlay = None;
-        self.help_panel_session = None;
         if let Some(command_id) = crate::commands::command_for_help(id) {
+            self.overlay = None;
             let context = self.omni_context();
             return self.execute_semantic_command(command_id, context);
         }
@@ -2612,6 +3060,8 @@ impl App {
             )],
             Id::ResultsOpenRecordView | Id::RelationOpenRecordView => vec![Action::OpenRecordView],
             Id::ResultsCopyCell | Id::RelationCopyCell => vec![Action::CopyGridCell],
+            Id::ResultsJsonCell => vec![Action::ViewJsonCell],
+            Id::ResultsJsonRow => vec![Action::ViewJsonRow],
             Id::ResultsCopyRow => vec![Action::CopyGridRow {
                 include_headers: false,
             }],
@@ -2643,6 +3093,12 @@ impl App {
             Id::RelationCommit => vec![Action::OpenTransactionControl],
             Id::RelationRollback => vec![Action::OpenTransactionControl],
             Id::RecordFirstField => vec![Action::RecordViewJumpFirstField],
+            Id::RecordToggleView => vec![Action::ToggleRecordViewMode],
+            Id::RecordViewValue => vec![Action::ViewRecordViewValue],
+            Id::RecordCopyCell => vec![Action::CopyRecordViewCell],
+            Id::RecordCopyRow => vec![Action::CopyRecordViewRow {
+                include_headers: false,
+            }],
             _ => unreachable!("display-only shortcut passed execution guard"),
         };
         actions
@@ -3681,6 +4137,8 @@ impl App {
             self.editor.close_console(id);
         }
         self.discard_stale_preview();
+        self.sync_record_view_json_preview();
+        self.release_unreferenced_record_view_sessions();
         self.synchronize_explorer_with_active_tab(
             leader_context.1,
             explorer_reveal_requested_tab,
@@ -3785,6 +4243,8 @@ impl App {
                         | Action::ScrollPrincipalAccess(_)
                         | Action::SetPrincipalAccessOffset(_)
                         | Action::ViewGridCell
+                        | Action::ViewJsonCell
+                        | Action::ViewJsonRow
                         | Action::CopyRecordViewCell
                         | Action::CopyRecordViewRow { .. }
                         | Action::ViewRecordViewValue
@@ -4017,6 +4477,8 @@ impl App {
                     | Action::GridSetColumnOffset { .. }
                     | Action::GridSetRowOffset { .. }
                     | Action::OpenRecordView
+                    | Action::ViewJsonCell
+                    | Action::ViewJsonRow
                     | Action::RecordViewMoveFields(_)
                     | Action::RecordViewJumpFirstField
                     | Action::RecordViewJumpLastField
@@ -4074,6 +4536,21 @@ impl App {
                 Some(request) => Action::OpenTextDetail(request),
                 None => return Vec::new(),
             },
+            Action::ViewJsonCell => {
+                let request = match &self.overlay {
+                    Some(Overlay::RecordView(view))
+                        if view.mode == crate::config::RecordViewMode::Fields =>
+                    {
+                        self.record_view_json_cell_detail()
+                    }
+                    Some(Overlay::RecordView(_)) => return Vec::new(),
+                    _ => self.grid_json_cell_detail(),
+                };
+                match request {
+                    Some(request) => Action::OpenTextDetail(request),
+                    None => return Vec::new(),
+                }
+            }
             Action::ViewRecordViewValue => match self.record_view_value_detail() {
                 Some(request) => Action::OpenTextDetail(request),
                 None => return Vec::new(),
@@ -6932,6 +7409,13 @@ impl App {
                 );
                 Vec::new()
             }
+            Action::RecordViewSettingsWriteFailed(message) => {
+                self.notify_warning(
+                    "Settings",
+                    format!("Could not save Record View preference: {message}"),
+                );
+                Vec::new()
+            }
             Action::RestartForUpdate => {
                 let Some(inspection) = self.update_inspection().cloned() else {
                     return Vec::new();
@@ -7142,30 +7626,49 @@ impl App {
                 unreachable!("omni and semantic commands are handled before reducer dispatch")
             }
             Action::OpenRecordView => {
-                if self.focus == Focus::Results {
-                    let (rows, columns) = self.active_grid_dimensions();
-                    if rows > 0 && columns > 0 {
-                        self.overlay = Some(Overlay::RecordView(Default::default()));
-                    }
-                }
+                let mode = self.record_view_mode;
+                self.open_record_view(mode);
                 Vec::new()
+            }
+            Action::ToggleRecordViewMode => self.toggle_record_view_mode(),
+            Action::ViewJsonRow => match self.overlay.as_ref() {
+                Some(Overlay::RecordView(view))
+                    if view.mode == crate::config::RecordViewMode::Fields =>
+                {
+                    self.switch_record_view_mode(crate::config::RecordViewMode::Json, true)
+                }
+                Some(Overlay::RecordView(_)) => Vec::new(),
+                _ => {
+                    self.open_record_view(crate::config::RecordViewMode::Json);
+                    Vec::new()
+                }
+            },
+            Action::CopyRecordViewAll { session_id } => self.copy_record_view_all(session_id),
+            Action::ViewJsonCell => {
+                unreachable!("grid JSON detail actions are normalized before dispatch")
             }
             Action::RecordViewMoveFields(delta) => {
                 let (_, columns) = self.active_grid_dimensions();
-                if let Some(Overlay::RecordView(view)) = self.overlay.as_mut() {
+                if let Some(Overlay::RecordView(view)) = self.overlay.as_mut()
+                    && view.mode == crate::config::RecordViewMode::Fields
+                {
                     view.move_fields(delta, columns, view.visible_fields);
                 }
                 Vec::new()
             }
             Action::RecordViewJumpFirstField => {
-                if let Some(Overlay::RecordView(view)) = self.overlay.as_mut() {
+                if let Some(Overlay::RecordView(view)) = self.overlay.as_mut()
+                    && view.mode == crate::config::RecordViewMode::Fields
+                {
                     view.jump_first();
                 }
                 Vec::new()
             }
             Action::RecordViewJumpLastField => {
                 let (_, columns) = self.active_grid_dimensions();
-                if let Some(Overlay::RecordView(view)) = self.overlay.as_mut() {
+                if let Some(Overlay::RecordView(view)) = self.overlay.as_mut()
+                    && view.mode == crate::config::RecordViewMode::Fields
+                {
                     view.jump_last(columns, view.visible_fields);
                 }
                 Vec::new()
@@ -7181,6 +7684,7 @@ impl App {
             }
             Action::CloseRecordView => {
                 if matches!(self.overlay, Some(Overlay::RecordView(_))) {
+                    self.clear_overlay_record_view_json_session();
                     self.overlay = None;
                 }
                 Vec::new()
@@ -7203,14 +7707,20 @@ impl App {
                         revision: self.editor.revision(session_id).unwrap_or_default(),
                         copy_text: request.copy_text,
                         return_overlay: request.return_overlay,
+                        language: request.language,
                     },
                 ));
                 Vec::new()
             }
             Action::TextDetailPromptPaste { session_id, text } => {
-                if matches!(&self.overlay, Some(Overlay::TextDetail(view)) if view.session_id == session_id)
-                    && self.editor.prompt_active(session_id)
-                {
+                let current = match &self.overlay {
+                    Some(Overlay::TextDetail(view)) => view.session_id == session_id,
+                    Some(Overlay::RecordView(_)) => {
+                        self.record_view_json_session_id() == Some(session_id)
+                    }
+                    _ => false,
+                };
+                if current && self.editor.prompt_active(session_id) {
                     let _ = self.editor.paste(session_id, &text);
                 }
                 Vec::new()
@@ -7259,6 +7769,27 @@ impl App {
                     }
                     vec![Command::WriteClipboard(ClipboardPayload {
                         description: format!("Text selection: {} chars", text.chars().count()),
+                        text,
+                        sensitive: false,
+                    })]
+                }
+                crate::ui::text_selection::TextGestureSource::RecordView => {
+                    if self.record_view_json_session_id() != Some(session_id)
+                        || self.editor.revision(session_id).ok() != Some(revision)
+                    {
+                        return Vec::new();
+                    }
+                    let Ok(text) = self.editor.mouse_range_text(session_id, start, end) else {
+                        return Vec::new();
+                    };
+                    if text.is_empty() {
+                        return Vec::new();
+                    }
+                    vec![Command::WriteClipboard(ClipboardPayload {
+                        description: format!(
+                            "Record JSON selection: {} chars",
+                            text.chars().count()
+                        ),
                         text,
                         sensitive: false,
                     })]
@@ -7403,6 +7934,11 @@ impl App {
                     if let Some(session) = self.help_panel_session.take() {
                         self.overlay = session.origin_overlay;
                     }
+                    return Vec::new();
+                }
+                if matches!(self.overlay, Some(Overlay::RecordView(_))) {
+                    self.clear_overlay_record_view_json_session();
+                    self.overlay = None;
                     return Vec::new();
                 }
                 if matches!(self.overlay, Some(Overlay::SqlHistory(_))) {
@@ -11078,10 +11614,16 @@ impl App {
                 self.apply_editor_effects(CompletionAfterEdit::Schedule)
             }
             Action::ReadOnlyEditorKey { session_id, event } => {
-                if let Some(Overlay::TextDetail(view)) = &self.overlay
-                    && view.session_id != session_id
-                {
-                    return Vec::new();
+                match &self.overlay {
+                    Some(Overlay::TextDetail(view)) if view.session_id != session_id => {
+                        return Vec::new();
+                    }
+                    Some(Overlay::RecordView(_))
+                        if self.record_view_json_session_id() != Some(session_id) =>
+                    {
+                        return Vec::new();
+                    }
+                    _ => {}
                 }
                 if self.review_preview_session_id().is_some()
                     && self.review_preview_session_id() != Some(session_id)
@@ -11156,10 +11698,13 @@ impl App {
                 Vec::new()
             }
             Action::CopyEditorYank(text) => {
-                if let Some(Overlay::TextDetail(view)) = &self.overlay
-                    && !self
-                        .text_detail_source_current(view.source_session_id, view.source_revision)
-                {
+                let current = match &self.overlay {
+                    Some(Overlay::TextDetail(view)) => self
+                        .text_detail_source_current(view.source_session_id, view.source_revision),
+                    Some(Overlay::RecordView(_)) => self.record_view_json_session_id().is_some(),
+                    _ => true,
+                };
+                if !current {
                     return Vec::new();
                 }
                 let description = if self.active_read_only_session_id().is_some() {
@@ -11184,6 +11729,15 @@ impl App {
                 position,
                 revision,
             } => {
+                if let Some(Overlay::RecordView(_)) = &self.overlay {
+                    if self.record_view_json_session_id() == Some(session_id)
+                        && self.editor.revision(session_id).ok() == Some(revision)
+                    {
+                        let _ = self.editor.reset_interaction(session_id);
+                        let _ = self.editor.set_mouse_cursor(session_id, position);
+                    }
+                    return Vec::new();
+                }
                 if let Some(Overlay::TextDetail(view)) = &self.overlay {
                     if view.session_id == session_id && view.revision == revision {
                         let _ = self.editor.reset_interaction(session_id);
@@ -25905,6 +26459,68 @@ mod tests {
     }
 
     #[test]
+    fn record_view_json_tracks_streamed_preview_rows_without_resetting_same_record() {
+        use crate::db::query::{QueryBudget, QueryOptions, QueryOutcomeAccumulator, QueryStream};
+        let (mut app, tab_id, generation) = connected_query_app("SELECT id FROM users");
+        let connection = app.connection.active_identity().unwrap();
+        app.focus = Focus::Results;
+        let stream = QueryStream::new(10);
+        let mut rows = QueryOutcomeAccumulator::with_budget(QueryOptions {
+            budget: QueryBudget::INTERACTIVE,
+            stream: Some(stream.clone()),
+        });
+        rows.row(
+            vec![ColumnMeta {
+                name: "id".into(),
+                type_name: "int".into(),
+            }],
+            vec![CellValue::Integer(42)],
+        );
+        assert!(app.update_query_preview((tab_id, generation, connection), &stream));
+        app.set_record_view_mode(crate::config::RecordViewMode::Json);
+        app.update(Action::OpenRecordView);
+        let first_session = match app.overlay.as_ref() {
+            Some(Overlay::RecordView(view)) => {
+                view.json.as_ref().expect("JSON preview session").session_id
+            }
+            _ => panic!("Record View JSON did not open"),
+        };
+        assert!(app.editor_text(first_session).unwrap().contains("42"));
+
+        rows.row(vec![], vec![CellValue::Integer(43)]);
+        assert!(app.update_query_preview((tab_id, generation, connection), &stream));
+        let second_session = match app.overlay.as_ref() {
+            Some(Overlay::RecordView(view)) => {
+                view.json
+                    .as_ref()
+                    .expect("retained JSON preview session")
+                    .session_id
+            }
+            _ => panic!("Record View JSON closed"),
+        };
+        assert_eq!(second_session, first_session);
+        let text = app.editor_text(second_session).unwrap();
+        assert!(text.contains("42"), "{text}");
+        assert!(!text.contains("43"), "{text}");
+
+        app.update(Action::RecordViewMoveRow(1));
+        let third_session = match app.overlay.as_ref() {
+            Some(Overlay::RecordView(view)) => {
+                view.json
+                    .as_ref()
+                    .expect("JSON session for the streamed second row")
+                    .session_id
+            }
+            _ => panic!("Record View JSON closed"),
+        };
+        assert_ne!(third_session, second_session);
+        assert!(app.editor_text(second_session).is_err());
+        let third_text = app.editor_text(third_session).unwrap();
+        assert!(third_text.contains("43"), "{third_text}");
+        assert!(!third_text.contains("42"), "{third_text}");
+    }
+
+    #[test]
     fn sql_result_header_sort_submits_a_derived_query() {
         let (mut app, tab_id, generation) = connected_query_app("SELECT id, name FROM users");
         let connection = app.connection.active_identity().unwrap();
@@ -29021,6 +29637,76 @@ mod tests {
         assert!(app.update(Action::TogglePaneMaximized).is_empty());
         assert!(!app.pane_maximized);
         assert_eq!(app.pane_sizes, sizes);
+    }
+
+    #[test]
+    fn json_text_detail_uses_json_preview_highlights() {
+        use crate::model::editor::{EditorHighlightKind, EditorViewport};
+
+        let mut app = App::new(Vec::new());
+        app.update(Action::NewConsole);
+        app.active_console_mut().outcome = Some(QueryOutcome {
+            result_sets: vec![ResultSet {
+                columns: vec![ColumnMeta {
+                    name: "payload".into(),
+                    type_name: "TEXT".into(),
+                }],
+                rows: vec![vec![CellValue::Text(r#"{"count":2,"active":true}"#.into())]],
+                affected_rows: 0,
+            }],
+            stats: QueryStats::new(Duration::ZERO, Duration::ZERO, 1),
+        });
+        app.focus = Focus::Results;
+        app.update(Action::ViewJsonCell);
+
+        let Some(Overlay::TextDetail(detail)) = app.overlay.as_ref() else {
+            panic!("JSON cell detail did not open");
+        };
+        let json_snapshot = app
+            .text_detail_snapshot(
+                detail.session_id,
+                EditorViewport {
+                    width: 80,
+                    height: 20,
+                },
+            )
+            .unwrap();
+        let json_kinds = json_snapshot
+            .lines
+            .iter()
+            .flat_map(|line| line.spans.iter().map(|span| span.kind))
+            .collect::<Vec<_>>();
+        assert!(json_kinds.contains(&EditorHighlightKind::String));
+        assert!(json_kinds.contains(&EditorHighlightKind::Number));
+        assert!(json_kinds.contains(&EditorHighlightKind::Keyword));
+
+        app.update(Action::CloseTextDetail);
+        app.active_console_mut()
+            .outcome
+            .as_mut()
+            .unwrap()
+            .result_sets[0]
+            .rows[0][0] = CellValue::Text("raw text".into());
+        app.update(Action::ViewJsonCell);
+        let Some(Overlay::TextDetail(detail)) = app.overlay.as_ref() else {
+            panic!("raw cell detail did not open");
+        };
+        let plain_snapshot = app
+            .text_detail_snapshot(
+                detail.session_id,
+                EditorViewport {
+                    width: 80,
+                    height: 20,
+                },
+            )
+            .unwrap();
+        assert!(
+            plain_snapshot
+                .lines
+                .iter()
+                .flat_map(|line| line.spans.iter())
+                .all(|span| span.kind == EditorHighlightKind::Plain)
+        );
     }
 
     #[test]

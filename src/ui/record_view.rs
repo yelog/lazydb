@@ -1,14 +1,58 @@
 use ratatui::{
     Frame,
-    layout::{Constraint, Direction, Layout, Rect},
+    buffer::CellWidth,
+    layout::{Alignment, Constraint, Direction, Layout, Rect},
     style::{Modifier, Style},
     text::{Line, Span},
-    widgets::{Clear, List, ListItem, ListState, Paragraph},
+    widgets::{Block, Clear, List, ListItem, ListState, Paragraph},
 };
 
-use crate::{app::App, db::value::CellValue, model::record_view::RecordViewState};
+use crate::{
+    app::{App, RecordValues},
+    config::RecordViewMode,
+    db::{query::ColumnMeta, value::CellValue},
+    model::{
+        editor::{EditorMode, EditorPromptKind},
+        record_view::RecordViewState,
+    },
+};
 
-use super::{centered, panel_block, theme::Theme};
+use super::{
+    HitRegion, HitTarget, UiState, centered, panel_block,
+    read_only_sql::{ReadOnlySqlEditor, text_viewport},
+    theme::Theme,
+};
+
+fn register_toggle_hit(state: &mut UiState, popup: Rect, label: &str) {
+    let toggle_width = label.cell_width();
+    state.hit_regions.push(HitRegion {
+        area: Rect::new(
+            popup.right().saturating_sub(1).saturating_sub(toggle_width),
+            popup.y,
+            toggle_width.min(popup.width.saturating_sub(2)),
+            1,
+        ),
+        target: HitTarget::RecordViewToggleMode,
+    });
+}
+
+fn push_footer_button(
+    state: &mut UiState,
+    footer: Rect,
+    x: &mut u16,
+    label: &str,
+    target: HitTarget,
+) {
+    let available = footer.right().saturating_sub(*x);
+    let width = label.cell_width().min(available);
+    if width > 0 {
+        state.hit_regions.push(HitRegion {
+            area: Rect::new(*x, footer.y, width, 1),
+            target,
+        });
+    }
+    *x = (*x).saturating_add(label.cell_width()).saturating_add(2);
+}
 
 pub(crate) fn render(
     frame: &mut Frame<'_>,
@@ -16,23 +60,34 @@ pub(crate) fn render(
     app: &App,
     view: &RecordViewState,
     theme: Theme,
-    state: &mut super::UiState,
+    state: &mut UiState,
 ) {
     let popup = centered(
         area,
-        88,
-        area.height.saturating_mul(7).saturating_div(10).max(10),
+        area.width.saturating_sub(6).max(30),
+        area.height.saturating_sub(4).max(8),
     );
     frame.render_widget(Clear, popup);
-    let block = panel_block(" RECORD VIEW ", true, theme);
+    let toggle_label = match view.mode {
+        RecordViewMode::Fields => " Tab -> JSON ",
+        RecordViewMode::Json => " Tab -> Fields ",
+    };
+    let block = panel_block(" RECORD VIEW ", true, theme).title_top(
+        Line::from(Span::styled(toggle_label, Style::new().fg(theme.muted)))
+            .alignment(Alignment::Right),
+    );
     let inner = block.inner(popup);
     frame.render_widget(block, popup);
+    register_toggle_hit(state, popup, toggle_label);
 
     let Some((columns, values, row, total)) = app.active_record_snapshot() else {
         frame.render_widget(
             Paragraph::new(vec![
                 Line::raw("Record no longer available"),
-                Line::raw("Esc/q/v close"),
+                Line::raw(match view.mode {
+                    RecordViewMode::Fields => "Esc/q/v close",
+                    RecordViewMode::Json => "Esc/q close",
+                }),
             ])
             .style(Style::new().fg(theme.muted).bg(theme.surface_raised)),
             inner,
@@ -43,19 +98,51 @@ pub(crate) fn render(
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
-            Constraint::Length(2),
+            Constraint::Length(1),
             Constraint::Min(1),
             Constraint::Length(1),
         ])
         .split(inner);
+    let row_summary = format!("ROW {} / {}   {} fields", row + 1, total, columns.len());
     frame.render_widget(
         Paragraph::new(Line::from(vec![
             Span::styled(format!("ROW {} / {}", row + 1, total), theme.title(true)),
             Span::raw(format!("   {} fields", columns.len())),
-        ])),
+        ]))
+        .style(Style::new().bg(theme.surface_raised)),
         chunks[0],
     );
 
+    match view.mode {
+        RecordViewMode::Fields => render_fields(
+            frame, chunks[1], chunks[2], app, view, &columns, &values, theme, state,
+        ),
+        RecordViewMode::Json => render_json(
+            frame,
+            chunks[0],
+            chunks[1],
+            chunks[2],
+            &row_summary,
+            app,
+            view,
+            theme,
+            state,
+        ),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_fields(
+    frame: &mut Frame<'_>,
+    body: Rect,
+    footer: Rect,
+    app: &App,
+    view: &RecordViewState,
+    columns: &[ColumnMeta],
+    values: &RecordValues<'_>,
+    theme: Theme,
+    state: &mut UiState,
+) {
     let field_width = columns
         .iter()
         .map(|column| column.name.chars().count())
@@ -68,17 +155,17 @@ pub(crate) fn render(
         .max()
         .unwrap_or(4)
         .clamp(4, 18);
-    let value_width = usize::from(chunks[1].width)
+    let value_width = usize::from(body.width)
         .saturating_sub(field_width + type_width + 6)
         .max(1);
     if let Some(tab) = app.tabs.get(app.active_tab) {
-        state.record_view_fields = Some((tab.id(), chunks[1].height as usize));
+        state.record_view_fields = Some((tab.id(), body.height as usize));
     }
     let items = columns
         .iter()
         .enumerate()
         .skip(view.field_offset)
-        .take(chunks[1].height as usize)
+        .take(body.height as usize)
         .map(|(index, column)| {
             let value = values.get(index).unwrap_or(&CellValue::Null);
             let preview = value.display_text(value_width);
@@ -102,35 +189,154 @@ pub(crate) fn render(
         .highlight_style(Style::new().bg(theme.selection));
     let selected = view.selected_field.checked_sub(view.field_offset);
     let mut list_state = ListState::default().with_selected(selected);
-    frame.render_stateful_widget(list, chunks[1], &mut list_state);
+    frame.render_stateful_widget(list, body, &mut list_state);
+
     frame.render_widget(
-        Paragraph::new("y copy cell   Y copy row   Enter view value   Esc close")
-            .style(Style::new().fg(theme.muted).bg(theme.surface_raised)),
-        chunks[2],
+        Paragraph::new(
+            "y copy cell   Y copy row   Enter view value   f JSON   J row JSON   Esc close",
+        )
+        .style(Style::new().fg(theme.muted).bg(theme.surface_raised)),
+        footer,
     );
-    let button_y = chunks[2].y;
-    state.hit_regions.extend([
-        super::HitRegion {
-            area: Rect::new(chunks[2].x, button_y, 12.min(chunks[2].width), 1),
-            target: super::HitTarget::RecordViewCopyCell,
-        },
-        super::HitRegion {
-            area: Rect::new(
-                chunks[2].x.saturating_add(14),
-                button_y,
-                12.min(chunks[2].width.saturating_sub(14)),
-                1,
+    let mut x = footer.x;
+    push_footer_button(
+        state,
+        footer,
+        &mut x,
+        "y copy cell",
+        HitTarget::RecordViewCopyCell,
+    );
+    push_footer_button(
+        state,
+        footer,
+        &mut x,
+        "Y copy row",
+        HitTarget::RecordViewCopyRow,
+    );
+    push_footer_button(
+        state,
+        footer,
+        &mut x,
+        "Enter view value",
+        HitTarget::RecordViewViewValue,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_json(
+    frame: &mut Frame<'_>,
+    header: Rect,
+    body: Rect,
+    footer: Rect,
+    row_summary: &str,
+    app: &App,
+    view: &RecordViewState,
+    theme: Theme,
+    state: &mut UiState,
+) {
+    let Some(preview) = view
+        .json
+        .as_ref()
+        .filter(|_| app.record_view_json_preview_current(view))
+    else {
+        frame.render_widget(
+            Paragraph::new(vec![
+                Line::raw("Record JSON is not available"),
+                Line::raw("Esc/q close"),
+            ])
+            .style(Style::new().fg(theme.muted).bg(theme.surface_raised)),
+            Rect::new(
+                header.x,
+                header.y,
+                header.width,
+                header.height + body.height + footer.height,
             ),
-            target: super::HitTarget::RecordViewCopyRow,
-        },
-        super::HitRegion {
-            area: Rect::new(
-                chunks[2].x.saturating_add(28),
-                button_y,
-                14.min(chunks[2].width.saturating_sub(28)),
-                1,
-            ),
-            target: super::HitTarget::RecordViewViewValue,
-        },
-    ]);
+        );
+        return;
+    };
+    let session_id = preview.session_id;
+    let Ok(line_count) = app.editor_line_count(session_id) else {
+        return;
+    };
+    let viewport = text_viewport(body, line_count, true, app.editor_prompt_active(session_id));
+    let Ok(snapshot) = app.text_detail_snapshot(session_id, viewport) else {
+        return;
+    };
+    state.text_detail_viewport = Some((session_id, viewport));
+
+    let mode = match (
+        snapshot.prompt.as_ref().map(|prompt| prompt.kind),
+        snapshot.mode,
+    ) {
+        (Some(EditorPromptKind::Command), _) => "COMMAND",
+        (Some(_), _) => "SEARCH",
+        (_, EditorMode::VisualChar) => "VISUAL",
+        (_, EditorMode::VisualLine) => "VISUAL LINE",
+        (_, EditorMode::VisualBlock) => "VISUAL BLOCK",
+        _ => "NORMAL",
+    };
+    let language = if preview.formatted {
+        "JSON"
+    } else {
+        "JSON (raw)"
+    };
+    let status = format!(
+        " READ ONLY  {language}  {mode}  {}:{} ",
+        snapshot.cursor.line + 1,
+        snapshot.cursor.column + 1
+    );
+    let summary_width = row_summary.cell_width();
+    let status_width = status.cell_width();
+    if header.width >= summary_width.saturating_add(status_width) {
+        let padding = usize::from(header.width - summary_width - status_width);
+        frame.render_widget(
+            Paragraph::new(Line::from(vec![
+                Span::styled(row_summary.to_owned(), theme.title(true)),
+                Span::raw(" ".repeat(padding)),
+                Span::styled(status, Style::new().fg(theme.muted)),
+            ]))
+            .style(Style::new().bg(theme.surface_raised)),
+            header,
+        );
+    }
+
+    ReadOnlySqlEditor {
+        session_id,
+        snapshot: &snapshot,
+        block: Block::default(),
+        focused: true,
+        show_line_numbers: true,
+    }
+    .render(frame, body, theme, state);
+
+    let button_style = Style::new().fg(theme.action).add_modifier(Modifier::BOLD);
+    let hint = if snapshot.prompt.is_some() {
+        "Enter confirm   Esc cancel"
+    } else if snapshot.mode == EditorMode::Normal {
+        "h/l records   j/k move   / ? search   v/V select   y copy   Esc/q close"
+    } else {
+        "y copy selection   Esc cancel selection"
+    };
+    let mut line = Line::default();
+    let mut x = footer.x;
+    for (label, target) in [
+        (" Copy all ", HitTarget::RecordViewCopyAll),
+        (" Close ", HitTarget::RecordViewClose),
+    ] {
+        let width = label.cell_width().min(footer.right().saturating_sub(x));
+        if width > 0 {
+            state.hit_regions.push(HitRegion {
+                area: Rect::new(x, footer.y, width, 1),
+                target,
+            });
+        }
+        line.push_span(Span::styled(label, button_style));
+        line.push_span("  ");
+        x = x.saturating_add(label.cell_width()).saturating_add(2);
+    }
+    line.push_span(Span::styled(hint, Style::new().fg(theme.muted)));
+    frame.render_widget(
+        Paragraph::new(line).style(Style::new().bg(theme.surface_raised)),
+        footer,
+    );
 }

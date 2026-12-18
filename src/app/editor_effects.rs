@@ -6,8 +6,10 @@ impl App {
         let mut commands = Vec::new();
         for effect in effects {
             // A modal preview must never run commands against the workspace behind it.
-            if matches!(self.overlay, Some(Overlay::TextDetail(_)))
-                && !matches!(effect, EditorEffect::Yanked(_))
+            if matches!(
+                self.overlay,
+                Some(Overlay::TextDetail(_) | Overlay::RecordView(_))
+            ) && !matches!(effect, EditorEffect::Yanked(_))
             {
                 continue;
             }

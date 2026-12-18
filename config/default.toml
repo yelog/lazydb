@@ -19,6 +19,7 @@ max_bytes = 1000000
 icons = "nerd-font"
 motion = "full"
 help_panel = "help"
+record_view = "fields"
 
 [execution]
 confirmation = "risky"
@@ -233,8 +234,12 @@ move-right = ["l"]
 open-record = ["v"]
 # y copies the selected cell.
 copy-cell = ["y"]
+# f views the selected cell as formatted JSON.
+json-cell = ["f"]
 # Y copies the selected row.
 copy-row = ["Y"]
+# J views the current row as a JSON object.
+json-row = ["J"]
 # Space-Y copies the selected row including column headers.
 copy-row-headers = ["Space Y"]
 # o toggles between result views.

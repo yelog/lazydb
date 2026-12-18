@@ -4,7 +4,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use crate::config::HelpPanelView;
+use crate::config::{HelpPanelView, RecordViewMode};
 
 pub use crate::config::{AppConfig as AppSettings, ConfigError as SettingsError};
 
@@ -19,6 +19,14 @@ impl SettingsStore {
     }
 
     pub fn save_help_panel(&self, view: HelpPanelView) -> Result<(), io::Error> {
+        self.save_ui_preference("help_panel", view.as_str())
+    }
+
+    pub fn save_record_view(&self, mode: RecordViewMode) -> Result<(), io::Error> {
+        self.save_ui_preference("record_view", mode.as_str())
+    }
+
+    fn save_ui_preference(&self, key: &str, value: &str) -> Result<(), io::Error> {
         let mut document = match fs::read_to_string(&self.path) {
             Ok(contents) => contents
                 .parse::<toml_edit::DocumentMut>()
@@ -30,7 +38,7 @@ impl SettingsStore {
         let table = ui.as_table_mut().ok_or_else(|| {
             io::Error::new(io::ErrorKind::InvalidData, "settings ui must be a table")
         })?;
-        table.insert("help_panel", toml_edit::value(view.as_str()));
+        table.insert(key, toml_edit::value(value));
         let parent = self.path.parent().unwrap_or_else(|| Path::new("."));
         fs::create_dir_all(parent)?;
         let temporary = parent.join(format!(".settings.{}.tmp", uuid::Uuid::new_v4()));

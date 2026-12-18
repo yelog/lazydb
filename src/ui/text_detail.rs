@@ -16,6 +16,7 @@ use crate::{
     app::App,
     model::{
         editor::{EditorMode, EditorPromptKind},
+        editor_language::EditorLanguage,
         text_detail::TextDetailState,
     },
     security::sanitize_terminal_text,
@@ -62,8 +63,14 @@ pub(crate) fn render(
         (_, EditorMode::VisualBlock) => "VISUAL BLOCK",
         _ => "NORMAL",
     };
+    let language = match view.language {
+        EditorLanguage::Json => "  JSON",
+        EditorLanguage::Yaml => "  YAML",
+        EditorLanguage::Sql(_) => "  SQL",
+        EditorLanguage::Plain => "",
+    };
     let status = format!(
-        " READ ONLY  {mode}  {}:{} ",
+        " READ ONLY{language}  {mode}  {}:{} ",
         snapshot.cursor.line + 1,
         snapshot.cursor.column + 1
     );

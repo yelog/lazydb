@@ -44,6 +44,7 @@ pub enum ShortcutContext {
     /// DDL-only view for a database user or role (no relation data view).
     PrincipalDdl,
     RecordView,
+    RecordViewJson,
     TextDetail,
     DataQueryInput,
     ProfileManagerForm,
@@ -110,6 +111,7 @@ const ALL_SHORTCUT_CONTEXTS: &[ShortcutContext] = &[
     ShortcutContext::RelationDdl,
     ShortcutContext::PrincipalDdl,
     ShortcutContext::RecordView,
+    ShortcutContext::RecordViewJson,
     ShortcutContext::TextDetail,
     ShortcutContext::DataQueryInput,
     ShortcutContext::ProfileManagerForm,
@@ -156,7 +158,10 @@ fn shortcut_context_with_overlay(app: &App, include_help: bool) -> ShortcutConte
             return match overlay {
                 Overlay::DataOperation | Overlay::DataTasks => ShortcutContext::Message,
                 Overlay::Help(_) => ShortcutContext::Help,
-                Overlay::RecordView(_) => ShortcutContext::RecordView,
+                Overlay::RecordView(view) => match view.mode {
+                    crate::config::RecordViewMode::Fields => ShortcutContext::RecordView,
+                    crate::config::RecordViewMode::Json => ShortcutContext::RecordViewJson,
+                },
                 Overlay::TextDetail(_) => ShortcutContext::TextDetail,
                 Overlay::SqlHistory(_) => ShortcutContext::Message,
                 Overlay::ProfileManager => {
@@ -488,6 +493,8 @@ pub enum HelpShortcutId {
     RelationOpenRecordView,
     ResultsCopyCell,
     RelationCopyCell,
+    ResultsJsonCell,
+    ResultsJsonRow,
     ResultsCopyRow,
     ResultsCopyRowWithHeaders,
     ResultsToggleView,
@@ -540,6 +547,17 @@ pub enum HelpShortcutId {
     RecordEnds,
     RecordClose,
     RecordFirstField,
+    RecordToggleView,
+    RecordViewValue,
+    RecordCopyCell,
+    RecordCopyRow,
+    RecordJsonMove,
+    RecordJsonRecords,
+    RecordJsonSearch,
+    RecordJsonMatch,
+    RecordJsonSelect,
+    RecordJsonCopy,
+    RecordJsonClose,
     TextDetailEnds,
     TextDetailPage,
     TextDetailMatch,
@@ -2090,6 +2108,22 @@ static SHORTCUT_CATALOG: &[Shortcut] = &[
         "copy selected cell"
     ),
     row!(
+        ResultsJsonCell,
+        [SqlResultsData, RelationDataBrowse, RecordView],
+        "f",
+        "view selected value as JSON",
+        RecordViewAvailable,
+        executable
+    ),
+    row!(
+        ResultsJsonRow,
+        [SqlResultsData, RelationDataBrowse, RecordView],
+        "J",
+        "view current row as JSON",
+        RecordViewAvailable,
+        executable
+    ),
+    row!(
         ResultsCopyRow,
         [SqlResultsData, RelationDataBrowse],
         "Y",
@@ -2707,6 +2741,24 @@ static SHORTCUT_CATALOG: &[Shortcut] = &[
         "d"
     ),
     row!(
+        RecordToggleView,
+        [RecordView, RecordViewJson],
+        "Tab",
+        "switch Fields / JSON view",
+        RecordViewAvailable,
+        executable
+    ),
+    row!(
+        RecordViewValue,
+        [RecordView],
+        "Enter",
+        "view complete field value",
+        RecordViewAvailable,
+        executable
+    ),
+    row!(RecordCopyCell, [RecordView], "y", "copy selected field"),
+    row!(RecordCopyRow, [RecordView], "Y", "copy current row as TSV"),
+    row!(
         RecordFirstField,
         [RecordView],
         "gg",
@@ -2740,6 +2792,55 @@ static SHORTCUT_CATALOG: &[Shortcut] = &[
         [RecordView],
         "Esc/q/v",
         "close Record View",
+        display
+    ),
+    row!(
+        RecordJsonMove,
+        [RecordViewJson],
+        "j/k, arrows",
+        "move the JSON cursor",
+        display
+    ),
+    row!(
+        RecordJsonRecords,
+        [RecordViewJson],
+        "h/l, Left/Right",
+        "move through records in Normal mode",
+        display
+    ),
+    row!(
+        RecordJsonSearch,
+        [RecordViewJson],
+        "/ ?",
+        "search forward / backward",
+        display
+    ),
+    row!(
+        RecordJsonMatch,
+        [RecordViewJson],
+        "n/N",
+        "next / previous match",
+        display
+    ),
+    row!(
+        RecordJsonSelect,
+        [RecordViewJson],
+        "v/V",
+        "select text",
+        display
+    ),
+    row!(
+        RecordJsonCopy,
+        [RecordViewJson],
+        "y",
+        "copy selection",
+        display
+    ),
+    row!(
+        RecordJsonClose,
+        [RecordViewJson],
+        "Esc/q",
+        "cancel interaction, otherwise close",
         display
     ),
     row!(
@@ -3733,6 +3834,8 @@ pub(crate) fn configured_sequence(
         HelpShortcutId::ResultsPageSize => Some("results-page-size"),
         HelpShortcutId::ResultsOpenRecordView => Some("results-open-record"),
         HelpShortcutId::ResultsCopyCell => Some("results-copy-cell"),
+        HelpShortcutId::ResultsJsonCell => Some("results-json-cell"),
+        HelpShortcutId::ResultsJsonRow => Some("results-json-row"),
         HelpShortcutId::ResultsCopyRow => Some("results-copy-row"),
         HelpShortcutId::ResultsCopyRowWithHeaders => Some("results-copy-row-headers"),
         HelpShortcutId::ResultsToggleView => Some("results-toggle-view"),
@@ -4145,6 +4248,7 @@ pub(crate) fn context_name(context: ShortcutContext) -> &'static str {
         ShortcutContext::Dashboard => "DASHBOARD",
         ShortcutContext::MongoDashboard => "MONGODB MONITOR",
         ShortcutContext::RecordView => "RECORD VIEW",
+        ShortcutContext::RecordViewJson => "RECORD VIEW · JSON",
         ShortcutContext::TextDetail => "TEXT DETAIL",
         ShortcutContext::DataQueryInput => "DATA QUERY",
         ShortcutContext::ProfileManagerForm

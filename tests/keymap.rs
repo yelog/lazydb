@@ -2969,6 +2969,315 @@ fn record_view_owns_navigation_keys_and_goto_sequence() {
     );
 }
 
+fn record_view_data_app(mode: lazydb::config::RecordViewMode) -> App {
+    let mut app = App::new(Vec::new());
+    app.update(Action::NewConsole);
+    app.active_console_mut().outcome = Some(lazydb::db::query::QueryOutcome {
+        result_sets: vec![lazydb::db::query::ResultSet {
+            columns: vec![
+                lazydb::db::query::ColumnMeta {
+                    name: "id".into(),
+                    type_name: "INTEGER".into(),
+                },
+                lazydb::db::query::ColumnMeta {
+                    name: "payload".into(),
+                    type_name: "TEXT".into(),
+                },
+            ],
+            rows: vec![
+                vec![
+                    lazydb::db::value::CellValue::Integer(1),
+                    lazydb::db::value::CellValue::Text(r#"{"a":1}"#.into()),
+                ],
+                vec![
+                    lazydb::db::value::CellValue::Integer(2),
+                    lazydb::db::value::CellValue::Text(r#"{"b":2}"#.into()),
+                ],
+            ],
+            affected_rows: 0,
+        }],
+        stats: lazydb::db::query::QueryStats::new(
+            std::time::Duration::ZERO,
+            std::time::Duration::ZERO,
+            2,
+        ),
+    });
+    app.focus = Focus::Results;
+    app.set_record_view_mode(mode);
+    app.update(Action::OpenRecordView);
+    app
+}
+
+#[test]
+fn record_view_tab_and_json_vim_keys_are_mode_specific() {
+    use lazydb::config::RecordViewMode;
+
+    let mut keymap = Keymap::default();
+    let fields = record_view_data_app(RecordViewMode::Fields);
+    assert!(matches!(
+        fields.overlay.as_ref(),
+        Some(Overlay::RecordView(view))
+            if view.mode == RecordViewMode::Fields && view.json.is_none()
+    ));
+    assert_eq!(
+        keymap.map(key(KeyCode::Tab), &fields),
+        Some(Action::ToggleRecordViewMode)
+    );
+    assert_eq!(
+        keymap.map(key(KeyCode::Char('f')), &fields),
+        Some(Action::ViewJsonCell)
+    );
+    assert_eq!(
+        keymap.map(key(KeyCode::Char('J')), &fields),
+        Some(Action::ViewJsonRow)
+    );
+
+    let json = record_view_data_app(RecordViewMode::Json);
+    let session_id = match json.overlay.as_ref() {
+        Some(Overlay::RecordView(view)) => {
+            view.json.as_ref().expect("JSON preview session").session_id
+        }
+        _ => panic!("Record View JSON did not open"),
+    };
+    assert_eq!(
+        keymap.map(key(KeyCode::Tab), &json),
+        Some(Action::ToggleRecordViewMode)
+    );
+    for (event, expected) in [
+        (key(KeyCode::Char('h')), Action::RecordViewMoveRow(-1)),
+        (key(KeyCode::Left), Action::RecordViewMoveRow(-1)),
+        (key(KeyCode::Char('l')), Action::RecordViewMoveRow(1)),
+        (key(KeyCode::Right), Action::RecordViewMoveRow(1)),
+    ] {
+        assert_eq!(keymap.map(event, &json), Some(expected));
+    }
+    for event in [
+        key(KeyCode::Char('j')),
+        key(KeyCode::Char('k')),
+        key(KeyCode::Char('J')),
+        key(KeyCode::Char('f')),
+        key(KeyCode::Char('/')),
+        key(KeyCode::Char('v')),
+        key(KeyCode::Char('y')),
+    ] {
+        assert_eq!(
+            keymap.map(event, &json),
+            Some(Action::ReadOnlyEditorKey { session_id, event }),
+            "event={event:?}"
+        );
+    }
+    assert_eq!(
+        keymap.map(key(KeyCode::Esc), &json),
+        Some(Action::CloseRecordView)
+    );
+    assert_eq!(
+        keymap.map(key(KeyCode::Char('q')), &json),
+        Some(Action::CloseRecordView)
+    );
+}
+
+#[test]
+fn record_view_json_visual_search_and_paste_stay_in_the_viewer() {
+    use lazydb::config::RecordViewMode;
+
+    let mut keymap = Keymap::default();
+    let mut app = record_view_data_app(RecordViewMode::Json);
+    match app.overlay.as_ref() {
+        Some(Overlay::RecordView(view)) => {
+            assert!(view.json.is_some());
+        }
+        _ => panic!("Record View JSON did not open"),
+    }
+
+    let visual = keymap
+        .map(key(KeyCode::Char('v')), &app)
+        .expect("visual mode belongs to the JSON viewer");
+    assert!(matches!(visual, Action::ReadOnlyEditorKey { .. }));
+    app.update(visual);
+    let extend = keymap
+        .map(key(KeyCode::Char('l')), &app)
+        .expect("l extends the selection while visual");
+    assert!(matches!(extend, Action::ReadOnlyEditorKey { .. }));
+    app.update(extend);
+    assert_eq!(app.active_console().grid.selected_row, 0);
+    let cancel_visual = keymap.map(key(KeyCode::Esc), &app).unwrap();
+    assert!(matches!(cancel_visual, Action::ReadOnlyEditorKey { .. }));
+    app.update(cancel_visual);
+    assert!(matches!(app.overlay, Some(Overlay::RecordView(_))));
+    assert_eq!(
+        keymap.map(key(KeyCode::Esc), &app),
+        Some(Action::CloseRecordView)
+    );
+
+    let mut app = record_view_data_app(RecordViewMode::Json);
+    let session_id = match app.overlay.as_ref() {
+        Some(Overlay::RecordView(view)) => view.json.as_ref().unwrap().session_id,
+        _ => panic!("Record View JSON did not open"),
+    };
+    let search = keymap.map(key(KeyCode::Char('/')), &app).unwrap();
+    assert!(matches!(search, Action::ReadOnlyEditorKey { .. }));
+    app.update(search);
+    let query = keymap.map(key(KeyCode::Char('q')), &app).unwrap();
+    assert!(matches!(query, Action::ReadOnlyEditorKey { .. }));
+    app.update(query);
+    assert!(matches!(app.overlay, Some(Overlay::RecordView(_))));
+    assert_eq!(
+        map_paste("42".into(), &app),
+        vec![Action::TextDetailPromptPaste {
+            session_id,
+            text: "42".into()
+        }]
+    );
+    app.update(Action::TextDetailPromptPaste {
+        session_id,
+        text: "42".into(),
+    });
+    let cancel_search = keymap.map(key(KeyCode::Esc), &app).unwrap();
+    assert!(matches!(cancel_search, Action::ReadOnlyEditorKey { .. }));
+    app.update(cancel_search);
+    assert!(matches!(app.overlay, Some(Overlay::RecordView(_))));
+    assert_eq!(
+        keymap.map(key(KeyCode::Esc), &app),
+        Some(Action::CloseRecordView)
+    );
+}
+
+#[test]
+fn record_view_json_is_read_only_and_drops_stale_sessions() {
+    use lazydb::config::RecordViewMode;
+
+    let mut keymap = Keymap::default();
+    let mut app = record_view_data_app(RecordViewMode::Json);
+    let first_session = match app.overlay.as_ref() {
+        Some(Overlay::RecordView(view)) => view.json.as_ref().unwrap().session_id,
+        _ => panic!("Record View JSON did not open"),
+    };
+    let before = app.editor_text(first_session).unwrap();
+    for code in [
+        KeyCode::Char('i'),
+        KeyCode::Char('X'),
+        KeyCode::Char('x'),
+        KeyCode::Char('J'),
+    ] {
+        let event = key(code);
+        let action = keymap.map(event, &app).expect("JSON viewer owns key");
+        assert!(matches!(action, Action::ReadOnlyEditorKey { .. }));
+        app.update(action);
+        assert!(matches!(app.overlay, Some(Overlay::RecordView(_))));
+        assert_eq!(app.editor_text(first_session).unwrap(), before);
+    }
+
+    let next_record = keymap.map(key(KeyCode::Char('l')), &app).unwrap();
+    assert_eq!(next_record, Action::RecordViewMoveRow(1));
+    app.update(next_record);
+    let second_session = match app.overlay.as_ref() {
+        Some(Overlay::RecordView(view)) => {
+            let session_id = view.json.as_ref().unwrap().session_id;
+            assert_ne!(session_id, first_session);
+            session_id
+        }
+        _ => panic!("Record View closed"),
+    };
+    assert!(app.editor_text(first_session).is_err());
+    assert!(
+        app.update(Action::CopyRecordViewAll {
+            session_id: first_session
+        })
+        .is_empty()
+    );
+    assert!(
+        app.update(Action::ReadOnlyEditorKey {
+            session_id: first_session,
+            event: key(KeyCode::Char('j')),
+        })
+        .is_empty()
+    );
+    let copied = app.update(Action::CopyRecordViewAll {
+        session_id: second_session,
+    });
+    assert!(matches!(
+        copied.as_slice(),
+        [lazydb::action::Command::WriteClipboard(payload)]
+            if payload.text.contains("\"id\": 2")
+                && payload.text.contains("\"b\": 2")
+                && !payload.text.contains("\"a\": 1")
+    ));
+}
+
+#[test]
+fn results_json_shortcuts_map_in_sql_relation_and_record_view_contexts() {
+    let mut sql_app = App::new(Vec::new());
+    sql_app.update(Action::NewConsole);
+    sql_app.focus = Focus::Results;
+
+    let mut relation_app = App::new(Vec::new());
+    relation_app
+        .tabs
+        .push(WorkspaceTab::Relation(RelationTab::new("users")));
+    relation_app.active_tab = 0;
+    relation_app.focus = Focus::Results;
+
+    let mut record_app = App::new(Vec::new());
+    record_app.focus = Focus::Results;
+    record_app.overlay = Some(Overlay::RecordView(Default::default()));
+
+    let mut keymap = Keymap::default();
+    for app in [&sql_app, &relation_app, &record_app] {
+        assert_eq!(
+            keymap.map(key(KeyCode::Char('f')), app),
+            Some(Action::ViewJsonCell)
+        );
+        assert_eq!(
+            keymap.map(key(KeyCode::Char('J')), app),
+            Some(Action::ViewJsonRow)
+        );
+        assert_eq!(
+            keymap.map(KeyEvent::new(KeyCode::Char('J'), KeyModifiers::SHIFT), app,),
+            Some(Action::ViewJsonRow)
+        );
+    }
+}
+
+#[test]
+fn custom_results_json_shortcuts_apply_in_supported_contexts() {
+    let mut config = lazydb::config::AppConfig::default();
+    config
+        .keybindings
+        .results
+        .insert("json-cell".into(), vec!["Alt+j".into()]);
+    config
+        .keybindings
+        .results
+        .insert("json-row".into(), vec!["Alt+k".into()]);
+    let bindings = config.keybindings.key_bindings().unwrap();
+    let mut keymap = Keymap::with_sequence_timeout_and_bindings(
+        std::time::Duration::from_millis(config.keybindings.sequence_timeout_ms),
+        bindings,
+    );
+    let cell = KeyEvent::new(KeyCode::Char('j'), KeyModifiers::ALT);
+    let row = KeyEvent::new(KeyCode::Char('k'), KeyModifiers::ALT);
+
+    let mut sql_app = App::new(Vec::new());
+    sql_app.update(Action::NewConsole);
+    sql_app.focus = Focus::Results;
+
+    let mut relation_app = App::new(Vec::new());
+    relation_app
+        .tabs
+        .push(WorkspaceTab::Relation(RelationTab::new("users")));
+    relation_app.active_tab = 0;
+    relation_app.focus = Focus::Results;
+
+    let mut record_app = App::new(Vec::new());
+    record_app.focus = Focus::Results;
+    record_app.overlay = Some(Overlay::RecordView(Default::default()));
+
+    for app in [&sql_app, &relation_app, &record_app] {
+        assert_eq!(keymap.map(cell, app), Some(Action::ViewJsonCell));
+        assert_eq!(keymap.map(row, app), Some(Action::ViewJsonRow));
+    }
+}
+
 #[test]
 fn record_view_pending_is_invalid_after_overlay_closes_outside_keymap() {
     let mut app = App::new(Vec::new());

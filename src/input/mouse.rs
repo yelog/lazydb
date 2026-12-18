@@ -248,6 +248,7 @@ pub fn map_mouse(event: MouseEvent, ui: &UiState, app: &App) -> Option<Action> {
                 app.overlay,
                 Some(
                     Overlay::TextDetail(_)
+                        | Overlay::RecordView(_)
                         | Overlay::SqlHistory(_)
                         | Overlay::RelationTransactionConfirm(_),
                 )
@@ -260,13 +261,22 @@ pub fn map_mouse(event: MouseEvent, ui: &UiState, app: &App) -> Option<Action> {
                     .iter()
                     .rev()
                     .find(|target| target.session_id == gesture.session_id)?;
-                if !matches!(
-                    gesture.source,
-                    crate::ui::text_selection::TextGestureSource::TextDetail
-                        | crate::ui::text_selection::TextGestureSource::SqlHistory
-                        | crate::ui::text_selection::TextGestureSource::TransactionReview
-                ) || gesture.session_id != target.session_id
-                {
+                let current = match gesture.source {
+                    crate::ui::text_selection::TextGestureSource::TextDetail => {
+                        matches!(app.overlay, Some(Overlay::TextDetail(_)))
+                    }
+                    crate::ui::text_selection::TextGestureSource::RecordView => {
+                        app.record_view_json_session_id() == Some(gesture.session_id)
+                    }
+                    crate::ui::text_selection::TextGestureSource::SqlHistory => {
+                        matches!(app.overlay, Some(Overlay::SqlHistory(_)))
+                    }
+                    crate::ui::text_selection::TextGestureSource::TransactionReview => {
+                        matches!(app.overlay, Some(Overlay::RelationTransactionConfirm(_)))
+                    }
+                    crate::ui::text_selection::TextGestureSource::Editor => false,
+                };
+                if !current || gesture.session_id != target.session_id {
                     ui.cancel_mouse_gesture();
                     return None;
                 }
@@ -292,6 +302,10 @@ pub fn map_mouse(event: MouseEvent, ui: &UiState, app: &App) -> Option<Action> {
                 && !matches!(app.overlay, Some(Overlay::RelationTransactionConfirm(_)))
                 && !matches!(&app.overlay, Some(Overlay::TextDetail(view))
                     if ui.editor_scrollbar_drag.borrow().is_some_and(|drag| drag.session_id == view.session_id))
+                && !matches!(&app.overlay, Some(Overlay::RecordView(_))
+                if ui.editor_scrollbar_drag.borrow().is_some_and(|drag| {
+                    app.record_view_json_session_id() == Some(drag.session_id)
+                }))
             {
                 ui.relation_resize.borrow_mut().take();
                 ui.grid_scrollbar_drag.borrow_mut().take();
@@ -483,6 +497,9 @@ pub fn map_mouse(event: MouseEvent, ui: &UiState, app: &App) -> Option<Action> {
                     crate::ui::text_selection::TextGestureSource::TransactionReview => {
                         app.review_preview_session_id() == Some(gesture.session_id)
                     }
+                    crate::ui::text_selection::TextGestureSource::RecordView => {
+                        app.record_view_json_session_id() == Some(gesture.session_id)
+                    }
                 };
                 let target_matches = target_is_current
                     && ui
@@ -587,6 +604,17 @@ pub fn map_mouse(event: MouseEvent, ui: &UiState, app: &App) -> Option<Action> {
                         app.editor_revision(review.editor_session_id),
                         crate::ui::text_selection::TextGestureSource::TransactionReview,
                     )),
+                    Overlay::RecordView(view)
+                        if view.mode == crate::config::RecordViewMode::Json =>
+                    {
+                        app.record_view_json_session_id().map(|session_id| {
+                            (
+                                session_id,
+                                app.editor_revision(session_id),
+                                crate::ui::text_selection::TextGestureSource::RecordView,
+                            )
+                        })
+                    }
                     _ => None,
                 }
             {
@@ -596,6 +624,25 @@ pub fn map_mouse(event: MouseEvent, ui: &UiState, app: &App) -> Option<Action> {
                             return Some(Action::CopyTextDetailAll { session_id });
                         }
                         Some(HitTarget::TextDetailClose) => return Some(Action::CloseTextDetail),
+                        Some(
+                            target @ (HitTarget::EditorScrollbarPage { session_id: id, .. }
+                            | HitTarget::EditorScrollbarThumb { session_id: id, .. }),
+                        ) if *id == session_id => {
+                            return editor_scrollbar_action(target.clone(), event, ui);
+                        }
+                        _ => {}
+                    }
+                } else if source == crate::ui::text_selection::TextGestureSource::RecordView {
+                    match ui.target_at(event.column, event.row) {
+                        Some(HitTarget::RecordViewToggleMode) => {
+                            return Some(Action::ToggleRecordViewMode);
+                        }
+                        Some(HitTarget::RecordViewCopyAll) => {
+                            return Some(Action::CopyRecordViewAll { session_id });
+                        }
+                        Some(HitTarget::RecordViewClose) => {
+                            return Some(Action::CloseRecordView);
+                        }
                         Some(
                             target @ (HitTarget::EditorScrollbarPage { session_id: id, .. }
                             | HitTarget::EditorScrollbarThumb { session_id: id, .. }),
@@ -685,6 +732,19 @@ pub fn map_mouse(event: MouseEvent, ui: &UiState, app: &App) -> Option<Action> {
                 }
                 HitTarget::OmniItem(index) => return Some(Action::OmniSelect(index)),
                 _ => {}
+            }
+            if let Some(Overlay::RecordView(view)) = app.overlay.as_ref()
+                && view.mode == crate::config::RecordViewMode::Fields
+            {
+                return match target {
+                    HitTarget::RecordViewToggleMode => Some(Action::ToggleRecordViewMode),
+                    HitTarget::RecordViewCopyCell => Some(Action::CopyRecordViewCell),
+                    HitTarget::RecordViewCopyRow => Some(Action::CopyRecordViewRow {
+                        include_headers: false,
+                    }),
+                    HitTarget::RecordViewViewValue => Some(Action::ViewRecordViewValue),
+                    _ => None,
+                };
             }
             if let HitTarget::OpenTextDetail(request) = target {
                 return Some(Action::OpenTextDetail(request));
@@ -857,6 +917,12 @@ pub fn map_mouse(event: MouseEvent, ui: &UiState, app: &App) -> Option<Action> {
                                 | HitTarget::OmniItem(_)
                                 | HitTarget::OmniScrollbarPage { .. }
                                 | HitTarget::OmniScrollbarThumb { .. }
+                                | HitTarget::RecordViewCopyCell
+                                | HitTarget::RecordViewCopyRow
+                                | HitTarget::RecordViewViewValue
+                                | HitTarget::RecordViewToggleMode
+                                | HitTarget::RecordViewCopyAll
+                                | HitTarget::RecordViewClose
                                 | HitTarget::Shortcut(_)
                         )))
             {
@@ -1336,6 +1402,11 @@ pub fn map_mouse(event: MouseEvent, ui: &UiState, app: &App) -> Option<Action> {
                     include_headers: false,
                 }),
                 HitTarget::RecordViewViewValue => Some(Action::ViewRecordViewValue),
+                HitTarget::RecordViewToggleMode => Some(Action::ToggleRecordViewMode),
+                HitTarget::RecordViewCopyAll => app
+                    .record_view_json_session_id()
+                    .map(|session_id| Action::CopyRecordViewAll { session_id }),
+                HitTarget::RecordViewClose => Some(Action::CloseRecordView),
                 HitTarget::RelationFirstPage => Some(Action::RelationFirstPage),
                 HitTarget::RelationPreviousPage => Some(Action::RelationPreviousPage),
                 HitTarget::RelationPageSize => {
@@ -1398,6 +1469,13 @@ pub fn map_mouse(event: MouseEvent, ui: &UiState, app: &App) -> Option<Action> {
             if let Some(Overlay::TextDetail(view)) = app.overlay.as_ref() {
                 return Some(Action::ReadOnlyEditorScroll {
                     session_id: view.session_id,
+                    rows: 3,
+                    columns: 0,
+                });
+            }
+            if let Some(session_id) = app.record_view_json_session_id() {
+                return Some(Action::ReadOnlyEditorScroll {
+                    session_id,
                     rows: 3,
                     columns: 0,
                 });
@@ -1523,6 +1601,13 @@ pub fn map_mouse(event: MouseEvent, ui: &UiState, app: &App) -> Option<Action> {
                     columns: 0,
                 });
             }
+            if let Some(session_id) = app.record_view_json_session_id() {
+                return Some(Action::ReadOnlyEditorScroll {
+                    session_id,
+                    rows: -3,
+                    columns: 0,
+                });
+            }
             if matches!(app.overlay, Some(Overlay::NotificationDetail(_))) {
                 return Some(Action::NotificationDetailMove(-3));
             }
@@ -1621,6 +1706,13 @@ pub fn map_mouse(event: MouseEvent, ui: &UiState, app: &App) -> Option<Action> {
                     columns: -3,
                 });
             }
+            if let Some(session_id) = app.record_view_json_session_id() {
+                return Some(Action::ReadOnlyEditorScroll {
+                    session_id,
+                    rows: 0,
+                    columns: -3,
+                });
+            }
             if app.overlay.is_some() {
                 return None;
             }
@@ -1647,6 +1739,13 @@ pub fn map_mouse(event: MouseEvent, ui: &UiState, app: &App) -> Option<Action> {
             {
                 return Some(Action::ReadOnlyEditorScroll {
                     session_id: review.editor_session_id,
+                    rows: 0,
+                    columns: 3,
+                });
+            }
+            if let Some(session_id) = app.record_view_json_session_id() {
+                return Some(Action::ReadOnlyEditorScroll {
+                    session_id,
                     rows: 0,
                     columns: 3,
                 });
@@ -1853,7 +1952,10 @@ fn focus_at(ui: &UiState, column: u16, row: u16) -> Option<Focus> {
         | HitTarget::TextDetailClose
         | HitTarget::RecordViewCopyCell
         | HitTarget::RecordViewCopyRow
-        | HitTarget::RecordViewViewValue => None,
+        | HitTarget::RecordViewViewValue
+        | HitTarget::RecordViewToggleMode
+        | HitTarget::RecordViewCopyAll
+        | HitTarget::RecordViewClose => None,
         HitTarget::RelationFirstPage
         | HitTarget::RelationPreviousPage
         | HitTarget::RelationPageSize

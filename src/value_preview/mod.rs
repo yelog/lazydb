@@ -9,6 +9,7 @@ pub mod decode;
 pub mod detect;
 pub mod edit;
 pub mod java;
+pub mod json;
 pub mod php;
 pub mod pickle;
 pub mod protobuf;
