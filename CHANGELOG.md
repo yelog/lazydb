@@ -381,6 +381,43 @@
 - [`32bc1d2`](https://github.com/yelog/lazydb/commit/32bc1d2) fix(ci): update the Alpine 3.22 OpenSSH fixture to r12
 - [`0b0ede1`](https://github.com/yelog/lazydb/commit/0b0ede1) fix(query): preserve columns for zero-row results
 
+## [0.3.8] - 2026-12-18
+
+### Added
+
+- Back up selected PostgreSQL schemas and selected tables on PostgreSQL, MySQL, and MariaDB from the TUI, CLI, and MCP while keeping full-database backups as the default. Resolve and recheck the selection before execution, record partial scopes and external dependencies in v2 archive sidecars, and block automatic restores when known dependencies fall outside the backup.
+- Edit writable PostgreSQL query-result cells in a transaction with undo/redo, change review, conflict handling, and source-column validation. Refresh affected Explorer objects after DDL changes and detect writable results in automatic console queries.
+- Prefetch and validate Explorer catalog pages, limit concurrent catalog indexing, and offer configurable in-memory, disk, or disabled catalog caching. Reserve a separate column for the Explorer scrollbar and cover search status transitions.
+- Distinguish SQL `NULL` from empty values in relation editing: stage `NULL` with `Backspace`, preserve empty text in the cell editor, resolve typed empty values using column metadata, reject known `NOT NULL` violations, and provide explicit `Alt-n`, `Alt-v`, and `Alt-d` draft actions.
+- Unify Record View into one Fields/JSON panel with a top-right `Tab` toggle, persistent `ui.record_view` preference, formatted JSON previews, and an embedded read-only Vim viewer with record navigation, search, visual selection, and copy support. Grid and Relation `J` opens a temporary JSON view without changing the saved preference.
+- Add Vim navigation, search, selection, and copy support to read-only value previews.
+
+### Changed
+
+- Regenerate restore plans created by versions before scoped-backup review. Version 2 backup sidecars describe partial selections and cannot be read by older LazyDB versions; archives without a sidecar retain unknown scope.
+- Record View is now a single panel instead of separate Fields and JSON views. In JSON mode `h/l` changes records, `J` remains the Vim join command, and switching styles preserves the current record's cursor and scroll position.
+- Improve contrast for highlighted backgrounds and active tab icons by selecting readable foregrounds from the theme or falling back to black/white when necessary.
+
+### Fixed
+
+- Keep empty strings distinct from SQL `NULL` in editable SQL relations and reject known `NOT NULL` violations before applying staged changes.
+- Preserve legible text and icons on accent and error fills, including when the terminal supplies the background.
+- Keep the Explorer scrollbar out of data columns and refresh catalog objects after DDL changes without stale metadata.
+
+### Internal
+
+- Document how to disable Neovim theme following in `lazydb.nvim`, including configuration reload and session restart guidance.
+- Add regression coverage for scoped backups, restore-plan and sidecar compatibility, catalog caching and refresh, PostgreSQL result editing, SQL `NULL` semantics, theme contrast, and Record View fields/JSON keymaps, mouse interactions, rendering, and persistence.
+
+### Commits
+
+- [`cadbd1cd`](https://github.com/yelog/lazydb/commit/cadbd1cd) feat(record-view): unify JSON and fields view modes
+- [`fd2af16e`](https://github.com/yelog/lazydb/commit/fd2af16e) docs: document disabling Neovim theme following
+- [`b1cb32b0`](https://github.com/yelog/lazydb/commit/b1cb32b0) feat: edit PostgreSQL query results and speed up Explorer loading
+- [`7ddd980f`](https://github.com/yelog/lazydb/commit/7ddd980f) feat(grid): distinguish SQL NULL from empty cell values
+- [`e7003791`](https://github.com/yelog/lazydb/commit/e7003791) fix(ui): keep text and icons legible on highlighted backgrounds
+- [`2fb5b423`](https://github.com/yelog/lazydb/commit/2fb5b423) feat(data): support selected table and PostgreSQL schema backups
+
 ## Unreleased
 
 ### Fixed
@@ -2733,7 +2770,8 @@ Changes that are not part of a tagged release go here.
   lazy shells without persisting result data across restarts, and profile
   deletion removes the workspace.
 
-[unreleased]: https://github.com/yelog/lazydb/compare/v0.3.7...HEAD
+[unreleased]: https://github.com/yelog/lazydb/compare/v0.3.8...HEAD
+[0.3.8]: https://github.com/yelog/lazydb/compare/v0.3.7...v0.3.8
 [0.3.7]: https://github.com/yelog/lazydb/compare/v0.3.6...v0.3.7
 [0.3.6]: https://github.com/yelog/lazydb/compare/v0.3.5...v0.3.6
 [0.3.5]: https://github.com/yelog/lazydb/compare/v0.3.4...v0.3.5
