@@ -97,6 +97,27 @@ brew install yelog/tap/lazydb
 Homebrew owns this installation. Use `brew upgrade yelog/tap/lazydb` to update
 it and `brew uninstall lazydb` to remove it.
 
+## Community Packages
+
+### Arch Linux and Arch-based distributions (AUR)
+
+[`lazydb-bin`](https://aur.archlinux.org/packages/lazydb-bin) is a
+community-maintained package in the Arch User Repository (AUR), not an official
+LazyDB package. If you already have `yay` or `paru` installed, use either helper:
+
+```sh
+yay -S lazydb-bin
+# or
+paru -S lazydb-bin
+```
+
+Use the same AUR helper to update LazyDB as part of your normal system upgrade
+(`yay -Syu` or `paru -Syu`) and to remove it (`yay -R lazydb-bin` or
+`paru -R lazydb-bin`). Do not use LazyDB's built-in updater for this installation.
+
+The AUR package conflicts with the official `lazydb` package. The two packages
+cannot be installed side by side.
+
 ## Release Channels
 
 The standard installers select the **stable** release channel. This identifies

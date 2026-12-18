@@ -71,6 +71,9 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "irm https://lazydb.y
 brew install yelog/tap/lazydb
 ```
 
+On Arch Linux and Arch-based distributions, see the
+[community-maintained AUR package](docs/installation.md#community-packages).
+
 Follow the installer's shell instructions or open a new terminal, then start
 LazyDB:
 
