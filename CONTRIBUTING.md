@@ -69,6 +69,20 @@ superuser) privilege and is intentionally not required by the standard adapter
 suite; use a disposable maintenance database if exercising database mutation
 manually.
 
+The foreign key navigation test runs the real TUI on macOS or Linux with
+Python 3.9+ and local Docker. It starts a disposable `postgres:16` container
+on a random loopback port and ignores `LAZYDB_TEST_POSTGRES_URL`. It holds a
+lock on `pg_constraint` while the child row is visible, presses `gf` once,
+then releases the lock and checks that only the referenced parent row appears.
+
+```sh
+cargo build --locked --bin lazydb
+python3 -I -B scripts/ci/test-postgres-foreign-key-tui.py
+```
+
+Use `--binary PATH` to test a different build. The test removes its container
+and temporary profile on exit.
+
 Never paste real credentials into issues, tests, command examples, snapshots, or
 logs.
 

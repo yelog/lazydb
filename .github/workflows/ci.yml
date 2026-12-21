@@ -328,6 +328,9 @@ jobs:
         run: python3 scripts/ci/run-with-timeout.py 600 -- cargo test --locked --test postgres_adapter --no-run
       - name: PostgreSQL adapter tests
         run: python3 scripts/ci/run-with-timeout.py 600 -- cargo test --locked --test postgres_adapter -- --nocapture --test-threads=1
+      - name: PostgreSQL foreign key navigation with delayed catalog metadata
+        # Reuse the application binary built by the integration tests.
+        run: python3 -I scripts/ci/run-with-timeout.py 240 -- python3 -I -B scripts/ci/test-postgres-foreign-key-tui.py --binary target/debug/lazydb
       - name: PostgreSQL and CockroachDB AUTO cancellation tests
         run: python3 scripts/ci/run-with-timeout.py 600 -- env LAZYDB_REQUIRE_DATABASE_TESTS=1 cargo test --locked --lib pgwire_auto_cancellation_ -- --nocapture --test-threads=1
       - name: PostgreSQL principal permission tests
