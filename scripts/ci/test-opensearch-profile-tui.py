@@ -189,9 +189,14 @@ def run(args, report):
             tui.send(b"\r")
             tui.wait(lambda: tui.contains('"author"') and tui.contains('"payload"')
                      and tui.contains("Example"), "nested full source remains inspectable")
-            tui.send(b"l" * 200)
-            tui.wait(lambda: tui.contains("long-value-after-preview-limit"),
-                     "full source scrolls beyond the grid preview")
+            target = "long-value-after-preview-limit"
+            for _ in range(8):
+                tui.send(b"l" * 80)
+                if tui.contains(target):
+                    break
+            else:
+                tui.wait(lambda: tui.contains(target),
+                         "full source scrolls beyond the grid preview")
             tui.send(b"\x1b")
             tui.send(b"\x1b")
 
