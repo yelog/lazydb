@@ -418,6 +418,32 @@
 - [`e7003791`](https://github.com/yelog/lazydb/commit/e7003791) fix(ui): keep text and icons legible on highlighted backgrounds
 - [`2fb5b423`](https://github.com/yelog/lazydb/commit/2fb5b423) feat(data): support selected table and PostgreSQL schema backups
 
+## [0.3.9] - 2026-12-21
+
+### Added
+
+- Press `gf` on a foreign-key cell in a relation grid to open the referenced table filtered to the matching row. This works with single-column and composite keys. If several keys share the column, choose which one to follow. Navigation resumes after metadata loads if the selection is unchanged. `Enter` still opens Record View.
+- Build or run LazyDB from source with a Nix flake on x86_64 and ARM64 Linux or Apple Silicon macOS. Run this release with `nix run github:yelog/lazydb/v0.3.9`. The optional DuckDB and Oracle runtimes require separate installation.
+- Document how to install, update, and remove the community-maintained `lazydb-bin` AUR package on Arch Linux. It conflicts with the official `lazydb` package.
+
+### Fixed
+
+- Accept uppercase letters and symbols such as `_` and `@` in catalog and Redis editors when the terminal reports Shift along with the typed character.
+
+### Internal
+
+- Test foreign-key navigation with SQLite and delayed PostgreSQL metadata, and reduce the memory used by the pending navigation error.
+- Check the Nix package in CI and make the OpenSearch profile test scroll until the expected text appears.
+
+### Commits
+
+- [`9e8837d4`](https://github.com/yelog/lazydb/commit/9e8837d4) fix(relation): box the foreign key navigation retry state
+- [`0b9e6946`](https://github.com/yelog/lazydb/commit/0b9e6946) test(relation): verify gf retries after delayed PostgreSQL metadata
+- [`125ebd68`](https://github.com/yelog/lazydb/commit/125ebd68) test: make OpenSearch profile scrolling deterministic
+- [`70d66f49`](https://github.com/yelog/lazydb/commit/70d66f49) feat(relation): add foreign-key navigation and selector
+- [`ddcd443d`](https://github.com/yelog/lazydb/commit/ddcd443d) build: add Nix flake packaging
+- [`811dc563`](https://github.com/yelog/lazydb/commit/811dc563) docs: add Arch Linux AUR installation instructions
+
 ## Unreleased
 
 ### Fixed
@@ -2770,7 +2796,8 @@ Changes that are not part of a tagged release go here.
   lazy shells without persisting result data across restarts, and profile
   deletion removes the workspace.
 
-[unreleased]: https://github.com/yelog/lazydb/compare/v0.3.8...HEAD
+[unreleased]: https://github.com/yelog/lazydb/compare/v0.3.9...HEAD
+[0.3.9]: https://github.com/yelog/lazydb/compare/v0.3.8...v0.3.9
 [0.3.8]: https://github.com/yelog/lazydb/compare/v0.3.7...v0.3.8
 [0.3.7]: https://github.com/yelog/lazydb/compare/v0.3.6...v0.3.7
 [0.3.6]: https://github.com/yelog/lazydb/compare/v0.3.5...v0.3.6
