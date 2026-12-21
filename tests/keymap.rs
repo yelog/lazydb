@@ -4,6 +4,7 @@ use lazydb::{
     action::Action,
     app::App,
     db::ServerInfo,
+    db::catalog::QualifiedName,
     input::keymap::{Keymap, map_paste},
     model::{
         data_query::{DataQueryCandidate, DataQueryCompletion, DataQueryInput},
@@ -13,7 +14,7 @@ use lazydb::{
         profile_manager::ProfileField,
         relation::RelationTab,
         tab::{CompletionPopup, WorkspaceTab},
-        workspace::{Focus, Overlay, QueryStatus},
+        workspace::{Focus, ForeignKeySelectorOption, Overlay, QueryStatus},
     },
     profile::{ConnectionProfile, import_connection_url},
 };
@@ -1715,6 +1716,40 @@ fn table_editor_app() -> App {
 }
 
 #[test]
+fn table_editor_accepts_shifted_printable_input_but_not_ctrl_shortcuts() {
+    let mut app = table_editor_app();
+    let mut keymap = Keymap::default();
+    for character in ['A', '_'] {
+        let action = keymap
+            .map(
+                KeyEvent::new(KeyCode::Char(character), KeyModifiers::SHIFT),
+                &app,
+            )
+            .expect("a shifted printable character should be inserted");
+        assert_eq!(action, Action::CatalogEditorInsert(character));
+        app.update(action);
+    }
+    assert_eq!(
+        keymap.map(
+            KeyEvent::new(
+                KeyCode::Char('A'),
+                KeyModifiers::CONTROL | KeyModifiers::SHIFT
+            ),
+            &app
+        ),
+        None
+    );
+    let Some(lazydb::model::catalog_editor::CatalogDraft::Table(draft)) = app
+        .catalog_editor
+        .as_ref()
+        .and_then(|editor| editor.draft.as_ref())
+    else {
+        panic!("table draft expected");
+    };
+    assert_eq!(draft.name.value(), "A_");
+}
+
+#[test]
 fn table_editor_keymap_dispatches_by_focus_region() {
     let mut app = table_editor_app();
     let mut keymap = Keymap::default();
@@ -2019,6 +2054,10 @@ fn table_editor_column_details_uses_enter_to_confirm_and_esc_to_cancel() {
         )
     );
     assert_eq!(
+        keymap.map(KeyEvent::new(KeyCode::Char('A'), KeyModifiers::SHIFT), &app),
+        Some(Action::CatalogEditorInsert('A'))
+    );
+    assert_eq!(
         keymap.map(key(KeyCode::Char('n')), &app),
         Some(Action::CatalogEditorInsert('n'))
     );
@@ -2233,6 +2272,10 @@ fn table_constraint_details_keymap_owns_navigation_and_text_input() {
     );
     let mut keymap = Keymap::default();
     assert_eq!(
+        keymap.map(KeyEvent::new(KeyCode::Char('>'), KeyModifiers::SHIFT), &app),
+        Some(Action::CatalogEditorInsert('>'))
+    );
+    assert_eq!(
         keymap.map(key(KeyCode::Esc), &app),
         Some(Action::CatalogEditorCancelTableConstraintDetails)
     );
@@ -2398,6 +2441,10 @@ fn constraint_editor_maps_field_navigation_and_text_input() {
     app.overlay = Some(Overlay::CatalogEditor);
     let mut keymap = Keymap::default();
     assert_eq!(
+        keymap.map(KeyEvent::new(KeyCode::Char('>'), KeyModifiers::SHIFT), &app),
+        Some(Action::CatalogEditorInsert('>'))
+    );
+    assert_eq!(
         keymap.map(key(KeyCode::Tab), &app),
         Some(Action::CatalogEditorFieldNext)
     );
@@ -2463,6 +2510,10 @@ fn role_editor_uses_catalog_editor_field_keymap() {
     assert_eq!(
         keymap.map(key(KeyCode::Char('s')), &app),
         Some(Action::CatalogEditorPasswordInsert('s'.into()))
+    );
+    assert_eq!(
+        keymap.map(KeyEvent::new(KeyCode::Char('@'), KeyModifiers::SHIFT), &app),
+        Some(Action::CatalogEditorPasswordInsert('@'.into()))
     );
     let password_action = keymap.map(key(KeyCode::Char('s')), &app).unwrap();
     assert!(!format!("{password_action:?}").contains("ProfileInput(\"s\")"));
@@ -2920,6 +2971,11 @@ fn relation_browse_opens_record_view_with_enter_and_leaves_v_unbound() {
         CellValue::Integer(1),
     ]]));
 
+    assert_eq!(keymap.map(key(KeyCode::Char('g')), &app), None);
+    assert_eq!(
+        keymap.map(key(KeyCode::Char('f')), &app),
+        Some(Action::FollowForeignKey)
+    );
     assert_eq!(keymap.map(v, &app), None);
     assert_eq!(
         keymap.map(KeyEvent::new(KeyCode::Enter, KeyModifiers::SHIFT), &app),
@@ -2941,6 +2997,74 @@ fn relation_browse_opens_record_view_with_enter_and_leaves_v_unbound() {
     app.update(Action::FocusDataQueryInput(DataQueryInput::Where));
     assert_eq!(keymap.map(enter, &app), Some(Action::SubmitDataQuery));
     assert_eq!(keymap.map(v, &app), Some(Action::DataQueryInsert('v')));
+}
+
+#[test]
+fn foreign_key_selector_owns_navigation_confirmation_and_cancel_keys() {
+    let mut app = App::new(Vec::new());
+    app.overlay = Some(Overlay::ForeignKeySelector {
+        candidates: vec![ForeignKeySelectorOption {
+            constraint_name: "orders_customer_fk".into(),
+            source_columns: vec!["customer_id".into()],
+            referenced_relation: QualifiedName {
+                database: None,
+                schema: Some("public".into()),
+                object: "customers".into(),
+            },
+            referenced_columns: vec!["id".into()],
+        }],
+        selected: 0,
+    });
+    let mut keymap = Keymap::default();
+
+    assert_eq!(
+        keymap.map(key(KeyCode::Down), &app),
+        Some(Action::MoveForeignKeySelector(1))
+    );
+    assert_eq!(
+        keymap.map(key(KeyCode::Char('k')), &app),
+        Some(Action::MoveForeignKeySelector(-1))
+    );
+    assert_eq!(
+        keymap.map(key(KeyCode::Enter), &app),
+        Some(Action::ConfirmForeignKeySelector)
+    );
+    assert_eq!(
+        keymap.map(key(KeyCode::Char('q')), &app),
+        Some(Action::CancelForeignKeySelector)
+    );
+}
+
+#[test]
+fn foreign_key_selector_reducer_wraps_selection_and_cancels() {
+    let option = |name: &str| ForeignKeySelectorOption {
+        constraint_name: name.into(),
+        source_columns: vec!["customer_id".into()],
+        referenced_relation: QualifiedName {
+            database: None,
+            schema: Some("public".into()),
+            object: name.into(),
+        },
+        referenced_columns: vec!["id".into()],
+    };
+    let mut app = App::new(Vec::new());
+    app.overlay = Some(Overlay::ForeignKeySelector {
+        candidates: vec![option("customers"), option("accounts")],
+        selected: 0,
+    });
+
+    app.update(Action::MoveForeignKeySelector(1));
+    assert!(matches!(
+        app.overlay,
+        Some(Overlay::ForeignKeySelector { selected: 1, .. })
+    ));
+    app.update(Action::MoveForeignKeySelector(1));
+    assert!(matches!(
+        app.overlay,
+        Some(Overlay::ForeignKeySelector { selected: 0, .. })
+    ));
+    app.update(Action::CancelForeignKeySelector);
+    assert_eq!(app.overlay, None);
 }
 
 #[test]
@@ -3681,6 +3805,11 @@ fn leaving_the_owner_row_releases_the_owner_list() {
             .as_ref()
             .expect("editor")
             .owner_picker_active()
+    );
+
+    assert_eq!(
+        keymap.map(KeyEvent::new(KeyCode::Char('A'), KeyModifiers::SHIFT), &app),
+        Some(Action::CatalogOwnerPickerInsert('A'))
     );
 
     app.update(Action::CatalogEditorFocusField(2));

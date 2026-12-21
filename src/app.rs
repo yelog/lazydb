@@ -34,8 +34,9 @@ use crate::{
     db::{
         ErrorCategory,
         catalog::{
-            CatalogCount, CatalogKind, CatalogMetadata, CatalogPage, CatalogRequest,
-            CatalogRequestKey, CatalogTarget, MAX_CATALOG_PAGE_SIZE,
+            CatalogCount, CatalogEntry, CatalogKind, CatalogMetadata, CatalogPage, CatalogRequest,
+            CatalogRequestKey, CatalogTarget, ConstraintMetadata, MAX_CATALOG_PAGE_SIZE,
+            QualifiedName,
         },
         query::ColumnMeta,
         value::CellValue,
@@ -85,9 +86,9 @@ use crate::{
         },
         workspace::{
             ConnectionIdentity, ConnectionState, ConnectionStatus, ConnectionWorkspace,
-            ExecutionConfirmFocus, ExplorerState, Focus, ManualCancelFocus, Overlay,
-            PaneLayoutMetrics, PaneResize, PaneSizePreferences, QueryStatus,
-            TargetSelectorCandidate,
+            ExecutionConfirmFocus, ExplorerState, Focus, ForeignKeySelectorOption,
+            ManualCancelFocus, Overlay, PaneLayoutMetrics, PaneResize, PaneSizePreferences,
+            QueryStatus, TargetSelectorCandidate,
         },
     },
     persistence::workspace::{
@@ -109,6 +110,80 @@ pub(crate) enum RecordValues<'a> {
     Borrowed(&'a [CellValue]),
     Edited(&'a crate::model::relation_edit::RowValues),
     Owned(Vec<CellValue>),
+}
+
+type ForeignKeyCandidate = ForeignKeySelectorOption;
+
+#[derive(Clone, Debug)]
+struct ForeignKeyNavigationContext {
+    tab_id: Uuid,
+    relation_id: crate::db::catalog::CatalogId,
+    selected_row: usize,
+    selected_column: usize,
+    selected_column_name: String,
+    result_columns: Vec<String>,
+    row_values: Vec<CellValue>,
+}
+
+#[derive(Clone, Debug)]
+struct PendingForeignKeyRetry {
+    tab_id: Uuid,
+    relation: crate::db::catalog::CatalogId,
+    connection: Option<ConnectionIdentity>,
+    selected_row: usize,
+    selected_column: usize,
+    result_columns: Vec<String>,
+    row_values: Vec<CellValue>,
+}
+
+#[derive(Clone, Debug)]
+struct ForeignKeyNavigationTarget {
+    relation: crate::db::catalog::CatalogId,
+    where_clause: String,
+}
+
+#[derive(Debug)]
+enum ForeignKeyNavigationError {
+    Inactive,
+    Blocked(String),
+    MetadataMissing(PendingForeignKeyRetry),
+    NoForeignKey,
+    MultipleForeignKeys(Vec<ForeignKeyCandidate>),
+    NullValue,
+    Unsupported(String),
+    TargetMissing(QualifiedName),
+}
+
+fn foreign_key_candidates(
+    column: &CatalogEntry,
+    children: &[CatalogEntry],
+) -> Vec<ForeignKeyCandidate> {
+    let CatalogMetadata::Column(metadata) = &column.metadata else {
+        return Vec::new();
+    };
+    metadata
+        .constraint_memberships
+        .iter()
+        .filter_map(|membership| {
+            let entry = children
+                .iter()
+                .find(|entry| entry.id == membership.constraint_id)?;
+            let CatalogMetadata::Constraint(ConstraintMetadata::ForeignKey {
+                columns,
+                referenced_relation,
+                referenced_columns,
+            }) = &entry.metadata
+            else {
+                return None;
+            };
+            Some(ForeignKeyCandidate {
+                constraint_name: entry.qualified_name.object.clone(),
+                source_columns: columns.clone(),
+                referenced_relation: referenced_relation.clone(),
+                referenced_columns: referenced_columns.clone(),
+            })
+        })
+        .collect()
 }
 
 impl RecordValues<'_> {
@@ -370,6 +445,7 @@ pub struct App {
     next_search_session: u64,
     next_omni_session: u64,
     pending_navigation: Option<PendingNavigation>,
+    pending_foreign_key_retry: Option<PendingForeignKeyRetry>,
     suspended_interactions: HashMap<Uuid, SuspendedInteraction>,
     navigation_history: crate::model::navigation::NavigationHistory,
     pending_return_location: Option<crate::model::navigation::WorkspaceLocation>,
@@ -1199,6 +1275,7 @@ impl App {
             next_search_session: 0,
             next_omni_session: 0,
             pending_navigation: None,
+            pending_foreign_key_retry: None,
             suspended_interactions: HashMap::new(),
             navigation_history: Default::default(),
             pending_return_location: None,
@@ -3059,6 +3136,7 @@ impl App {
                 crate::model::tab::GridRowAlignment::Bottom,
             )],
             Id::ResultsOpenRecordView | Id::RelationOpenRecordView => vec![Action::OpenRecordView],
+            Id::RelationFollowForeignKey => vec![Action::FollowForeignKey],
             Id::ResultsCopyCell | Id::RelationCopyCell => vec![Action::CopyGridCell],
             Id::ResultsJsonCell => vec![Action::ViewJsonCell],
             Id::ResultsJsonRow => vec![Action::ViewJsonRow],
@@ -4248,6 +4326,7 @@ impl App {
                         | Action::CopyRecordViewCell
                         | Action::CopyRecordViewRow { .. }
                         | Action::ViewRecordViewValue
+                        | Action::FollowForeignKey
                         | Action::OpenRecordView
                         | Action::OpenTextDetail(_)
                         | Action::CompleteMouseTextSelection { .. }
@@ -4342,6 +4421,10 @@ impl App {
                         | Action::MoveTransactionMenu(_)
                         | Action::ConfirmTransactionMenu
                         | Action::CancelTransactionMenu
+                        | Action::MoveForeignKeySelector(_)
+                        | Action::SelectForeignKeySelector(_)
+                        | Action::ConfirmForeignKeySelector
+                        | Action::CancelForeignKeySelector
                         | Action::RelationCommit
                         | Action::RelationRollback
                         | Action::ConfirmTransactionExitChoice(_)
@@ -4496,6 +4579,10 @@ impl App {
                     | Action::MoveTargetSelector(_)
                     | Action::ConfirmTargetSelector
                     | Action::CancelTargetSelector
+                    | Action::MoveForeignKeySelector(_)
+                    | Action::SelectForeignKeySelector(_)
+                    | Action::ConfirmForeignKeySelector
+                    | Action::CancelForeignKeySelector
                     | Action::ConfirmClearTransactionOutcome
                     | Action::CancelClearTransactionOutcome
                     | Action::OpenSqlEditorList
@@ -7628,6 +7715,53 @@ impl App {
             Action::OpenRecordView => {
                 let mode = self.record_view_mode;
                 self.open_record_view(mode);
+                Vec::new()
+            }
+            Action::FollowForeignKey => self.follow_foreign_key(),
+            Action::SelectForeignKeySelector(index) => {
+                let Some(Overlay::ForeignKeySelector {
+                    candidates,
+                    selected,
+                }) = self.overlay.as_mut()
+                else {
+                    return Vec::new();
+                };
+                if index >= candidates.len() {
+                    return Vec::new();
+                }
+                *selected = index;
+                self.update(Action::ConfirmForeignKeySelector)
+            }
+            Action::MoveForeignKeySelector(delta) => {
+                if let Some(Overlay::ForeignKeySelector {
+                    candidates,
+                    selected,
+                }) = self.overlay.as_mut()
+                    && !candidates.is_empty()
+                    && delta != 0
+                {
+                    *selected =
+                        (*selected as isize + delta).rem_euclid(candidates.len() as isize) as usize;
+                }
+                Vec::new()
+            }
+            Action::ConfirmForeignKeySelector => {
+                let Some(Overlay::ForeignKeySelector {
+                    candidates,
+                    selected,
+                }) = self.overlay.take()
+                else {
+                    return Vec::new();
+                };
+                let Some(candidate) = candidates.get(selected).cloned() else {
+                    return Vec::new();
+                };
+                self.follow_foreign_key_candidate(candidate)
+            }
+            Action::CancelForeignKeySelector => {
+                if matches!(self.overlay, Some(Overlay::ForeignKeySelector { .. })) {
+                    self.overlay = None;
+                }
                 Vec::new()
             }
             Action::ToggleRecordViewMode => self.toggle_record_view_mode(),
@@ -14259,6 +14393,11 @@ impl App {
                 let connection = page.key.connection;
                 let profile_id = connection.profile_id;
                 let mut commands = self.accept_catalog_page(page);
+                if let CatalogTarget::RelationChildren { relation } = &target
+                    && self.relation_children_loaded(relation)
+                {
+                    commands.extend(self.retry_pending_foreign_key_navigation(relation));
+                }
                 commands.extend(self.dispatch_catalog_prefetch(connection));
                 if self
                     .active_console_opt()
@@ -14318,6 +14457,18 @@ impl App {
             } => {
                 if !self.catalog_request_is_current(&key) {
                     return Vec::new();
+                }
+                if let CatalogTarget::RelationChildren { relation } = &key.target
+                    && self
+                        .pending_foreign_key_retry
+                        .as_ref()
+                        .is_some_and(|retry| retry.relation == *relation)
+                {
+                    self.pending_foreign_key_retry = None;
+                    self.notify_warning(
+                        "Foreign key",
+                        "Relation metadata could not be loaded; try gf again",
+                    );
                 }
                 self.pending_parent_recoveries.remove(&key.target);
                 self.fail_catalog_page(&key, category, message);
@@ -23631,6 +23782,495 @@ impl App {
         commands
     }
 
+    fn follow_foreign_key(&mut self) -> Vec<Command> {
+        self.handle_foreign_key_navigation(self.active_foreign_key_navigation())
+    }
+
+    fn follow_foreign_key_candidate(&mut self, candidate: ForeignKeyCandidate) -> Vec<Command> {
+        let result = self
+            .active_foreign_key_context()
+            .and_then(|context| self.foreign_key_navigation_target(&context, &candidate));
+        self.handle_foreign_key_navigation(result)
+    }
+
+    fn handle_foreign_key_navigation(
+        &mut self,
+        result: Result<ForeignKeyNavigationTarget, ForeignKeyNavigationError>,
+    ) -> Vec<Command> {
+        let navigation = match result {
+            Ok(navigation) => navigation,
+            Err(ForeignKeyNavigationError::Inactive) => return Vec::new(),
+            Err(ForeignKeyNavigationError::Blocked(message)) => {
+                self.notify_warning("Foreign key", message);
+                return Vec::new();
+            }
+            Err(ForeignKeyNavigationError::MetadataMissing(retry)) => {
+                let relation = retry.relation.clone();
+                let commands = self.load_relation_children_if_missing(&relation);
+                let request_active = self.relation_children_request_active(&relation);
+                if !commands.is_empty() || request_active {
+                    self.pending_foreign_key_retry = Some(retry);
+                    self.notify_info(
+                        "Foreign key",
+                        "Loading relation metadata; navigation will continue when it finishes",
+                    );
+                } else {
+                    self.notify_warning(
+                        "Foreign key",
+                        "Relation metadata is unavailable; refresh the relation and try again",
+                    );
+                }
+                return commands;
+            }
+            Err(ForeignKeyNavigationError::NoForeignKey) => {
+                self.notify_info("Foreign key", "The selected column has no foreign key");
+                return Vec::new();
+            }
+            Err(ForeignKeyNavigationError::MultipleForeignKeys(candidates)) => {
+                self.overlay = Some(Overlay::ForeignKeySelector {
+                    candidates,
+                    selected: 0,
+                });
+                return Vec::new();
+            }
+            Err(ForeignKeyNavigationError::NullValue) => {
+                self.notify_info("Foreign key", "NULL does not identify a referenced row");
+                return Vec::new();
+            }
+            Err(ForeignKeyNavigationError::Unsupported(message)) => {
+                self.notify_warning("Foreign key", message);
+                return Vec::new();
+            }
+            Err(ForeignKeyNavigationError::TargetMissing(name)) => {
+                self.notify_warning(
+                    "Foreign key",
+                    format!(
+                        "Referenced table {} is not available in the catalog",
+                        qualified_name_display(&name)
+                    ),
+                );
+                return Vec::new();
+            }
+        };
+        self.execute_foreign_key_navigation(navigation)
+    }
+
+    fn execute_foreign_key_navigation(
+        &mut self,
+        navigation: ForeignKeyNavigationTarget,
+    ) -> Vec<Command> {
+        if self.tabs.iter().any(|tab| {
+            matches!(
+                tab,
+                WorkspaceTab::Relation(tab)
+                    if tab.descriptor.key.object_id == navigation.relation
+            ) && matches!(
+                tab,
+                WorkspaceTab::Relation(tab)
+                    if relation_has_pending_edits(tab)
+                        || tab.transaction_state != TransactionState::Idle
+            )
+        }) {
+            self.notify_warning(
+                "Foreign key",
+                "Commit or discard edits in the referenced relation before navigating",
+            );
+            return Vec::new();
+        }
+
+        self.record_active_location();
+        let mut commands = self.open_foreign_key_relation(&navigation.relation, RelationView::Data);
+        let Some(WorkspaceTab::Relation(tab)) = self.tabs.get_mut(self.active_tab) else {
+            return commands;
+        };
+        tab.query.where_input.set(&navigation.where_clause);
+        tab.query.error = None;
+        tab.query.focus = None;
+        tab.query.completion = None;
+        commands.extend(self.submit_relation_query());
+        commands
+    }
+
+    fn active_foreign_key_navigation(
+        &self,
+    ) -> Result<ForeignKeyNavigationTarget, ForeignKeyNavigationError> {
+        let context = self.active_foreign_key_context()?;
+        let children = self.relation_children_snapshot(&context.relation_id);
+        if children.is_empty() && !self.relation_children_loaded(&context.relation_id) {
+            return Err(ForeignKeyNavigationError::MetadataMissing(
+                PendingForeignKeyRetry {
+                    tab_id: context.tab_id,
+                    relation: context.relation_id.clone(),
+                    connection: self
+                        .explorer
+                        .catalog_sessions
+                        .get(&context.relation_id.profile_id())
+                        .copied(),
+                    selected_row: context.selected_row,
+                    selected_column: context.selected_column,
+                    result_columns: context.result_columns.clone(),
+                    row_values: context.row_values.clone(),
+                },
+            ));
+        }
+        let Some(column) = children
+            .iter()
+            .find(|entry| {
+                entry.kind == CatalogKind::Column
+                    && entry.qualified_name.object == context.selected_column_name
+            })
+            .or_else(|| {
+                children.iter().find(|entry| {
+                    entry.kind == CatalogKind::Column
+                        && entry
+                            .qualified_name
+                            .object
+                            .eq_ignore_ascii_case(&context.selected_column_name)
+                })
+            })
+        else {
+            return Err(ForeignKeyNavigationError::NoForeignKey);
+        };
+        let candidates = foreign_key_candidates(column, &children);
+        match candidates.as_slice() {
+            [] => Err(ForeignKeyNavigationError::NoForeignKey),
+            [candidate] => self.foreign_key_navigation_target(&context, candidate),
+            _ => Err(ForeignKeyNavigationError::MultipleForeignKeys(candidates)),
+        }
+    }
+
+    fn active_foreign_key_context(
+        &self,
+    ) -> Result<ForeignKeyNavigationContext, ForeignKeyNavigationError> {
+        if self.focus != Focus::Results || self.overlay.is_some() {
+            return Err(ForeignKeyNavigationError::Inactive);
+        }
+        let (tab_id, relation_id, selected_row, selected_column) = {
+            let Some(WorkspaceTab::Relation(tab)) = self.tabs.get(self.active_tab) else {
+                return Err(ForeignKeyNavigationError::Inactive);
+            };
+            if tab.view != RelationView::Data
+                || tab.query.focus.is_some()
+                || matches!(tab.data, RelationLoad::Loading { .. })
+            {
+                return Err(ForeignKeyNavigationError::Inactive);
+            }
+            if tab.transaction_state != TransactionState::Idle || relation_has_pending_edits(tab) {
+                return Err(ForeignKeyNavigationError::Blocked(
+                    "Commit or discard relation edits before navigating".into(),
+                ));
+            }
+            (
+                tab.id,
+                tab.descriptor.key.object_id.clone(),
+                tab.grid.selected_row,
+                tab.grid.selected_column,
+            )
+        };
+        let Some((columns, row, _, _)) = self.active_record_snapshot() else {
+            return Err(ForeignKeyNavigationError::Inactive);
+        };
+        let Some(selected_column_name) = columns
+            .get(selected_column)
+            .map(|column| column.name.clone())
+        else {
+            return Err(ForeignKeyNavigationError::Inactive);
+        };
+        let result_columns = columns
+            .iter()
+            .map(|column| column.name.clone())
+            .collect::<Vec<_>>();
+        let row_values = (0..result_columns.len())
+            .filter_map(|index| row.get(index).cloned())
+            .collect::<Vec<_>>();
+        if row_values.len() != result_columns.len() {
+            return Err(ForeignKeyNavigationError::Inactive);
+        }
+
+        Ok(ForeignKeyNavigationContext {
+            tab_id,
+            relation_id,
+            selected_row,
+            selected_column,
+            selected_column_name,
+            result_columns,
+            row_values,
+        })
+    }
+
+    fn foreign_key_navigation_target(
+        &self,
+        context: &ForeignKeyNavigationContext,
+        candidate: &ForeignKeyCandidate,
+    ) -> Result<ForeignKeyNavigationTarget, ForeignKeyNavigationError> {
+        let values = candidate
+            .source_columns
+            .iter()
+            .map(|source_column| {
+                let index = context
+                    .result_columns
+                    .iter()
+                    .position(|column| column == source_column)
+                    .or_else(|| {
+                        context
+                            .result_columns
+                            .iter()
+                            .position(|column| column.eq_ignore_ascii_case(source_column))
+                    })
+                    .ok_or_else(|| {
+                        ForeignKeyNavigationError::Unsupported(format!(
+                            "Source column {source_column} is missing from the relation result"
+                        ))
+                    })?;
+                context.row_values.get(index).cloned().ok_or_else(|| {
+                    ForeignKeyNavigationError::Unsupported(format!(
+                        "Source column {source_column} has no value in the selected row"
+                    ))
+                })
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let Some(where_clause) = sql::relation_filter_for_values(
+            &candidate.referenced_columns,
+            &values,
+            self.sql_history_dialect(Some(context.relation_id.profile_id())),
+        )
+        .map_err(|error| ForeignKeyNavigationError::Unsupported(error.to_string()))?
+        else {
+            return Err(ForeignKeyNavigationError::NullValue);
+        };
+        let Some(relation) = self.find_catalog_relation(
+            context.relation_id.profile_id(),
+            &candidate.referenced_relation,
+        ) else {
+            return Err(ForeignKeyNavigationError::TargetMissing(
+                candidate.referenced_relation.clone(),
+            ));
+        };
+        Ok(ForeignKeyNavigationTarget {
+            relation,
+            where_clause,
+        })
+    }
+
+    fn relation_children_request_active(&self, relation: &crate::db::catalog::CatalogId) -> bool {
+        self.explorer
+            .normalized
+            .profiles
+            .get(&relation.profile_id())
+            .is_some_and(|profile| {
+                profile
+                    .pending_requests
+                    .contains_key(&ExplorerOwnerId::Catalog(relation.clone()))
+            })
+    }
+
+    fn retry_pending_foreign_key_navigation(
+        &mut self,
+        relation: &crate::db::catalog::CatalogId,
+    ) -> Vec<Command> {
+        let Some(retry) = self.pending_foreign_key_retry.take() else {
+            return Vec::new();
+        };
+        if retry.relation != *relation {
+            self.pending_foreign_key_retry = Some(retry);
+            return Vec::new();
+        }
+        if !self.foreign_key_retry_context_matches(&retry) {
+            return Vec::new();
+        }
+        self.follow_foreign_key()
+    }
+
+    fn foreign_key_retry_context_matches(&self, retry: &PendingForeignKeyRetry) -> bool {
+        if self.focus != Focus::Results
+            || self.active_tab >= self.tabs.len()
+            || self.tabs[self.active_tab].id() != retry.tab_id
+        {
+            return false;
+        }
+        if let Some(connection) = retry.connection
+            && (self.explorer.catalog_sessions.get(&connection.profile_id) != Some(&connection)
+                || self.sessions.get_by_identity(connection).is_none())
+        {
+            return false;
+        }
+        let Some(WorkspaceTab::Relation(tab)) = self.tabs.get(self.active_tab) else {
+            return false;
+        };
+        if tab.descriptor.key.object_id != retry.relation
+            || tab.grid.selected_row != retry.selected_row
+            || tab.grid.selected_column != retry.selected_column
+        {
+            return false;
+        }
+        let Some((columns, row, _, _)) = self.active_record_snapshot() else {
+            return false;
+        };
+        let result_columns = columns
+            .iter()
+            .map(|column| column.name.clone())
+            .collect::<Vec<_>>();
+        let row_values = (0..result_columns.len())
+            .filter_map(|index| row.get(index).cloned())
+            .collect::<Vec<_>>();
+        result_columns == retry.result_columns && row_values == retry.row_values
+    }
+
+    fn relation_children_snapshot(
+        &self,
+        relation: &crate::db::catalog::CatalogId,
+    ) -> Vec<CatalogEntry> {
+        if let Some(WorkspaceTab::Relation(tab)) = self.tabs.iter().find(|tab| {
+            matches!(
+                tab,
+                WorkspaceTab::Relation(tab) if tab.descriptor.key.object_id == *relation
+            )
+        }) {
+            if let RelationLoad::Ready(ddl) = &tab.ddl
+                && ddl.value.relation.id == *relation
+            {
+                return ddl.value.children.entries.clone();
+            }
+        }
+        if let Some(index) = self.explorer.completion_indexes.get(&relation.profile_id()) {
+            let entries = index
+                .entries()
+                .iter()
+                .filter(|entry| {
+                    entry.kind.is_relation_child() && entry.relation_id.as_ref() == Some(relation)
+                })
+                .cloned()
+                .collect::<Vec<_>>();
+            if !entries.is_empty() {
+                return entries;
+            }
+        }
+        self.explorer
+            .normalized
+            .profiles
+            .get(&relation.profile_id())
+            .map(|profile| {
+                profile
+                    .catalog
+                    .children(relation)
+                    .iter()
+                    .filter_map(|id| profile.catalog.get(id))
+                    .filter(|entry| entry.kind.is_relation_child())
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    fn relation_children_loaded(&self, relation: &crate::db::catalog::CatalogId) -> bool {
+        self.explorer
+            .normalized
+            .profiles
+            .get(&relation.profile_id())
+            .and_then(|profile| {
+                profile
+                    .load_states
+                    .get(&ExplorerOwnerId::Catalog(relation.clone()))
+            })
+            .is_some_and(|state| matches!(state, ExplorerLoadState::Loaded { next_cursor: None }))
+    }
+
+    fn load_relation_children_if_missing(
+        &mut self,
+        relation: &crate::db::catalog::CatalogId,
+    ) -> Vec<Command> {
+        if self.relation_children_loaded(relation) {
+            return Vec::new();
+        }
+        let Ok(target) = CatalogTarget::relation_children(relation.clone()) else {
+            return Vec::new();
+        };
+        self.start_catalog_request(target, None, CatalogRequestIntent::Automatic)
+    }
+
+    fn find_catalog_relation(
+        &self,
+        profile_id: Uuid,
+        name: &QualifiedName,
+    ) -> Option<crate::db::catalog::CatalogId> {
+        if let Some(profile) = self.explorer.normalized.profiles.get(&profile_id)
+            && let Some(entry) = profile
+                .catalog
+                .entries()
+                .values()
+                .find(|entry| entry.kind == CatalogKind::Table && entry.qualified_name == *name)
+        {
+            return Some(entry.id.clone());
+        }
+        if let Some(index) = self.explorer.completion_indexes.get(&profile_id)
+            && let Some(entry) = index
+                .entries()
+                .iter()
+                .find(|entry| entry.kind == CatalogKind::Table && entry.qualified_name == *name)
+        {
+            return Some(entry.id.clone());
+        }
+        self.tabs.iter().find_map(|tab| match tab {
+            WorkspaceTab::Relation(tab)
+                if tab.descriptor.key.profile_id == profile_id
+                    && tab.descriptor.kind == CatalogKind::Table
+                    && tab.descriptor.qualified_name == *name =>
+            {
+                Some(tab.descriptor.key.object_id.clone())
+            }
+            _ => None,
+        })
+    }
+
+    fn open_foreign_key_relation(
+        &mut self,
+        relation: &crate::db::catalog::CatalogId,
+        view: RelationView,
+    ) -> Vec<Command> {
+        if self
+            .explorer
+            .normalized
+            .profiles
+            .get(&relation.profile_id())
+            .and_then(|profile| profile.catalog.get(relation))
+            .is_some()
+        {
+            return self.open_catalog_relation(relation, view);
+        }
+        if let Some(entry) = self
+            .explorer
+            .completion_indexes
+            .get(&relation.profile_id())
+            .and_then(|index| index.entries().iter().find(|entry| entry.id == *relation))
+            .cloned()
+        {
+            let descriptor = RelationDescriptor {
+                key: RelationKey {
+                    profile_id: relation.profile_id(),
+                    object_id: relation.clone(),
+                },
+                qualified_name: entry.qualified_name.clone(),
+                kind: entry.kind,
+                title: entry.qualified_name.object.clone(),
+            };
+            return self.open_relation_descriptor(descriptor, view);
+        }
+        if let Some(index) = self.tabs.iter().position(|tab| {
+            matches!(
+                tab,
+                WorkspaceTab::Relation(tab) if tab.descriptor.key.object_id == *relation
+            )
+        }) {
+            self.active_tab = index;
+            if let WorkspaceTab::Relation(tab) = &mut self.tabs[index] {
+                tab.view = view;
+            }
+            self.focus = Focus::Results;
+            return self.load_active_relation(false);
+        }
+        Vec::new()
+    }
+
     fn open_selected_relation(&mut self, view: RelationView) -> Vec<Command> {
         let Some(ExplorerNodeId::Catalog(selected_id)) = self.explorer.selected_id().cloned()
         else {
@@ -24549,6 +25189,18 @@ fn relation_is_in_scope(tab: &RelationTab, scope: &crate::profile::CatalogScope)
     })
 }
 
+fn qualified_name_display(name: &QualifiedName) -> String {
+    [
+        name.database.as_deref(),
+        name.schema.as_deref(),
+        Some(name.object.as_str()),
+    ]
+    .into_iter()
+    .flatten()
+    .collect::<Vec<_>>()
+    .join(".")
+}
+
 fn relation_has_pending_edits(tab: &RelationTab) -> bool {
     tab.edit.as_ref().is_some_and(|edit| {
         edit.has_dirty_rows() || edit.has_unfinished_cell_edit() || edit.has_pending_work()
@@ -25138,6 +25790,101 @@ mod tests {
         );
         assert!(!message.contains("active catalog snapshot"));
         assert!(!message.contains("relation-children"));
+    }
+
+    #[test]
+    fn foreign_key_candidates_keep_all_memberships_for_selector_menu() {
+        let profile = Uuid::new_v4();
+        let relation = CatalogId::new(profile, CatalogKind::Table, ["db", "public", "orders"]);
+        let column_id = CatalogId::new(
+            profile,
+            CatalogKind::Column,
+            ["db", "public", "orders", "customer_id"],
+        );
+        let first_id = CatalogId::new(
+            profile,
+            CatalogKind::ForeignKey,
+            ["db", "public", "orders", "orders_customer_fk"],
+        );
+        let second_id = CatalogId::new(
+            profile,
+            CatalogKind::ForeignKey,
+            ["db", "public", "orders", "orders_account_fk"],
+        );
+        let relation_name = QualifiedName {
+            database: Some("db".into()),
+            schema: Some("public".into()),
+            object: "orders".into(),
+        };
+        let first = CatalogEntry::relation_child(
+            first_id.clone(),
+            relation.clone(),
+            QualifiedName {
+                object: "orders_customer_fk".into(),
+                ..relation_name.clone()
+            },
+            "foreign_key",
+            OptionalMetadata::Unsupported,
+            CatalogMetadata::Constraint(ConstraintMetadata::ForeignKey {
+                columns: vec!["customer_id".into()],
+                referenced_relation: QualifiedName {
+                    object: "customers".into(),
+                    ..relation_name.clone()
+                },
+                referenced_columns: vec!["id".into()],
+            }),
+        )
+        .unwrap();
+        let second = CatalogEntry::relation_child(
+            second_id.clone(),
+            relation.clone(),
+            QualifiedName {
+                object: "orders_account_fk".into(),
+                ..relation_name.clone()
+            },
+            "foreign_key",
+            OptionalMetadata::Unsupported,
+            CatalogMetadata::Constraint(ConstraintMetadata::ForeignKey {
+                columns: vec!["customer_id".into()],
+                referenced_relation: QualifiedName {
+                    object: "accounts".into(),
+                    ..relation_name
+                },
+                referenced_columns: vec!["id".into()],
+            }),
+        )
+        .unwrap();
+        let mut metadata = ColumnMetadata::new(1, "integer", false);
+        metadata.constraint_memberships.extend([
+            crate::db::catalog::ConstraintMembership {
+                constraint_id: first_id,
+                ordinal_position: 1,
+            },
+            crate::db::catalog::ConstraintMembership {
+                constraint_id: second_id,
+                ordinal_position: 2,
+            },
+        ]);
+        let column = CatalogEntry::relation_child(
+            column_id,
+            relation,
+            QualifiedName {
+                database: Some("db".into()),
+                schema: Some("public".into()),
+                object: "customer_id".into(),
+            },
+            "integer",
+            OptionalMetadata::Unsupported,
+            CatalogMetadata::Column(metadata),
+        )
+        .unwrap();
+
+        let candidates = super::foreign_key_candidates(&column, &[first, second]);
+        assert_eq!(candidates.len(), 2);
+        assert_eq!(candidates[0].constraint_name, "orders_customer_fk");
+        assert_eq!(candidates[0].referenced_relation.object, "customers");
+        assert_eq!(candidates[1].constraint_name, "orders_account_fk");
+        assert_eq!(candidates[1].referenced_relation.object, "accounts");
     }
 
     #[test]

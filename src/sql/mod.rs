@@ -58,7 +58,7 @@ pub(crate) use identifier_match::{identifier_match, identifier_match_positions};
 pub use range::TextRange;
 pub use relation_filter::{
     RelationColumnSort, RelationFilterError, SortDirection, cycle_relation_column_sort,
-    relation_column_sort_projection, validate_relation_preview_options,
+    relation_column_sort_projection, relation_filter_for_values, validate_relation_preview_options,
 };
 pub use risk::{SqlRisk, SqlRiskAggregate, SqlRiskAnalysis, classify_sql};
 pub use scope::{

@@ -86,8 +86,8 @@ use crate::{
         relation::RelationLoad,
         tab::{DataGridViewport, ResultView, WorkspaceTab},
         workspace::{
-            ConnectionStatus, ExplorerSearchPhase, Focus, Overlay, PaneLayoutMetrics, PaneSplit,
-            QueryStatus, TargetSelectorCandidate, VisibleCatalogNode,
+            ConnectionStatus, ExplorerSearchPhase, Focus, ForeignKeySelectorOption, Overlay,
+            PaneLayoutMetrics, PaneSplit, QueryStatus, TargetSelectorCandidate, VisibleCatalogNode,
         },
     },
     security::sanitize_terminal_text,
@@ -287,6 +287,8 @@ pub enum HitTarget {
     DatabaseSelectorRow(usize),
     TransactionMenuItem(usize),
     TransactionMenuCancel,
+    ForeignKeySelectorRow(usize),
+    ForeignKeySelectorCancel,
     TransactionExitChoice(crate::model::transaction::TransactionExitChoice),
     TransactionExitCancel,
     ManualCancellationKeepRunning,
@@ -1875,6 +1877,7 @@ fn overlay_key(overlay: &Overlay) -> animation::OverlayKey {
         Overlay::RelationTransactionConfirm(_) => animation::OverlayKey::RelationTransactionConfirm,
         Overlay::ClearTransactionOutcome { .. } => animation::OverlayKey::ClearTransactionOutcome,
         Overlay::TransactionMenu { .. } => animation::OverlayKey::TransactionMenu,
+        Overlay::ForeignKeySelector { .. } => animation::OverlayKey::TransactionMenu,
         Overlay::TargetSelector { .. } => animation::OverlayKey::TargetSelector,
         Overlay::DatabaseSelector(_) => animation::OverlayKey::DatabaseSelector,
         Overlay::DeleteConsole { .. } => animation::OverlayKey::DeleteConsole,
@@ -5513,6 +5516,12 @@ fn render_overlay(
         Overlay::TransactionMenu { selected } => {
             render_transaction_menu(frame, area, app, *selected, theme, state);
         }
+        Overlay::ForeignKeySelector {
+            candidates,
+            selected,
+        } => {
+            render_foreign_key_selector(frame, area, candidates, *selected, theme, state);
+        }
         Overlay::TargetSelector {
             candidates,
             selected,
@@ -6234,6 +6243,104 @@ fn render_transaction_menu(
             .block(panel_block(" TRANSACTION ", true, theme))
             .style(Style::new().bg(theme.surface_raised)),
         popup,
+    );
+}
+
+fn render_foreign_key_selector(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    candidates: &[ForeignKeySelectorOption],
+    selected: usize,
+    theme: Theme,
+    state: &mut UiState,
+) {
+    const MAX_VISIBLE_ROWS: usize = 12;
+    let visible_count = candidates.len().clamp(1, MAX_VISIBLE_ROWS);
+    let height = (visible_count as u16 + 5).clamp(8, 20).min(area.height);
+    let width = 86.min(area.width);
+    let popup = centered(area, width, height);
+    frame.render_widget(Clear, popup);
+    let block = panel_block(" FOLLOW FOREIGN KEY ", true, theme);
+    let inner = block.inner(popup);
+    frame.render_widget(block, popup);
+
+    let start = selected
+        .saturating_sub(visible_count.saturating_sub(1))
+        .min(candidates.len().saturating_sub(visible_count));
+    let end = start.saturating_add(visible_count).min(candidates.len());
+    let mut lines = vec![Line::from(Span::styled(
+        "Choose the referenced relation",
+        theme.title(false),
+    ))];
+    for (offset, candidate) in candidates[start..end].iter().enumerate() {
+        let index = start + offset;
+        let marker = if index == selected { "› " } else { "  " };
+        let relation = [
+            candidate.referenced_relation.database.as_deref(),
+            candidate.referenced_relation.schema.as_deref(),
+            Some(candidate.referenced_relation.object.as_str()),
+        ]
+        .into_iter()
+        .flatten()
+        .map(sanitize_terminal_text)
+        .collect::<Vec<_>>()
+        .join(".");
+        let label = format!(
+            "{}: ({}) → {} ({})",
+            sanitize_terminal_text(&candidate.constraint_name),
+            candidate
+                .source_columns
+                .iter()
+                .map(|column| sanitize_terminal_text(column))
+                .collect::<Vec<_>>()
+                .join(", "),
+            relation,
+            candidate
+                .referenced_columns
+                .iter()
+                .map(|column| sanitize_terminal_text(column))
+                .collect::<Vec<_>>()
+                .join(", "),
+        );
+        let style = if index == selected {
+            Style::new()
+                .fg(theme.text)
+                .bg(theme.selection)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::new().fg(theme.text).bg(theme.surface_raised)
+        };
+        let row = inner.y.saturating_add(1 + offset as u16);
+        if row < inner.bottom() {
+            let row_area = Rect::new(inner.x, row, inner.width, 1);
+            state.hit_regions.push(HitRegion {
+                area: row_area,
+                target: HitTarget::ForeignKeySelectorRow(index),
+            });
+            lines.push(Line::from(Span::styled(
+                format!(
+                    "{}{}",
+                    marker,
+                    truncate_to_cells(&label, usize::from(inner.width).saturating_sub(2))
+                ),
+                style,
+            )));
+        }
+    }
+    let cancel_y = inner.bottom().saturating_sub(2);
+    if cancel_y >= inner.y && cancel_y < inner.bottom() {
+        state.hit_regions.push(HitRegion {
+            area: Rect::new(inner.x, cancel_y, inner.width, 1),
+            target: HitTarget::ForeignKeySelectorCancel,
+        });
+    }
+    lines.push(Line::from(Span::styled(
+        "Esc cancel · Enter follow selected relation",
+        Style::new().fg(theme.muted).bg(theme.surface_raised),
+    )));
+    frame.render_widget(
+        Paragraph::new(lines).style(Style::new().fg(theme.text).bg(theme.surface_raised)),
+        inner,
     );
 }
 

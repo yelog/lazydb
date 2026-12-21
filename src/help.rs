@@ -241,6 +241,7 @@ fn shortcut_context_with_overlay(app: &App, include_help: bool) -> ShortcutConte
                     ShortcutContext::ClearTransactionOutcomeConfirmation
                 }
                 Overlay::TransactionMenu { .. } => ShortcutContext::Message,
+                Overlay::ForeignKeySelector { .. } => ShortcutContext::Message,
                 Overlay::TargetSelector { .. } => ShortcutContext::TargetSelector,
                 Overlay::DatabaseSelector(_) => ShortcutContext::DatabaseSelector,
                 Overlay::DeleteConsole { .. } => ShortcutContext::DeleteConsoleConfirmation,
@@ -491,6 +492,7 @@ pub enum HelpShortcutId {
     ResultsAlignBottom,
     ResultsOpenRecordView,
     RelationOpenRecordView,
+    RelationFollowForeignKey,
     ResultsCopyCell,
     RelationCopyCell,
     ResultsJsonCell,
@@ -881,6 +883,7 @@ const fn footer_priority(id: HelpShortcutId) -> Option<u8> {
         | EditorNormal
         | ResultsOpenRecordView
         | RelationOpenRecordView
+        | RelationFollowForeignKey
         | OutputCopy
         | RelationDdlCopy
         | RelationEditCell => 5,
@@ -2099,6 +2102,15 @@ static SHORTCUT_CATALOG: &[Shortcut] = &[
         "open Record View",
         RecordViewAvailable,
         executable
+    ),
+    row!(
+        RelationFollowForeignKey,
+        [RelationDataBrowse],
+        "gf",
+        "follow the selected foreign key",
+        RelationData,
+        Goto,
+        "f"
     ),
     row!(ResultsCopyCell, [SqlResultsData], "y", "copy selected cell"),
     row!(
@@ -4099,12 +4111,13 @@ fn footer_rank(
             Id::ResultsMoveRight => Some(4),
             Id::RelationCopyCell => Some(5),
             Id::RelationOpenRecordView => Some(6),
-            Id::RelationEditCell => Some(7),
-            Id::RelationClearCell => Some(8),
-            Id::RelationInsertRow => Some(9),
-            Id::RelationVisualLine => Some(10),
-            Id::RelationPaste => Some(11),
-            Id::RelationCommit => Some(12),
+            Id::RelationFollowForeignKey => Some(7),
+            Id::RelationEditCell => Some(8),
+            Id::RelationClearCell => Some(9),
+            Id::RelationInsertRow => Some(10),
+            Id::RelationVisualLine => Some(11),
+            Id::RelationPaste => Some(12),
+            Id::RelationCommit => Some(13),
             _ => None,
         },
         ShortcutContext::RelationDataBrowse => match id {
@@ -4113,11 +4126,12 @@ fn footer_rank(
             Id::ResultsMoveUp => Some(3),
             Id::ResultsMoveRight => Some(4),
             Id::RelationOpenRecordView => Some(5),
-            Id::RelationCopyCell => Some(6),
-            Id::ResultsCopyRow => Some(8),
-            Id::RelationWhere => Some(9),
-            Id::RelationOrderBy => Some(10),
-            Id::RelationRefresh => Some(11),
+            Id::RelationFollowForeignKey => Some(6),
+            Id::RelationCopyCell => Some(7),
+            Id::ResultsCopyRow => Some(9),
+            Id::RelationWhere => Some(10),
+            Id::RelationOrderBy => Some(11),
+            Id::RelationRefresh => Some(12),
             _ => None,
         },
         ShortcutContext::MongoDocumentFields => match id {
@@ -5652,6 +5666,7 @@ mod tests {
                 "l",
                 "y",
                 "Enter",
+                "gf",
                 "e",
                 "Backspace",
                 "a",
@@ -5688,7 +5703,7 @@ mod tests {
         let rows = footer_sequences(ShortcutContext::RelationDataBrowse, read_only);
         assert_eq!(
             rows,
-            vec!["h", "j", "k", "l", "Enter", "y", "Y", "/", "s", "r"]
+            vec!["h", "j", "k", "l", "Enter", "gf", "y", "Y", "/", "s", "r"]
         );
         for editing in ["e", "Backspace", "a", "V", "p", "Ctrl-s"] {
             assert!(!rows.contains(&editing));

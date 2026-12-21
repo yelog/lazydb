@@ -2,8 +2,9 @@ use chrono::Datelike;
 use lazydb::{
     action::{Action, Command},
     db::catalog::{
-        CatalogEntry, CatalogId, CatalogKind, CatalogMetadata, ColumnMetadata, ConstraintMetadata,
-        IndexMetadata, OptionalMetadata, QualifiedName,
+        CatalogCount, CatalogEntry, CatalogId, CatalogKind, CatalogMetadata, CatalogPage,
+        CatalogTarget, ColumnMetadata, ConstraintMembership, ConstraintMetadata, IndexMetadata,
+        OptionalMetadata, QualifiedName,
     },
     db::catalog_mutation::{CatalogMutationImpact, CatalogMutationNamespace},
     db::query::{ColumnMeta, QueryOutcome, QueryStats, ResultSet},
@@ -16,6 +17,7 @@ use lazydb::{
             RelationDescriptor, RelationKey, RelationSnapshotProvenance, RelationTab, RelationView,
         },
         tab::{ConsoleTab, ResultView, WorkspaceTab},
+        workspace::Overlay,
     },
 };
 use uuid::Uuid;
@@ -195,6 +197,693 @@ fn explicit_catalog_id_opens_relation_without_changing_selection_when_auto_revea
         tab,
         WorkspaceTab::Relation(tab) if tab.descriptor.key.object_id == table_id
     )));
+}
+
+#[test]
+fn follow_foreign_key_opens_referenced_relation_with_composite_filter() {
+    let profile = lazydb::profile::import_connection_url("sqlite::memory:", Some("fk-navigation"))
+        .unwrap()
+        .profile;
+    let profile_id = profile.id;
+    let mut app = lazydb::app::App::new(vec![profile.clone()]);
+    app.update(Action::ConnectionSucceeded {
+        profile_id,
+        generation: 1,
+        server: lazydb::db::ServerInfo {
+            kind: lazydb::profile::DatabaseKind::Sqlite,
+            version: "3".into(),
+            database: ":memory:".into(),
+            current_user: None,
+        },
+        mutation_capabilities: Default::default(),
+    });
+
+    let database_id = CatalogId::new(profile_id, CatalogKind::Database, [":memory:"]);
+    let schema_id = CatalogId::new(profile_id, CatalogKind::Schema, [":memory:", "main"]);
+    let child_id = CatalogId::new(
+        profile_id,
+        CatalogKind::Table,
+        [":memory:", "main", "child"],
+    );
+    let parent_id = CatalogId::new(
+        profile_id,
+        CatalogKind::Table,
+        [":memory:", "main", "parent"],
+    );
+    let foreign_key_id = CatalogId::new(
+        profile_id,
+        CatalogKind::ForeignKey,
+        [":memory:", "main", "child", "child_parent_fk"],
+    );
+    let tenant_column_id = CatalogId::new(
+        profile_id,
+        CatalogKind::Column,
+        [":memory:", "main", "child", "tenant_id"],
+    );
+    let parent_column_id = CatalogId::new(
+        profile_id,
+        CatalogKind::Column,
+        [":memory:", "main", "child", "parent_id"],
+    );
+    let database_name = QualifiedName {
+        database: Some(":memory:".into()),
+        schema: None,
+        object: ":memory:".into(),
+    };
+    let schema_name = QualifiedName {
+        database: Some(":memory:".into()),
+        schema: Some("main".into()),
+        object: "main".into(),
+    };
+    let child_name = QualifiedName {
+        database: Some(":memory:".into()),
+        schema: Some("main".into()),
+        object: "child".into(),
+    };
+    let parent_name = QualifiedName {
+        database: Some(":memory:".into()),
+        schema: Some("main".into()),
+        object: "parent".into(),
+    };
+    let database = CatalogEntry::database(
+        database_id.clone(),
+        database_name,
+        "database",
+        OptionalMetadata::Unsupported,
+        true,
+    )
+    .unwrap();
+    let schema = CatalogEntry::schema(
+        schema_id.clone(),
+        database_id,
+        schema_name,
+        "schema",
+        OptionalMetadata::Unsupported,
+        true,
+    )
+    .unwrap();
+    let child = CatalogEntry::relation(
+        child_id.clone(),
+        schema_id.clone(),
+        child_name.clone(),
+        "table",
+        OptionalMetadata::Unsupported,
+        true,
+    )
+    .unwrap();
+    let parent = CatalogEntry::relation(
+        parent_id.clone(),
+        schema_id,
+        parent_name.clone(),
+        "table",
+        OptionalMetadata::Unsupported,
+        true,
+    )
+    .unwrap();
+    let foreign_key = CatalogEntry::relation_child(
+        foreign_key_id.clone(),
+        child_id.clone(),
+        QualifiedName {
+            object: "child_parent_fk".into(),
+            ..child_name.clone()
+        },
+        "foreign_key",
+        OptionalMetadata::Unsupported,
+        CatalogMetadata::Constraint(ConstraintMetadata::ForeignKey {
+            columns: vec!["tenant_id".into(), "parent_id".into()],
+            referenced_relation: parent_name.clone(),
+            referenced_columns: vec!["tenant_id".into(), "parent_id".into()],
+        }),
+    )
+    .unwrap();
+    let mut tenant_metadata = ColumnMetadata::new(1, "integer", false);
+    tenant_metadata
+        .constraint_memberships
+        .push(ConstraintMembership {
+            constraint_id: foreign_key_id.clone(),
+            ordinal_position: 1,
+        });
+    let tenant_column = CatalogEntry::relation_child(
+        tenant_column_id,
+        child_id.clone(),
+        QualifiedName {
+            object: "tenant_id".into(),
+            ..child_name.clone()
+        },
+        "integer",
+        OptionalMetadata::Unsupported,
+        CatalogMetadata::Column(tenant_metadata),
+    )
+    .unwrap();
+    let mut parent_metadata = ColumnMetadata::new(2, "integer", false);
+    parent_metadata
+        .constraint_memberships
+        .push(ConstraintMembership {
+            constraint_id: foreign_key_id,
+            ordinal_position: 2,
+        });
+    let parent_column = CatalogEntry::relation_child(
+        parent_column_id,
+        child_id.clone(),
+        QualifiedName {
+            object: "parent_id".into(),
+            ..child_name.clone()
+        },
+        "integer",
+        OptionalMetadata::Unsupported,
+        CatalogMetadata::Column(parent_metadata),
+    )
+    .unwrap();
+    app.explorer
+        .normalized
+        .profiles
+        .get_mut(&profile_id)
+        .unwrap()
+        .catalog
+        .insert_subtree(vec![
+            database,
+            schema,
+            child,
+            parent,
+            foreign_key,
+            tenant_column,
+            parent_column,
+        ])
+        .unwrap();
+
+    let mut source_tab = RelationTab::with_descriptor(
+        RelationDescriptor {
+            key: RelationKey {
+                profile_id,
+                object_id: child_id,
+            },
+            qualified_name: child_name,
+            kind: CatalogKind::Table,
+            title: "child".into(),
+        },
+        RelationView::Data,
+    );
+    source_tab.data =
+        lazydb::model::relation::RelationLoad::Ready(lazydb::model::relation::OwnedSnapshot::new(
+            lazydb::db::RelationPreview {
+                sql: "select * from child".into(),
+                result: QueryOutcome {
+                    result_sets: vec![ResultSet {
+                        columns: vec![
+                            ColumnMeta {
+                                name: "tenant_id".into(),
+                                type_name: "integer".into(),
+                            },
+                            ColumnMeta {
+                                name: "parent_id".into(),
+                                type_name: "integer".into(),
+                            },
+                        ],
+                        rows: vec![vec![CellValue::Integer(7), CellValue::Integer(42)]],
+                        affected_rows: 0,
+                    }],
+                    stats: QueryStats::new(std::time::Duration::ZERO, std::time::Duration::ZERO, 0),
+                },
+                pagination: default_pagination(1),
+                row_versions: None,
+            },
+            lazydb::identity::ConnectionIdentity {
+                profile_id,
+                generation: 1,
+            },
+            lazydb::profile::CatalogScope::for_profile(
+                lazydb::profile::DatabaseKind::Sqlite,
+                ":memory:",
+                Some("main"),
+            ),
+        ));
+    source_tab.grid.selected_row = 0;
+    source_tab.grid.selected_column = 1;
+    app.tabs.push(WorkspaceTab::Relation(source_tab));
+    app.active_tab = app.tabs.len() - 1;
+    app.focus = lazydb::model::workspace::Focus::Results;
+
+    app.update(Action::FollowForeignKey);
+
+    let WorkspaceTab::Relation(tab) = &app.tabs[app.active_tab] else {
+        panic!("expected referenced relation tab")
+    };
+    assert_eq!(tab.descriptor.qualified_name.object, "parent");
+    assert_eq!(
+        tab.query.where_input.value(),
+        "\"tenant_id\" = 7 AND \"parent_id\" = 42"
+    );
+}
+
+#[test]
+fn follow_foreign_key_selects_second_candidate_and_filters_the_selected_target() {
+    let profile = lazydb::profile::import_connection_url("sqlite::memory:", Some("fk-menu"))
+        .unwrap()
+        .profile;
+    let profile_id = profile.id;
+    let mut app = lazydb::app::App::new(vec![profile.clone()]);
+    app.update(Action::ConnectionSucceeded {
+        profile_id,
+        generation: 1,
+        server: lazydb::db::ServerInfo {
+            kind: lazydb::profile::DatabaseKind::Sqlite,
+            version: "3".into(),
+            database: ":memory:".into(),
+            current_user: None,
+        },
+        mutation_capabilities: Default::default(),
+    });
+
+    let database_id = CatalogId::new(profile_id, CatalogKind::Database, [":memory:"]);
+    let schema_id = CatalogId::new(profile_id, CatalogKind::Schema, [":memory:", "main"]);
+    let source_id = CatalogId::new(
+        profile_id,
+        CatalogKind::Table,
+        [":memory:", "main", "orders"],
+    );
+    let customers_id = CatalogId::new(
+        profile_id,
+        CatalogKind::Table,
+        [":memory:", "main", "customers"],
+    );
+    let accounts_id = CatalogId::new(
+        profile_id,
+        CatalogKind::Table,
+        [":memory:", "main", "accounts"],
+    );
+    let customer_fk_id = CatalogId::new(
+        profile_id,
+        CatalogKind::ForeignKey,
+        [":memory:", "main", "orders", "orders_customer_fk"],
+    );
+    let account_fk_id = CatalogId::new(
+        profile_id,
+        CatalogKind::ForeignKey,
+        [":memory:", "main", "orders", "orders_account_fk"],
+    );
+    let customer_column_id = CatalogId::new(
+        profile_id,
+        CatalogKind::Column,
+        [":memory:", "main", "orders", "customer_id"],
+    );
+    let qualified = |object: &str| QualifiedName {
+        database: Some(":memory:".into()),
+        schema: Some("main".into()),
+        object: object.into(),
+    };
+    let source_name = qualified("orders");
+    let customers_name = qualified("customers");
+    let accounts_name = qualified("accounts");
+    let database = CatalogEntry::database(
+        database_id.clone(),
+        QualifiedName {
+            database: Some(":memory:".into()),
+            schema: None,
+            object: ":memory:".into(),
+        },
+        "database",
+        OptionalMetadata::Unsupported,
+        true,
+    )
+    .unwrap();
+    let schema = CatalogEntry::schema(
+        schema_id.clone(),
+        database_id,
+        QualifiedName {
+            database: Some(":memory:".into()),
+            schema: Some("main".into()),
+            object: "main".into(),
+        },
+        "schema",
+        OptionalMetadata::Unsupported,
+        true,
+    )
+    .unwrap();
+    let source = CatalogEntry::relation(
+        source_id.clone(),
+        schema_id.clone(),
+        source_name.clone(),
+        "table",
+        OptionalMetadata::Unsupported,
+        true,
+    )
+    .unwrap();
+    let customers = CatalogEntry::relation(
+        customers_id.clone(),
+        schema_id.clone(),
+        customers_name.clone(),
+        "table",
+        OptionalMetadata::Unsupported,
+        true,
+    )
+    .unwrap();
+    let accounts = CatalogEntry::relation(
+        accounts_id.clone(),
+        schema_id,
+        accounts_name.clone(),
+        "table",
+        OptionalMetadata::Unsupported,
+        true,
+    )
+    .unwrap();
+    let foreign_key = |id: CatalogId, name: &str, referenced_relation: QualifiedName| {
+        CatalogEntry::relation_child(
+            id,
+            source_id.clone(),
+            qualified(name),
+            "foreign_key",
+            OptionalMetadata::Unsupported,
+            CatalogMetadata::Constraint(ConstraintMetadata::ForeignKey {
+                columns: vec!["customer_id".into()],
+                referenced_relation,
+                referenced_columns: vec!["id".into()],
+            }),
+        )
+        .unwrap()
+    };
+    let customer_fk = foreign_key(customer_fk_id.clone(), "orders_customer_fk", customers_name);
+    let account_fk = foreign_key(account_fk_id.clone(), "orders_account_fk", accounts_name);
+    let mut column_metadata = ColumnMetadata::new(1, "integer", false);
+    column_metadata.constraint_memberships.extend([
+        ConstraintMembership {
+            constraint_id: customer_fk_id,
+            ordinal_position: 1,
+        },
+        ConstraintMembership {
+            constraint_id: account_fk_id,
+            ordinal_position: 1,
+        },
+    ]);
+    let customer_column = CatalogEntry::relation_child(
+        customer_column_id,
+        source_id.clone(),
+        qualified("customer_id"),
+        "integer",
+        OptionalMetadata::Unsupported,
+        CatalogMetadata::Column(column_metadata),
+    )
+    .unwrap();
+    app.explorer
+        .normalized
+        .profiles
+        .get_mut(&profile_id)
+        .unwrap()
+        .catalog
+        .insert_subtree(vec![
+            database,
+            schema,
+            source,
+            customers,
+            accounts,
+            customer_fk,
+            account_fk,
+            customer_column,
+        ])
+        .unwrap();
+
+    let mut source_tab = RelationTab::with_descriptor(
+        RelationDescriptor {
+            key: RelationKey {
+                profile_id,
+                object_id: source_id,
+            },
+            qualified_name: source_name,
+            kind: CatalogKind::Table,
+            title: "orders".into(),
+        },
+        RelationView::Data,
+    );
+    source_tab.data =
+        lazydb::model::relation::RelationLoad::Ready(lazydb::model::relation::OwnedSnapshot::new(
+            lazydb::db::RelationPreview {
+                sql: "select * from orders".into(),
+                result: QueryOutcome {
+                    result_sets: vec![ResultSet {
+                        columns: vec![ColumnMeta {
+                            name: "customer_id".into(),
+                            type_name: "integer".into(),
+                        }],
+                        rows: vec![vec![CellValue::Integer(42)]],
+                        affected_rows: 0,
+                    }],
+                    stats: QueryStats::new(std::time::Duration::ZERO, std::time::Duration::ZERO, 0),
+                },
+                pagination: default_pagination(1),
+                row_versions: None,
+            },
+            lazydb::identity::ConnectionIdentity {
+                profile_id,
+                generation: 1,
+            },
+            lazydb::profile::CatalogScope::for_profile(
+                lazydb::profile::DatabaseKind::Sqlite,
+                ":memory:",
+                Some("main"),
+            ),
+        ));
+    source_tab.grid.selected_row = 0;
+    source_tab.grid.selected_column = 0;
+    app.tabs.push(WorkspaceTab::Relation(source_tab));
+    app.active_tab = app.tabs.len() - 1;
+    app.focus = lazydb::model::workspace::Focus::Results;
+
+    app.update(Action::FollowForeignKey);
+    let Some(Overlay::ForeignKeySelector {
+        candidates,
+        selected,
+    }) = app.overlay.as_ref()
+    else {
+        panic!("multiple foreign keys should open the selector")
+    };
+    assert_eq!(*selected, 0);
+    assert_eq!(candidates.len(), 2);
+    assert_eq!(candidates[1].referenced_relation.object, "accounts");
+
+    app.update(Action::MoveForeignKeySelector(1));
+    app.update(Action::ConfirmForeignKeySelector);
+
+    let WorkspaceTab::Relation(tab) = &app.tabs[app.active_tab] else {
+        panic!("expected the selected referenced relation tab")
+    };
+    assert_eq!(tab.descriptor.qualified_name.object, "accounts");
+    assert_eq!(tab.query.where_input.value(), "\"id\" = 42");
+}
+
+#[test]
+fn follow_foreign_key_retries_after_relation_metadata_finishes_loading() {
+    let profile = lazydb::profile::import_connection_url("sqlite::memory:", Some("fk-retry"))
+        .unwrap()
+        .profile;
+    let profile_id = profile.id;
+    let mut app = lazydb::app::App::new(vec![profile.clone()]);
+    app.update(Action::ConnectionSucceeded {
+        profile_id,
+        generation: 1,
+        server: lazydb::db::ServerInfo {
+            kind: lazydb::profile::DatabaseKind::Sqlite,
+            version: "3".into(),
+            database: ":memory:".into(),
+            current_user: None,
+        },
+        mutation_capabilities: Default::default(),
+    });
+
+    let database_id = CatalogId::new(profile_id, CatalogKind::Database, [":memory:"]);
+    let schema_id = CatalogId::new(profile_id, CatalogKind::Schema, [":memory:", "main"]);
+    let child_id = CatalogId::new(
+        profile_id,
+        CatalogKind::Table,
+        [":memory:", "main", "child"],
+    );
+    let parent_id = CatalogId::new(
+        profile_id,
+        CatalogKind::Table,
+        [":memory:", "main", "parent"],
+    );
+    let foreign_key_id = CatalogId::new(
+        profile_id,
+        CatalogKind::ForeignKey,
+        [":memory:", "main", "child", "child_parent_fk"],
+    );
+    let parent_column_id = CatalogId::new(
+        profile_id,
+        CatalogKind::Column,
+        [":memory:", "main", "child", "parent_id"],
+    );
+    let database_name = QualifiedName {
+        database: Some(":memory:".into()),
+        schema: None,
+        object: ":memory:".into(),
+    };
+    let schema_name = QualifiedName {
+        database: Some(":memory:".into()),
+        schema: Some("main".into()),
+        object: "main".into(),
+    };
+    let child_name = QualifiedName {
+        database: Some(":memory:".into()),
+        schema: Some("main".into()),
+        object: "child".into(),
+    };
+    let parent_name = QualifiedName {
+        database: Some(":memory:".into()),
+        schema: Some("main".into()),
+        object: "parent".into(),
+    };
+    let database = CatalogEntry::database(
+        database_id.clone(),
+        database_name,
+        "database",
+        OptionalMetadata::Unsupported,
+        true,
+    )
+    .unwrap();
+    let schema = CatalogEntry::schema(
+        schema_id.clone(),
+        database_id,
+        schema_name,
+        "schema",
+        OptionalMetadata::Unsupported,
+        true,
+    )
+    .unwrap();
+    let child = CatalogEntry::relation(
+        child_id.clone(),
+        schema_id.clone(),
+        child_name.clone(),
+        "table",
+        OptionalMetadata::Unsupported,
+        true,
+    )
+    .unwrap();
+    let parent = CatalogEntry::relation(
+        parent_id,
+        schema_id,
+        parent_name.clone(),
+        "table",
+        OptionalMetadata::Unsupported,
+        true,
+    )
+    .unwrap();
+    app.explorer
+        .normalized
+        .profiles
+        .get_mut(&profile_id)
+        .unwrap()
+        .catalog
+        .insert_subtree(vec![database, schema, child, parent])
+        .unwrap();
+
+    let mut source_tab = RelationTab::with_descriptor(
+        RelationDescriptor {
+            key: RelationKey {
+                profile_id,
+                object_id: child_id.clone(),
+            },
+            qualified_name: child_name.clone(),
+            kind: CatalogKind::Table,
+            title: "child".into(),
+        },
+        RelationView::Data,
+    );
+    source_tab.data =
+        lazydb::model::relation::RelationLoad::Ready(lazydb::model::relation::OwnedSnapshot::new(
+            lazydb::db::RelationPreview {
+                sql: "select * from child".into(),
+                result: QueryOutcome {
+                    result_sets: vec![ResultSet {
+                        columns: vec![ColumnMeta {
+                            name: "parent_id".into(),
+                            type_name: "integer".into(),
+                        }],
+                        rows: vec![vec![CellValue::Integer(42)]],
+                        affected_rows: 0,
+                    }],
+                    stats: QueryStats::new(std::time::Duration::ZERO, std::time::Duration::ZERO, 0),
+                },
+                pagination: default_pagination(1),
+                row_versions: None,
+            },
+            lazydb::identity::ConnectionIdentity {
+                profile_id,
+                generation: 1,
+            },
+            lazydb::profile::CatalogScope::for_profile(
+                lazydb::profile::DatabaseKind::Sqlite,
+                ":memory:",
+                Some("main"),
+            ),
+        ));
+    source_tab.grid.selected_row = 0;
+    source_tab.grid.selected_column = 0;
+    app.tabs.push(WorkspaceTab::Relation(source_tab));
+    app.active_tab = app.tabs.len() - 1;
+    app.focus = lazydb::model::workspace::Focus::Results;
+
+    let commands = app.update(Action::FollowForeignKey);
+    let request = commands
+        .iter()
+        .find_map(|command| match command {
+            Command::LoadCatalogPage(request)
+                if request.key.target
+                    == CatalogTarget::relation_children(child_id.clone()).unwrap() =>
+            {
+                Some(request.clone())
+            }
+            _ => None,
+        })
+        .expect("foreign key navigation should request missing relation metadata");
+
+    let foreign_key = CatalogEntry::relation_child(
+        foreign_key_id.clone(),
+        child_id.clone(),
+        QualifiedName {
+            object: "child_parent_fk".into(),
+            ..child_name.clone()
+        },
+        "foreign_key",
+        OptionalMetadata::Unsupported,
+        CatalogMetadata::Constraint(ConstraintMetadata::ForeignKey {
+            columns: vec!["parent_id".into()],
+            referenced_relation: parent_name,
+            referenced_columns: vec!["id".into()],
+        }),
+    )
+    .unwrap();
+    let mut parent_metadata = ColumnMetadata::new(1, "integer", false);
+    parent_metadata
+        .constraint_memberships
+        .push(ConstraintMembership {
+            constraint_id: foreign_key_id,
+            ordinal_position: 1,
+        });
+    let parent_column = CatalogEntry::relation_child(
+        parent_column_id,
+        child_id,
+        QualifiedName {
+            object: "parent_id".into(),
+            ..child_name
+        },
+        "integer",
+        OptionalMetadata::Unsupported,
+        CatalogMetadata::Column(parent_metadata),
+    )
+    .unwrap();
+    let page = CatalogPage::new(
+        &request,
+        vec![foreign_key, parent_column],
+        CatalogCount::Exact(2),
+        None,
+    )
+    .unwrap();
+
+    app.update(Action::CatalogPageLoaded(page));
+
+    let WorkspaceTab::Relation(tab) = &app.tabs[app.active_tab] else {
+        panic!("expected referenced relation tab")
+    };
+    assert_eq!(tab.descriptor.qualified_name.object, "parent");
+    assert_eq!(tab.query.where_input.value(), "\"id\" = 42");
 }
 
 #[test]

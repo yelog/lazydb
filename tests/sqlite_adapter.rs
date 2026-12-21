@@ -14,7 +14,10 @@ use lazydb::{
         value::CellValue,
     },
     identity::ConnectionIdentity,
-    model::pagination::{PageRequest, PageSize},
+    model::{
+        pagination::{PageRequest, PageSize},
+        relation::RelationPreviewOptions,
+    },
     profile::{CatalogScope, CatalogSelection, DatabaseScope, import_connection_url},
 };
 use tempfile::TempDir;
@@ -2242,6 +2245,188 @@ async fn catalog_relation_children_are_structured_grouped_and_stable() {
     );
 
     fixture.close().await;
+}
+
+#[tokio::test]
+async fn sqlite_foreign_key_filters_support_single_and_composite_keys() {
+    let imported = import_connection_url("sqlite://:memory:", Some("foreign-key-filter")).unwrap();
+    let profile_id = imported.profile.id;
+    let database = DatabaseConnection::connect(&imported.profile, None)
+        .await
+        .unwrap();
+    database
+        .execute(
+            "PRAGMA foreign_keys = ON;
+             CREATE TABLE single_parent (id INTEGER PRIMARY KEY, label TEXT);
+             CREATE TABLE single_child (parent_id INTEGER NOT NULL, FOREIGN KEY (parent_id) REFERENCES single_parent(id));
+             INSERT INTO single_parent VALUES (2, 'single');
+             INSERT INTO single_child VALUES (2);
+             CREATE TABLE composite_parent (tenant_id INTEGER NOT NULL, parent_id INTEGER NOT NULL, label TEXT, PRIMARY KEY (tenant_id, parent_id));
+             CREATE TABLE composite_child (tenant_id INTEGER NOT NULL, parent_id INTEGER NOT NULL, FOREIGN KEY (tenant_id, parent_id) REFERENCES composite_parent(tenant_id, parent_id));
+             INSERT INTO composite_parent VALUES (7, 42, 'composite');
+             INSERT INTO composite_child VALUES (7, 42);",
+        )
+        .await
+        .unwrap();
+
+    let scope = selected_scope(":memory:", &["main"]);
+    let single_child = CatalogId::new(
+        profile_id,
+        CatalogKind::Table,
+        [":memory:", "main", "single_child"],
+    );
+    let single_children = database
+        .load_catalog_page(&catalog_request(
+            profile_id,
+            CatalogTarget::relation_children(single_child).unwrap(),
+            scope.clone(),
+            100,
+            None,
+            80,
+        ))
+        .await
+        .unwrap();
+    let single_foreign_key = single_children
+        .entries
+        .iter()
+        .find(|entry| entry.kind == CatalogKind::ForeignKey)
+        .expect("single-column foreign key metadata");
+    let CatalogMetadata::Constraint(ConstraintMetadata::ForeignKey {
+        columns: single_columns,
+        referenced_columns: single_referenced_columns,
+        ..
+    }) = &single_foreign_key.metadata
+    else {
+        panic!("single foreign key metadata has the wrong shape");
+    };
+    assert_eq!(single_columns, &["parent_id"]);
+    assert_eq!(single_referenced_columns, &["id"]);
+    let single_parent_column = single_children
+        .entries
+        .iter()
+        .find(|entry| {
+            entry.kind == CatalogKind::Column && entry.qualified_name.object == "parent_id"
+        })
+        .expect("single foreign-key source column metadata");
+    let CatalogMetadata::Column(single_parent_metadata) = &single_parent_column.metadata else {
+        panic!("single source column metadata has the wrong shape");
+    };
+    assert!(
+        single_parent_metadata
+            .constraint_memberships
+            .iter()
+            .any(|membership| membership.constraint_id == single_foreign_key.id)
+    );
+    let single_filter = lazydb::sql::relation_filter_for_values(
+        single_referenced_columns,
+        &[CellValue::Integer(2)],
+        lazydb::sql::SqlDialect::Sqlite,
+    )
+    .unwrap()
+    .expect("single key should identify a row");
+    let single_parent = CatalogId::new(
+        profile_id,
+        CatalogKind::Table,
+        [":memory:", "main", "single_parent"],
+    );
+    let single_preview = database
+        .preview_relation(
+            &single_parent,
+            &RelationPreviewOptions {
+                where_clause: Some(single_filter),
+                order_by_clause: None,
+            },
+            PageRequest::first(PageSize::default()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        single_preview.result.result_sets[0].rows[0][0],
+        CellValue::Integer(2)
+    );
+
+    let composite_child = CatalogId::new(
+        profile_id,
+        CatalogKind::Table,
+        [":memory:", "main", "composite_child"],
+    );
+    let composite_children = database
+        .load_catalog_page(&catalog_request(
+            profile_id,
+            CatalogTarget::relation_children(composite_child).unwrap(),
+            scope,
+            100,
+            None,
+            81,
+        ))
+        .await
+        .unwrap();
+    let composite_foreign_key = composite_children
+        .entries
+        .iter()
+        .find(|entry| entry.kind == CatalogKind::ForeignKey)
+        .expect("composite foreign key metadata");
+    let CatalogMetadata::Constraint(ConstraintMetadata::ForeignKey {
+        columns: composite_columns,
+        referenced_columns: composite_referenced_columns,
+        ..
+    }) = &composite_foreign_key.metadata
+    else {
+        panic!("composite foreign key metadata has the wrong shape");
+    };
+    assert_eq!(composite_columns, &["tenant_id", "parent_id"]);
+    assert_eq!(composite_referenced_columns, &["tenant_id", "parent_id"]);
+    for column_name in ["tenant_id", "parent_id"] {
+        let column = composite_children
+            .entries
+            .iter()
+            .find(|entry| {
+                entry.kind == CatalogKind::Column && entry.qualified_name.object == column_name
+            })
+            .expect("composite foreign-key source column metadata");
+        let CatalogMetadata::Column(metadata) = &column.metadata else {
+            panic!("composite source column metadata has the wrong shape");
+        };
+        assert!(
+            metadata
+                .constraint_memberships
+                .iter()
+                .any(|membership| membership.constraint_id == composite_foreign_key.id)
+        );
+    }
+    let composite_filter = lazydb::sql::relation_filter_for_values(
+        composite_referenced_columns,
+        &[CellValue::Integer(7), CellValue::Integer(42)],
+        lazydb::sql::SqlDialect::Sqlite,
+    )
+    .unwrap()
+    .expect("composite key should identify a row");
+    let composite_parent = CatalogId::new(
+        profile_id,
+        CatalogKind::Table,
+        [":memory:", "main", "composite_parent"],
+    );
+    let composite_preview = database
+        .preview_relation(
+            &composite_parent,
+            &RelationPreviewOptions {
+                where_clause: Some(composite_filter),
+                order_by_clause: None,
+            },
+            PageRequest::first(PageSize::default()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        composite_preview.result.result_sets[0].rows[0],
+        vec![
+            CellValue::Integer(7),
+            CellValue::Integer(42),
+            CellValue::Text("composite".into()),
+        ]
+    );
+
+    database.close().await;
 }
 
 #[tokio::test]

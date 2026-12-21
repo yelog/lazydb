@@ -659,6 +659,7 @@ cannot be parsed.
 | `h/j/k/l`, arrows | Move through cells |
 | `gg/G`, `H/M/L`, page controls | Move rows and viewport |
 | `Enter` | Open Record View for the selected row |
+| `gf` | Follow the selected foreign-key cell to the referenced relation |
 | `y` | Copy current cell to the clipboard |
 | `Y` | Copy current row as TSV |
 | `f` | View selected cell as formatted JSON |
@@ -677,6 +678,10 @@ cannot be parsed.
 
 Grid `Backspace` skips the editor. Use `u` to undo the change or `Ctrl-s` to
 review it before committing. This shortcut is unavailable in MongoDB collections.
+
+When the selected column belongs to more than one foreign key, `gf` opens a
+selector. Use `j/k` or the arrow keys to move, `Enter` to follow the selected
+relation, and `Esc` or `q` to cancel.
 
 `y` copies the current cell immediately. `Y` copies the current row as TSV.
 `[` and `]` are prefixes for tab navigation.

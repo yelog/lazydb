@@ -1020,6 +1020,16 @@ impl Keymap {
                 _ => None,
             };
         }
+        if matches!(app.overlay, Some(Overlay::ForeignKeySelector { .. })) {
+            self.pending = None;
+            return match event.code {
+                KeyCode::Enter => Some(Action::ConfirmForeignKeySelector),
+                KeyCode::Esc | KeyCode::Char('q') => Some(Action::CancelForeignKeySelector),
+                KeyCode::Down | KeyCode::Char('j') => Some(Action::MoveForeignKeySelector(1)),
+                KeyCode::Up | KeyCode::Char('k') => Some(Action::MoveForeignKeySelector(-1)),
+                _ => None,
+            };
+        }
         if matches!(app.overlay, Some(Overlay::CatalogDropConfirm { .. })) {
             self.pending = None;
             return match event.code {
@@ -3725,6 +3735,15 @@ fn map_configured_pagination(
     })
 }
 
+// Some terminal protocols retain Shift on the already-translated character.
+fn is_catalog_text_modifier(modifiers: KeyModifiers) -> bool {
+    matches!(modifiers, KeyModifiers::NONE | KeyModifiers::SHIFT)
+}
+
+fn is_shifted_catalog_character(event: KeyEvent) -> bool {
+    event.modifiers == KeyModifiers::SHIFT && matches!(event.code, KeyCode::Char(_))
+}
+
 fn map_catalog_editor(event: KeyEvent, app: &App) -> Option<Action> {
     let editor = app.catalog_editor.as_ref()?;
     if editor.is_busy() {
@@ -3766,7 +3785,7 @@ fn map_catalog_editor(event: KeyEvent, app: &App) -> Option<Action> {
                 KeyCode::Char('u') if event.modifiers == KeyModifiers::CONTROL => {
                     Some(Action::CatalogOwnerPickerDeleteToStart)
                 }
-                KeyCode::Char(character) if event.modifiers.is_empty() => {
+                KeyCode::Char(character) if is_catalog_text_modifier(event.modifiers) => {
                     Some(Action::CatalogOwnerPickerInsert(character))
                 }
                 _ => None,
@@ -3778,7 +3797,7 @@ fn map_catalog_editor(event: KeyEvent, app: &App) -> Option<Action> {
             if editor.owner_field_focused() && app.catalog_owner_choices().is_some() {
                 match event.code {
                     KeyCode::Enter => return Some(Action::CatalogOwnerPickerOpen),
-                    KeyCode::Char(character) if event.modifiers.is_empty() => {
+                    KeyCode::Char(character) if is_catalog_text_modifier(event.modifiers) => {
                         return Some(Action::CatalogOwnerPickerInsert(character));
                     }
                     _ => {}
@@ -3918,7 +3937,7 @@ fn map_redis_object_editor(
         KeyCode::Char(' ') if editor.focus == RedisObjectEditorFocus::Ttl => {
             Some(Action::RedisObjectEditorCycleTtl(1))
         }
-        KeyCode::Char(character) if event.modifiers.is_empty() && text_focus => {
+        KeyCode::Char(character) if is_catalog_text_modifier(event.modifiers) && text_focus => {
             Some(Action::RedisObjectEditorInsert(character))
         }
         KeyCode::Backspace if text_focus => Some(Action::RedisObjectEditorBackspace),
@@ -3990,14 +4009,16 @@ fn map_catalog_editor_form(
         }
         KeyCode::Left if choice_focus && !text_focus => Some(Action::CatalogEditorCycleChoice(-1)),
         KeyCode::Right if choice_focus && !text_focus => Some(Action::CatalogEditorCycleChoice(1)),
-        KeyCode::Char(character) if event.modifiers.is_empty() && text_focus => Some(match draft {
-            crate::model::catalog_editor::CatalogDraft::Role(role)
-                if role.focus == crate::model::catalog_editor::CatalogFormFocus::Password =>
-            {
-                Action::CatalogEditorPasswordInsert(character.into())
-            }
-            _ => Action::CatalogEditorInsert(character),
-        }),
+        KeyCode::Char(character) if is_catalog_text_modifier(event.modifiers) && text_focus => {
+            Some(match draft {
+                crate::model::catalog_editor::CatalogDraft::Role(role)
+                    if role.focus == crate::model::catalog_editor::CatalogFormFocus::Password =>
+                {
+                    Action::CatalogEditorPasswordInsert(character.into())
+                }
+                _ => Action::CatalogEditorInsert(character),
+            })
+        }
         KeyCode::Backspace if text_focus => Some(Action::CatalogEditorBackspace),
         KeyCode::Delete if text_focus => Some(Action::CatalogEditorDelete),
         KeyCode::Left if text_focus => Some(Action::CatalogEditorMoveLeft),
@@ -4054,6 +4075,7 @@ fn map_table_editor(
     }
     if event.modifiers != KeyModifiers::NONE
         && !matches!(event.code, KeyCode::Tab | KeyCode::BackTab)
+        && !(text_focus && is_shifted_catalog_character(event))
         && !(field == TableEditorFocus::Columns
             && event.modifiers == KeyModifiers::SHIFT
             && matches!(event.code, KeyCode::Char('A' | 'J' | 'K' | 'a' | 'j' | 'k')))
@@ -4211,6 +4233,16 @@ fn map_table_column_details(
     }
     if event.modifiers != KeyModifiers::NONE
         && !matches!(event.code, KeyCode::Tab | KeyCode::BackTab)
+        && !(is_shifted_catalog_character(event)
+            && matches!(
+                field,
+                TableEditorFocus::ColumnDetails(
+                    TableColumnField::Name
+                        | TableColumnField::Type
+                        | TableColumnField::Default
+                        | TableColumnField::Comment
+                )
+            ))
     {
         return None;
     }
@@ -4268,6 +4300,7 @@ fn map_table_constraint_details(event: KeyEvent) -> Option<Action> {
     }
     if event.modifiers != KeyModifiers::NONE
         && !matches!(event.code, KeyCode::Tab | KeyCode::BackTab)
+        && !is_shifted_catalog_character(event)
     {
         return None;
     }
@@ -4439,6 +4472,11 @@ fn map_pending(
             );
             crate::model::workspace::redis_pane_resize(app.focus, keys_focused, operator, count)
                 .map(Action::ResizePane)
+        }
+        (Pending::Goto, KeyCode::Char('f'))
+            if is_relation_data_focus(app) && relation_grid_is_browse(app) =>
+        {
+            Some(Action::FollowForeignKey)
         }
         (Pending::Goto, KeyCode::Char('g')) if app.focus == Focus::Explorer => Some(
             Action::ExplorerSelectTarget(crate::model::explorer::ExplorerNodeTarget::First),

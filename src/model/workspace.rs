@@ -4,7 +4,7 @@ use uuid::Uuid;
 
 pub use crate::identity::ConnectionIdentity;
 
-use crate::db::catalog::{CatalogSearchHit, CatalogSearchPage, search_text_matches};
+use crate::db::catalog::{CatalogSearchHit, CatalogSearchPage, QualifiedName, search_text_matches};
 use crate::db::catalog_mutation::{
     CatalogMutationCapabilities, CatalogOwnerContext, CatalogOwnerContextRequest,
 };
@@ -221,6 +221,10 @@ pub enum Overlay {
     TransactionMenu {
         selected: usize,
     },
+    ForeignKeySelector {
+        candidates: Vec<ForeignKeySelectorOption>,
+        selected: usize,
+    },
     TargetSelector {
         candidates: Vec<TargetSelectorCandidate>,
         selected: usize,
@@ -283,6 +287,14 @@ pub enum PrincipalMutationConfirmFocus {
 pub enum TargetSelectorCandidate {
     None,
     Target(ExecutionTarget),
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ForeignKeySelectorOption {
+    pub constraint_name: String,
+    pub source_columns: Vec<String>,
+    pub referenced_relation: QualifiedName,
+    pub referenced_columns: Vec<String>,
 }
 
 impl TargetSelectorCandidate {

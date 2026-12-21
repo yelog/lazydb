@@ -844,6 +844,7 @@ pub fn map_mouse(event: MouseEvent, ui: &UiState, app: &App) -> Option<Action> {
                     && !matches!(overlay, Overlay::TargetSelector { .. })
                     && !matches!(overlay, Overlay::DatabaseSelector(_))
                     && !matches!(overlay, Overlay::TransactionMenu { .. })
+                    && !matches!(overlay, Overlay::ForeignKeySelector { .. })
                     && !matches!(overlay, Overlay::TransactionExitConfirm { .. })
                     && !matches!(overlay, Overlay::CatalogEditorDiscardConfirm { .. })
                     && !matches!(overlay, Overlay::CatalogDropConfirm { .. })
@@ -905,6 +906,8 @@ pub fn map_mouse(event: MouseEvent, ui: &UiState, app: &App) -> Option<Action> {
                                 | HitTarget::EditorTransactionMenu
                                 | HitTarget::TransactionMenuItem(_)
                                 | HitTarget::TransactionMenuCancel
+                                | HitTarget::ForeignKeySelectorRow(_)
+                                | HitTarget::ForeignKeySelectorCancel
                                 | HitTarget::TransactionExitChoice(_)
                                 | HitTarget::TransactionExitCancel
                                 | HitTarget::UpdateButton { .. }
@@ -1360,6 +1363,10 @@ pub fn map_mouse(event: MouseEvent, ui: &UiState, app: &App) -> Option<Action> {
                 HitTarget::EditorTransactionMenu => Some(Action::ActivateEditorTransaction),
                 HitTarget::TransactionMenuItem(index) => Some(Action::SelectTransactionMenu(index)),
                 HitTarget::TransactionMenuCancel => Some(Action::CancelTransactionMenu),
+                HitTarget::ForeignKeySelectorRow(index) => {
+                    Some(Action::SelectForeignKeySelector(index))
+                }
+                HitTarget::ForeignKeySelectorCancel => Some(Action::CancelForeignKeySelector),
                 HitTarget::TransactionExitChoice(choice) => {
                     Some(Action::ConfirmTransactionExitChoice(choice))
                 }
@@ -1924,7 +1931,9 @@ fn focus_at(ui: &UiState, column: u16, row: u16) -> Option<Focus> {
         | HitTarget::EditorExecutionTarget
         | HitTarget::EditorTransactionMenu
         | HitTarget::TransactionMenuItem(_)
-        | HitTarget::TransactionMenuCancel => None,
+        | HitTarget::TransactionMenuCancel
+        | HitTarget::ForeignKeySelectorRow(_)
+        | HitTarget::ForeignKeySelectorCancel => None,
         HitTarget::TransactionExitChoice(_) | HitTarget::TransactionExitCancel => None,
         HitTarget::DeleteConsoleConfirm
         | HitTarget::RedisDeleteConfirm

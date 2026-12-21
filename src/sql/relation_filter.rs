@@ -1,6 +1,7 @@
 use sqlparser::ast::{Expr, Ident, OrderByExpr, OrderByKind, Query, SetExpr, Statement};
 
 use super::{SqlDialect, dialect::parse_sql, quote_identifier};
+use crate::db::value::CellValue;
 use crate::model::relation::RelationPreviewOptions;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -167,6 +168,75 @@ pub fn validate_relation_preview_options(
         where_clause,
         order_by_clause,
     })
+}
+
+/// Builds a relation preview predicate from typed cell values.
+///
+/// `None` means that at least one value is `NULL`, so the values do not
+/// identify a referenced row. Callers should leave the current relation
+/// unchanged in that case.
+pub fn relation_filter_for_values(
+    columns: &[String],
+    values: &[CellValue],
+    dialect: SqlDialect,
+) -> Result<Option<String>, RelationFilterError> {
+    if columns.is_empty() || columns.len() != values.len() {
+        return Err(RelationFilterError(
+            "foreign key columns and values must have the same non-zero length".into(),
+        ));
+    }
+    if values.iter().any(|value| matches!(value, CellValue::Null)) {
+        return Ok(None);
+    }
+
+    let predicates = columns
+        .iter()
+        .zip(values)
+        .map(|(column, value)| {
+            Ok(format!(
+                "{} = {}",
+                quote_identifier(column, dialect),
+                relation_literal(value, dialect)?
+            ))
+        })
+        .collect::<Result<Vec<_>, RelationFilterError>>()?;
+    Ok(Some(predicates.join(" AND ")))
+}
+
+fn relation_literal(value: &CellValue, dialect: SqlDialect) -> Result<String, RelationFilterError> {
+    match value {
+        CellValue::Null => Err(RelationFilterError(
+            "NULL foreign key values do not identify a referenced row".into(),
+        )),
+        CellValue::Boolean(value) => {
+            if dialect == SqlDialect::SqlServer {
+                Ok(if *value { "1" } else { "0" }.into())
+            } else {
+                Ok(value.to_string().to_ascii_uppercase())
+            }
+        }
+        CellValue::Integer(value) => Ok(value.to_string()),
+        CellValue::Unsigned(value) => Ok(value.to_string()),
+        CellValue::Float(value) if value.is_finite() => Ok(value.to_string()),
+        CellValue::Float(_) => Err(RelationFilterError(
+            "non-finite floating-point values cannot be used in a foreign key filter".into(),
+        )),
+        CellValue::Text(value) => Ok(quote_string_literal(value)),
+        CellValue::Date(value) => Ok(quote_string_literal(&value.format("%Y-%m-%d").to_string())),
+        CellValue::Time(value) => Ok(quote_string_literal(&value.to_string())),
+        CellValue::DateTime(value) => Ok(quote_string_literal(&value.to_string())),
+        CellValue::Timestamp(value) => Ok(quote_string_literal(&value.to_rfc3339())),
+        CellValue::Bytes(_) | CellValue::MySqlGeometry { .. } => Err(RelationFilterError(
+            "binary foreign key values cannot be used in a relation filter".into(),
+        )),
+        CellValue::Unsupported { type_name, .. } => Err(RelationFilterError(format!(
+            "foreign key values of type {type_name} cannot be used in a relation filter"
+        ))),
+    }
+}
+
+fn quote_string_literal(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "''"))
 }
 
 fn parse_preview_query(
@@ -377,6 +447,53 @@ mod tests {
         assert_eq!(
             cycle_relation_column_sort("", &["customer]id"], 0, SqlDialect::SqlServer).unwrap(),
             "[customer]]id] DESC"
+        );
+    }
+
+    #[test]
+    fn foreign_key_filter_quotes_a_single_typed_value() {
+        assert_eq!(
+            relation_filter_for_values(
+                &["parent_id".into()],
+                &[CellValue::Integer(42)],
+                SqlDialect::Sqlite,
+            )
+            .unwrap(),
+            Some("\"parent_id\" = 42".into())
+        );
+    }
+
+    #[test]
+    fn foreign_key_filter_builds_all_parts_of_a_composite_key() {
+        assert_eq!(
+            relation_filter_for_values(
+                &["tenant_id".into(), "code".into()],
+                &[CellValue::Integer(7), CellValue::Text("a'b".into())],
+                SqlDialect::Sqlite,
+            )
+            .unwrap(),
+            Some("\"tenant_id\" = 7 AND \"code\" = 'a''b'".into())
+        );
+    }
+
+    #[test]
+    fn foreign_key_filter_declines_null_and_unsupported_values() {
+        assert_eq!(
+            relation_filter_for_values(
+                &["parent_id".into()],
+                &[CellValue::Null],
+                SqlDialect::Sqlite,
+            )
+            .unwrap(),
+            None
+        );
+        assert!(
+            relation_filter_for_values(
+                &["parent_id".into()],
+                &[CellValue::Bytes(vec![1, 2])],
+                SqlDialect::Sqlite,
+            )
+            .is_err()
         );
     }
 }
