@@ -146,7 +146,7 @@ struct ForeignKeyNavigationTarget {
 enum ForeignKeyNavigationError {
     Inactive,
     Blocked(String),
-    MetadataMissing(PendingForeignKeyRetry),
+    MetadataMissing(Box<PendingForeignKeyRetry>),
     NoForeignKey,
     MultipleForeignKeys(Vec<ForeignKeyCandidate>),
     NullValue,
@@ -445,7 +445,7 @@ pub struct App {
     next_search_session: u64,
     next_omni_session: u64,
     pending_navigation: Option<PendingNavigation>,
-    pending_foreign_key_retry: Option<PendingForeignKeyRetry>,
+    pending_foreign_key_retry: Option<Box<PendingForeignKeyRetry>>,
     suspended_interactions: HashMap<Uuid, SuspendedInteraction>,
     navigation_history: crate::model::navigation::NavigationHistory,
     pending_return_location: Option<crate::model::navigation::WorkspaceLocation>,
@@ -23805,9 +23805,8 @@ impl App {
                 return Vec::new();
             }
             Err(ForeignKeyNavigationError::MetadataMissing(retry)) => {
-                let relation = retry.relation.clone();
-                let commands = self.load_relation_children_if_missing(&relation);
-                let request_active = self.relation_children_request_active(&relation);
+                let commands = self.load_relation_children_if_missing(&retry.relation);
+                let request_active = self.relation_children_request_active(&retry.relation);
                 if !commands.is_empty() || request_active {
                     self.pending_foreign_key_retry = Some(retry);
                     self.notify_info(
@@ -23897,21 +23896,21 @@ impl App {
         let context = self.active_foreign_key_context()?;
         let children = self.relation_children_snapshot(&context.relation_id);
         if children.is_empty() && !self.relation_children_loaded(&context.relation_id) {
-            return Err(ForeignKeyNavigationError::MetadataMissing(
+            return Err(ForeignKeyNavigationError::MetadataMissing(Box::new(
                 PendingForeignKeyRetry {
                     tab_id: context.tab_id,
-                    relation: context.relation_id.clone(),
                     connection: self
                         .explorer
                         .catalog_sessions
                         .get(&context.relation_id.profile_id())
                         .copied(),
+                    relation: context.relation_id,
                     selected_row: context.selected_row,
                     selected_column: context.selected_column,
-                    result_columns: context.result_columns.clone(),
-                    row_values: context.row_values.clone(),
+                    result_columns: context.result_columns,
+                    row_values: context.row_values,
                 },
-            ));
+            )));
         }
         let Some(column) = children
             .iter()
