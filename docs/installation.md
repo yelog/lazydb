@@ -97,6 +97,42 @@ brew install yelog/tap/lazydb
 Homebrew owns this installation. Use `brew upgrade yelog/tap/lazydb` to update
 it and `brew uninstall lazydb` to remove it.
 
+## Nix
+
+The repository provides a source-built flake for Nix and NixOS users. Run the
+current repository revision directly with:
+
+```sh
+nix run github:yelog/lazydb
+```
+
+Build the package or install it into the current profile with:
+
+```sh
+nix build github:yelog/lazydb#lazydb
+nix profile install github:yelog/lazydb
+```
+
+The flake currently provides x86_64 and ARM64 Linux packages plus an Apple
+Silicon macOS package. Intel macOS users can continue using the native
+installer, Homebrew, or a manual release archive from this guide.
+
+Use a release tag when a reproducible version is required:
+
+```sh
+nix run github:yelog/lazydb/v0.3.8
+```
+
+The flake builds LazyDB from source and does not install the optional Oracle
+Instant Client or DuckDB runtime. Set up those runtimes separately when using
+the corresponding database drivers. See the
+[optional runtime instructions](#optional-database-runtimes).
+
+Nix-managed installations are owned by Nix. Update them by rebuilding or
+updating the flake input, and remove them with `nix profile remove` when they
+were installed into a profile. LazyDB's built-in updater does not modify Nix
+store paths.
+
 ## Community Packages
 
 ### Arch Linux and Arch-based distributions (AUR)
