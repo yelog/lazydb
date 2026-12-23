@@ -25546,8 +25546,10 @@ fn parse_relation_value(
     value: &str,
     old: &crate::db::value::CellValue,
     type_name: &str,
+    database_kind: Option<DatabaseKind>,
 ) -> Result<crate::db::value::CellValue, String> {
     use crate::db::value::CellValue;
+    use crate::model::cell_editor::{is_text_datetime_column, parse_datetime_input};
     let type_name = type_name.trim().to_ascii_lowercase();
     if value.eq_ignore_ascii_case("null")
         && match old {
@@ -25557,6 +25559,12 @@ fn parse_relation_value(
         }
     {
         return Ok(CellValue::Null);
+    }
+    if matches!(old, CellValue::DateTime(_))
+        || (matches!(old, CellValue::Null)
+            && database_kind.is_some_and(|kind| is_text_datetime_column(kind, &type_name)))
+    {
+        return parse_datetime_input(value).map(CellValue::DateTime);
     }
     match old {
         CellValue::Boolean(_) => value
@@ -25583,10 +25591,6 @@ fn parse_relation_value(
             .parse()
             .map(CellValue::Time)
             .map_err(|_| "invalid time; expected HH:MM:SS[.fraction]".into()),
-        CellValue::DateTime(_) => value
-            .parse()
-            .map(CellValue::DateTime)
-            .map_err(|_| "invalid datetime; expected YYYY-MM-DD HH:MM:SS[.fraction]".into()),
         CellValue::Timestamp(_) => value
             .parse()
             .map(CellValue::Timestamp)

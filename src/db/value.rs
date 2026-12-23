@@ -95,7 +95,7 @@ fn format_time(value: NaiveTime) -> String {
     format_seconds(value.format("%H:%M:%S").to_string(), value.nanosecond())
 }
 
-fn format_datetime(value: NaiveDateTime) -> String {
+pub(crate) fn format_datetime(value: NaiveDateTime) -> String {
     format_seconds(
         value.format("%Y-%m-%d %H:%M:%S").to_string(),
         value.nanosecond(),

@@ -1783,6 +1783,140 @@ fn temporal_relation_editor_uses_segmented_input_and_preserves_fraction() {
     ));
 }
 
+mod datetime_edit {
+    use super::*;
+    use lazydb::{
+        app::App,
+        model::relation_edit::{RelationEditSession, RelationGridMode},
+    };
+
+    const COLUMNS: &[(&str, &str)] = &[
+        ("mysql", "DATETIME"),
+        ("mysql", "TIMESTAMP"),
+        ("mariadb", "DATETIME(6)"),
+        ("mariadb", "TIMESTAMP"),
+        ("sqlserver", "datetime"),
+        ("sqlserver", "smalldatetime"),
+        ("sqlserver", "datetime2(6)"),
+        ("postgres", "timestamp"),
+    ];
+
+    fn fixture(driver: &str, column: &str, value: CellValue) -> App {
+        let mut app = app_with_relation_columns_with_types(&[("created_at", column)]);
+        configure_relation_profile(&mut app, &format!("{driver}://localhost/app"));
+        let WorkspaceTab::Relation(tab) = &mut app.tabs[1] else {
+            unreachable!()
+        };
+        tab.edit = Some(RelationEditSession::from_rows(vec![vec![value]]));
+        app
+    }
+
+    fn session(app: &App) -> &RelationEditSession {
+        relation_tab(app).edit.as_ref().unwrap()
+    }
+
+    fn replace_and_confirm(app: &mut App, text: &str) {
+        app.update(Action::RelationEditDeleteToStart);
+        app.update(Action::RelationEditPaste(text.into()));
+        assert!(app.update(Action::RelationEditConfirm).is_empty());
+    }
+
+    #[test]
+    fn prefilled_values_round_trip_and_accept_space_or_t() {
+        for &(driver, column) in COLUMNS {
+            let original = CellValue::DateTime("2026-12-23T01:02:00".parse().unwrap());
+            let mut app = fixture(driver, column, original.clone());
+            app.update(Action::RelationEditCell);
+            let RelationGridMode::EditCell(editor) = &session(&app).mode else {
+                panic!("expected editor for {driver} {column}")
+            };
+            assert_eq!(editor.input.value(), Some("2026-12-23 01:02:00"));
+            assert!(app.update(Action::RelationEditConfirm).is_empty());
+            assert_eq!(
+                session(&app).mode,
+                RelationGridMode::Browse,
+                "{driver} {column}"
+            );
+            assert_eq!(session(&app).undo_depth, 0);
+
+            for text in ["2026-12-23 01:03:00", "2026-12-23T01:04:00"] {
+                app.update(Action::RelationEditCell);
+                replace_and_confirm(&mut app, text);
+                let expected = CellValue::DateTime(text.replace(' ', "T").parse().unwrap());
+                let edit = session(&app);
+                assert_eq!(edit.mode, RelationGridMode::Browse, "{driver} {column}");
+                assert_eq!(edit.rows[0].current[0], expected, "{driver} {column}");
+                assert_eq!(edit.rows[0].original[0], original);
+            }
+        }
+    }
+
+    #[test]
+    fn mysql_pastes_at_the_cursor_and_keeps_the_original_on_error() {
+        let original = CellValue::DateTime("2026-12-23T01:02:03".parse().unwrap());
+        let mut app = fixture("mysql", "DATETIME(6)", original.clone());
+        app.update(Action::RelationEditCell);
+        app.update(Action::RelationEditPaste(".123456".into()));
+        app.update(Action::RelationEditConfirm);
+        let updated = CellValue::DateTime("2026-12-23T01:02:03.123456".parse().unwrap());
+        assert_eq!(session(&app).rows[0].current[0], updated);
+        app.update(Action::RelationEditCell);
+        replace_and_confirm(&mut app, "2026-02-29 01:02:03");
+        let edit = session(&app);
+        let RelationGridMode::EditCell(editor) = &edit.mode else {
+            panic!("invalid date should keep the editor open")
+        };
+        assert_eq!(editor.input.value(), Some("2026-02-29 01:02:03"));
+        assert!(
+            editor
+                .error
+                .as_deref()
+                .unwrap()
+                .contains("invalid datetime")
+        );
+        assert_eq!(edit.rows[0].current[0], updated);
+        assert_eq!(edit.rows[0].original[0], original);
+        assert_eq!(edit.undo_depth, 1);
+    }
+
+    #[test]
+    fn null_and_omitted_cells_validate_using_the_column_type() {
+        for &(driver, column) in COLUMNS {
+            let mut app = fixture(driver, column, CellValue::Null);
+            for action in [Action::RelationEditCell, Action::RelationInsertRow] {
+                app.update(action);
+                app.update(Action::RelationEditConfirm);
+                assert_eq!(session(&app).mode, RelationGridMode::Browse);
+                assert!(session(&app).rows[0].supplied_columns.is_empty());
+                app.update(Action::RelationEditCell);
+                app.update(Action::RelationEditPaste("2026-02-29 01:02:00".into()));
+                app.update(Action::RelationEditConfirm);
+                let RelationGridMode::EditCell(editor) = &session(&app).mode else {
+                    panic!("invalid date accepted for {driver} {column}")
+                };
+                assert!(editor.error.is_some());
+                assert_eq!(session(&app).rows[0].current[0], CellValue::Null);
+                replace_and_confirm(&mut app, "2024-02-29 01:02:00");
+                let expected = CellValue::DateTime("2024-02-29T01:02:00".parse().unwrap());
+                assert_eq!(
+                    session(&app).rows[0].current[0],
+                    expected,
+                    "{driver} {column}"
+                );
+            }
+            app.update(Action::RelationEditCell);
+            app.update(Action::RelationEditSetNull);
+            app.update(Action::RelationEditConfirm);
+            assert_eq!(session(&app).rows[0].current[0], CellValue::Null);
+            assert!(session(&app).rows[0].supplied_columns.contains(&0));
+            app.update(Action::RelationEditCell);
+            app.update(Action::RelationEditRestoreDefault);
+            app.update(Action::RelationEditConfirm);
+            assert!(session(&app).rows[0].supplied_columns.is_empty());
+        }
+    }
+}
+
 #[test]
 fn boolean_relation_editor_actions_stay_local_until_confirmed() {
     let mut app = app_with_relation_columns_with_types(&[("active", "boolean")]);
@@ -2959,10 +3093,13 @@ fn import_profile(id: Uuid) -> lazydb::profile::ConnectionProfile {
 }
 
 fn configure_postgres_profile(app: &mut lazydb::app::App) {
-    let mut profile =
-        lazydb::profile::import_connection_url("postgres://localhost/app", Some("test"))
-            .unwrap()
-            .profile;
+    configure_relation_profile(app, "postgres://localhost/app");
+}
+
+fn configure_relation_profile(app: &mut lazydb::app::App, url: &str) {
+    let mut profile = lazydb::profile::import_connection_url(url, Some("test"))
+        .unwrap()
+        .profile;
     profile.id = Uuid::nil();
     app.profiles.push(profile);
     app.connection.profile_id = Some(Uuid::nil());

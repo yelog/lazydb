@@ -1031,14 +1031,16 @@ impl App {
         else {
             return Vec::new();
         };
-        let (result, empty) = match tab {
+        let (result, empty, database_kind) = match tab {
             WorkspaceTab::Sql(_) => (
                 self.active_sql_result(),
                 self.query_result_empty_value(state),
+                None,
             ),
             WorkspaceTab::Relation(tab) => (
                 self.relation_result(),
                 self.relation_empty_value(tab, state),
+                self.relation_profile(tab).map(|profile| profile.kind),
             ),
             _ => return Vec::new(),
         };
@@ -1065,7 +1067,9 @@ impl App {
                 "INTERVAL" if matches!(tab, WorkspaceTab::Sql(_)) => {
                     Ok(Some(CellValue::Text(text.to_owned())))
                 }
-                _ => parse_relation_value(text, current, &column.type_name).map(Some),
+                _ => {
+                    parse_relation_value(text, current, &column.type_name, database_kind).map(Some)
+                }
             }
         } else {
             input.value_for_presence()

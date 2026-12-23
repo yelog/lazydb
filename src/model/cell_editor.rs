@@ -1,7 +1,11 @@
 use chrono::{DateTime, Datelike, FixedOffset, NaiveDate, NaiveDateTime, NaiveTime, Timelike};
 use serde::de::IgnoredAny;
 
-use crate::{db::value::CellValue, model::text_input::TextInput, profile::DatabaseKind};
+use crate::{
+    db::value::{CellValue, format_datetime},
+    model::text_input::TextInput,
+    profile::DatabaseKind,
+};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum CellEditorKind {
@@ -525,6 +529,30 @@ pub fn tokenize_json(value: &str) -> Vec<JsonToken> {
     tokens
 }
 
+/// Both editor modes accept the grid's space separator and ISO-style `T`.
+pub(crate) fn parse_datetime_input(text: &str) -> Result<NaiveDateTime, String> {
+    const INVALID: &str = "invalid datetime (expected YYYY-MM-DD HH:MM:SS[.fraction], space or T)";
+    // Chrono's format-string whitespace can match zero characters. Require a
+    // real separator and reject fractions it would silently truncate.
+    let (date, time) = text.trim().split_once([' ', 'T']).ok_or(INVALID)?;
+    if date.contains(char::is_whitespace)
+        || time.contains(char::is_whitespace)
+        || time
+            .split_once('.')
+            .is_some_and(|(_, digits)| digits.len() > 9)
+    {
+        return Err(INVALID.into());
+    }
+    let date = NaiveDate::parse_from_str(date, "%Y-%m-%d").map_err(|_| INVALID)?;
+    let time = NaiveTime::parse_from_str(time, "%H:%M:%S%.f").map_err(|_| INVALID)?;
+    // Chrono encodes leap seconds as an extra billion nanoseconds, which
+    // the SQL datetime bindings cannot round-trip.
+    if time.nanosecond() >= 1_000_000_000 {
+        return Err(INVALID.into());
+    }
+    Ok(date.and_time(time))
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct TemporalDraft {
     kind: CellEditorKind,
@@ -711,8 +739,7 @@ impl TemporalDraft {
     }
 
     pub fn parse_datetime(&self) -> Result<NaiveDateTime, String> {
-        NaiveDateTime::parse_from_str(self.render(), "%Y-%m-%d %H:%M:%S%.f")
-            .map_err(|_| "invalid datetime; expected YYYY-MM-DD HH:MM:SS[.fraction]".into())
+        parse_datetime_input(self.render())
     }
 
     pub fn parse_timestamp(&self) -> Result<DateTime<FixedOffset>, String> {
@@ -1471,7 +1498,7 @@ pub(crate) fn classify_column_type(
     type_name: &str,
 ) -> Option<ColumnEditorDescription> {
     let type_name = normalize_type_name(type_name);
-    let base_name = type_name.split('(').next().unwrap_or(&type_name).trim();
+    let base_name = base_type_name(&type_name);
 
     let kind = match database_kind {
         DatabaseKind::Postgres | DatabaseKind::CockroachDb => match base_name {
@@ -1510,6 +1537,22 @@ pub(crate) fn classify_column_type(
 
 fn normalize_type_name(type_name: &str) -> String {
     type_name.trim().to_ascii_lowercase()
+}
+
+fn base_type_name(normalized: &str) -> &str {
+    normalized.split('(').next().unwrap_or_default().trim_end()
+}
+
+/// These columns use text editing but bind as naive datetimes. SQL Server's
+/// timestamp is a row version, so the driver is part of the decision.
+pub(crate) fn is_text_datetime_column(kind: DatabaseKind, normalized: &str) -> bool {
+    matches!(
+        (kind, base_type_name(normalized)),
+        (
+            DatabaseKind::MySql | DatabaseKind::MariaDb,
+            "datetime" | "timestamp"
+        ) | (DatabaseKind::SqlServer, "datetime" | "smalldatetime")
+    )
 }
 
 pub(crate) fn is_non_text_scalar(normalized: &str) -> bool {
@@ -1574,13 +1617,6 @@ fn format_time(value: NaiveTime) -> String {
     format_fraction(base, value.nanosecond())
 }
 
-fn format_datetime(value: NaiveDateTime) -> String {
-    format_fraction(
-        value.format("%Y-%m-%d %H:%M:%S").to_string(),
-        value.nanosecond(),
-    )
-}
-
 fn format_timestamp(value: DateTime<FixedOffset>) -> String {
     format!(
         "{} {}",
@@ -1616,7 +1652,8 @@ mod tests {
 
     use super::{
         CellEditorBuffer, CellEditorContent, CellEditorKind, CellEditorPresence, JsonBuffer,
-        JsonTokenKind, TemporalDraft, classify_column_type, format_json, validate_json,
+        JsonTokenKind, TemporalDraft, classify_column_type, format_json, is_text_datetime_column,
+        parse_datetime_input, validate_json,
     };
 
     #[test]
@@ -1698,6 +1735,54 @@ mod tests {
             tokens.first().map(|token| token.kind),
             Some(JsonTokenKind::Punctuation)
         );
+    }
+
+    #[test]
+    fn datetime_input_round_trips_grid_and_segmented_values() {
+        for text in [
+            "2026-12-22T00:22:22",
+            "2024-02-29T01:02:03.120400",
+            "2024-02-29T01:02:03.000000001",
+            "+10000-01-01T01:02:03.123456789",
+        ] {
+            let value = text.parse().unwrap();
+            let grid = CellValue::DateTime(value).clipboard_text();
+            let draft = TemporalDraft::from_datetime(value);
+            assert_eq!(draft.render(), grid);
+            assert_eq!(draft.parse_datetime().unwrap(), value);
+            assert_eq!(parse_datetime_input(text).unwrap(), value);
+        }
+    }
+
+    #[test]
+    fn datetime_input_rejects_missing_separators_offsets_and_invalid_values() {
+        for text in [
+            "2026-12-2200:22:22",
+            "2026-12-22 00:22",
+            "2026-12-22 00:22:22+08:00",
+            "2026-12-22T00:22:22Z",
+            "2026-02-29 00:22:22",
+            "2026-12-22T24:00:00",
+            "2026-12-22 00:22:60",
+            "2026-12-22 00:22:22.1234567891",
+        ] {
+            assert!(parse_datetime_input(text).is_err(), "{text}");
+        }
+    }
+
+    #[test]
+    fn timestamp_text_inference_is_driver_specific() {
+        assert!(is_text_datetime_column(DatabaseKind::MySql, "timestamp(6)"));
+        assert!(is_text_datetime_column(
+            DatabaseKind::MariaDb,
+            "datetime (3)"
+        ));
+        assert!(!is_text_datetime_column(
+            DatabaseKind::SqlServer,
+            "timestamp"
+        ));
+        assert!(!is_text_datetime_column(DatabaseKind::Sqlite, "datetime"));
+        assert!(!is_text_datetime_column(DatabaseKind::DuckDb, "timestamp"));
     }
 
     #[test]
