@@ -444,6 +444,24 @@
 - [`ddcd443d`](https://github.com/yelog/lazydb/commit/ddcd443d) build: add Nix flake packaging
 - [`811dc563`](https://github.com/yelog/lazydb/commit/811dc563) docs: add Arch Linux AUR installation instructions
 
+## [0.4.0] - 2026-12-23
+
+### Fixed
+
+- Edit datetime cells using the space shown in the grid or an uppercase `T`. Both text and segmented editors now accept either separator and preserve fractional seconds. Confirming an unchanged value leaves the row untouched ([#61](https://github.com/yelog/lazydb/issues/61)).
+- Validate datetime input when filling a `NULL` cell or adding a row in MySQL, MariaDB, and SQL Server. Invalid dates stay in the editor for correction, and untouched columns still use their database defaults.
+
+### Internal
+
+- Update `actions/upload-pages-artifact` from 5.0.0 to 5.0.1 in the Pages workflow.
+
+### Commits
+
+- [`7b774490`](https://github.com/yelog/lazydb/commit/7b774490) Merge remote-tracking branch 'origin/main'
+- [`16de1eb2`](https://github.com/yelog/lazydb/commit/16de1eb2) fix(grid): accept displayed datetime values in cell editors
+- [`661d5125`](https://github.com/yelog/lazydb/commit/661d5125) Merge pull request #58 from yelog/dependabot/github_actions/actions/upload-pages-artifact-5.0.1
+- [`db9aa18f`](https://github.com/yelog/lazydb/commit/db9aa18f) build(deps): bump actions/upload-pages-artifact from 5.0.0 to 5.0.1
+
 ## Unreleased
 
 ### Fixed
@@ -2796,7 +2814,8 @@ Changes that are not part of a tagged release go here.
   lazy shells without persisting result data across restarts, and profile
   deletion removes the workspace.
 
-[unreleased]: https://github.com/yelog/lazydb/compare/v0.3.9...HEAD
+[unreleased]: https://github.com/yelog/lazydb/compare/v0.4.0...HEAD
+[0.4.0]: https://github.com/yelog/lazydb/compare/v0.3.9...v0.4.0
 [0.3.9]: https://github.com/yelog/lazydb/compare/v0.3.8...v0.3.9
 [0.3.8]: https://github.com/yelog/lazydb/compare/v0.3.7...v0.3.8
 [0.3.7]: https://github.com/yelog/lazydb/compare/v0.3.6...v0.3.7
