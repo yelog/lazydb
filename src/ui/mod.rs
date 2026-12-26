@@ -320,6 +320,7 @@ pub enum HitTarget {
     ManualCancellationKeepRunning,
     ManualCancellationConfirm,
     ExecutionConfirm,
+    ExecutionTargetInput,
     PrincipalMutationCancel,
     PrincipalMutationApply,
     PrincipalPermission(usize),
@@ -1560,6 +1561,9 @@ fn render_with_state_at(
                 | Overlay::NotificationDetail(_)
                 | Overlay::WorkspaceRecovery(_)
                 | Overlay::WorkspaceSaveFailed { .. }
+                | Overlay::ExecutionConfirm { .. }
+                | Overlay::ManualCancelConfirm { .. }
+                | Overlay::TransactionExitConfirm { .. }
                 | Overlay::RelationTransactionConfirm(_)
         )
     ) {
@@ -1972,7 +1976,7 @@ fn animation_observation(app: &App) -> animation::AnimationObservation {
 
     match tab {
         WorkspaceTab::Sql(tab) => {
-            if tab.query_status == QueryStatus::Running {
+            if tab.query_status.is_running() {
                 observation
                     .active_loads
                     .insert(animation::LoadIdentity::Query {
@@ -3779,6 +3783,12 @@ fn render_editor(
         EditorMode::VisualLine => "VISUAL LINE",
         EditorMode::VisualBlock => "VISUAL BLOCK",
     };
+    let bound_target = app
+        .active_console_opt()
+        .and_then(|tab| tab.execution_target.as_ref());
+    let bound_profile =
+        bound_target.and_then(|target| app.profiles.iter().find(|p| p.id == target.profile_id));
+    let badge = bound_profile.map(|p| environment_badge(p, theme));
     let target = app
         .active_console_opt()
         .and_then(|tab| tab.execution_target.as_ref())
@@ -3853,6 +3863,8 @@ fn render_editor(
         .and_then(|tab| match tab.query_status {
             QueryStatus::Idle => None,
             QueryStatus::Running => Some(("QUERY RUNNING", theme.action)),
+            QueryStatus::CancelRequested => Some(("CANCEL REQUESTED", theme.warning)),
+            QueryStatus::OutcomeUnknown => Some(("OUTCOME UNKNOWN", theme.error)),
             QueryStatus::Cancelled => Some(("QUERY CANCELLED", theme.warning)),
             QueryStatus::Failed => Some(("QUERY ERROR", theme.error)),
         });
@@ -3870,39 +3882,83 @@ fn render_editor(
     let query_segment_width =
         query_status.map_or(0, |(label, _)| format!(" {label} ").cell_width());
     let available_width = area.width.saturating_sub(2);
+    let badge_width = badge.as_ref().map_or(0, |s| s.content.cell_width());
+    // Narrow panes keep the operation and transaction on the top border.
+    // Move the target to the bottom border instead of dropping either label.
+    let target_below = badge.is_some()
+        && compact_left_title.cell_width()
+            + query_segment_width
+            + badge_width
+            + transaction_segment.cell_width()
+            + 11
+            > available_width;
     let required_context_width = query_segment_width
-        .saturating_add(diagnostic_segment.cell_width())
+        .saturating_add(if target_below { 0 } else { badge_width })
         .saturating_add(transaction_segment.cell_width());
-    let left_title = if full_left_title
-        .cell_width()
-        .saturating_add(required_context_width)
-        <= available_width
-    {
+    let remaining = available_width.saturating_sub(required_context_width);
+    let left_title = if full_left_title.cell_width() <= remaining {
         full_left_title
-    } else {
+    } else if compact_left_title.cell_width() <= remaining {
         compact_left_title.to_owned()
+    } else {
+        String::new()
     };
-    let required_width = left_title
-        .cell_width()
-        .saturating_add(query_segment_width)
-        .saturating_add(transaction_segment.cell_width());
-    let target_segment = format!(" {target} ");
-    let show_target = required_width.saturating_add(target_segment.cell_width()) <= available_width;
+    let spare = remaining.saturating_sub(left_title.cell_width());
+    let show_diagnostics =
+        !diagnostic_segment.is_empty() && diagnostic_segment.cell_width() <= spare;
+    let spare = if target_below {
+        available_width.saturating_sub(badge_width)
+    } else if show_diagnostics {
+        spare - diagnostic_segment.cell_width()
+    } else {
+        spare
+    };
+    let mut target_segment = format!(" {} ", sanitize_terminal_text(&target));
+    if let (Some(profile), Some(target)) = (bound_profile, bound_target) {
+        let id = target.connection_label(&app.profiles);
+        let ambiguous = app
+            .profiles
+            .iter()
+            .any(|p| p.id != profile.id && p.name == profile.name);
+        if ambiguous || target_segment.cell_width() > spare {
+            let short = format!(" #{} ", id);
+            let db = sanitize_terminal_text(&target.database);
+            target_segment = if short.cell_width() + db.cell_width() < spare {
+                format!("{short}{db} ")
+            } else {
+                short
+            };
+        }
+    }
+    let show_target = target_segment.cell_width() <= spare;
     let mut context = Vec::new();
+    let mut bottom = Vec::new();
+    if let Some(badge) = badge {
+        if target_below {
+            bottom.push(badge);
+        } else {
+            context.push(badge);
+        }
+    }
     if let Some((label, color)) = query_status {
         context.push(Span::styled(
             format!(" {label} "),
             Style::new().fg(color).add_modifier(Modifier::BOLD),
         ));
     }
-    if !diagnostic_segment.is_empty() {
+    if show_diagnostics {
         context.push(Span::styled(
             diagnostic_segment,
             Style::new().fg(theme.error).add_modifier(Modifier::BOLD),
         ));
     }
     if show_target {
-        context.push(Span::raw(&target_segment));
+        let location = if target_below {
+            &mut bottom
+        } else {
+            &mut context
+        };
+        location.push(Span::raw(&target_segment));
     }
     context.push(Span::raw(&transaction_segment));
     let context_right = area.right().saturating_sub(1);
@@ -3912,15 +3968,21 @@ fn render_editor(
         target: HitTarget::EditorTransactionMenu,
     });
     if show_target {
-        let target_x = transaction_x.saturating_sub(target_segment.cell_width());
+        let (right, y) = if target_below {
+            (context_right, area.bottom().saturating_sub(1))
+        } else {
+            (transaction_x, area.y)
+        };
+        let target_x = right.saturating_sub(target_segment.cell_width());
         state.hit_regions.push(HitRegion {
-            area: Rect::new(target_x, area.y, target_segment.cell_width(), 1),
+            area: Rect::new(target_x, y, target_segment.cell_width(), 1),
             target: HitTarget::EditorExecutionTarget,
         });
     }
     let block = base_block
         .title_top(Line::raw(left_title).left_aligned())
-        .title_top(Line::from(context).right_aligned());
+        .title_top(Line::from(context).right_aligned())
+        .title_bottom(Line::from(bottom).right_aligned());
     let cursor_style = if snapshot.prompt.is_some() {
         CursorStyle::Bar
     } else {
@@ -4633,7 +4695,7 @@ fn render_data(frame: &mut Frame<'_>, area: Rect, app: &App, theme: Theme, state
         app.sql_dialect(),
     );
     let result_area = chunks[1];
-    let loading_identity = if tab.query_status == QueryStatus::Running {
+    let loading_identity = if tab.query_status.is_running() {
         Some(animation::LoadIdentity::Query {
             tab_id: tab.id,
             generation: tab.generation,
@@ -4677,6 +4739,10 @@ fn render_data(frame: &mut Frame<'_>, area: Rect, app: &App, theme: Theme, state
             .map(|_| "Query failed - showing previous result")
             .or(match tab.query_status {
                 QueryStatus::Cancelled => Some("Query cancelled - showing previous result"),
+                QueryStatus::CancelRequested => {
+                    Some("Cancellation requested - showing previous result")
+                }
+                QueryStatus::OutcomeUnknown => Some("Outcome unknown - showing previous result"),
                 QueryStatus::Failed => Some(
                     displayed_outcome
                         .and_then(|outcome| outcome.stats.response_error.as_deref())
@@ -4794,7 +4860,7 @@ fn render_data(frame: &mut Frame<'_>, area: Rect, app: &App, theme: Theme, state
             pagination::PaginationKind::Result,
             theme,
             state,
-            tab.query_status != QueryStatus::Running
+            !tab.query_status.is_running()
                 && !tab.derived.as_ref().is_some_and(|derived| derived.running)
                 && displayed_outcome.is_some(),
         );
@@ -4855,7 +4921,7 @@ fn render_result_table(
     } else {
         data_grid::Header::Sort {
             projection: &sort_projection,
-            interactive: tab.query_status != crate::model::workspace::QueryStatus::Running
+            interactive: !tab.query_status.is_running()
                 && !tab.has_multiple_results()
                 && !tab.derived.as_ref().is_some_and(|derived| derived.running)
                 && !tabular_column_names_ambiguous(&column_names),
@@ -5299,12 +5365,14 @@ fn render_overlay(
             draft,
             focus,
             preview_offset,
+            confirmation,
         } => execution_confirm::render(
             frame,
             area,
             draft,
             *focus,
             *preview_offset,
+            confirmation,
             app,
             state,
             theme,
@@ -5322,7 +5390,7 @@ fn render_overlay(
             let cancel = *focus == ManualCancelFocus::CancelQueryAndRollback;
             let lines = vec![
                 Line::from(Span::styled(" CANCEL ACTIVE QUERY? ", theme.title(true))),
-                Line::raw("Cancelling rolls back all uncommitted work in this transaction"),
+                Line::raw("Request cancellation and rollback of all uncommitted work"),
                 Line::raw(""),
             ];
             let inner = dialog::render_frame(frame, popup, " CANCELLATION CONFIRMATION ", theme);
@@ -6655,11 +6723,26 @@ fn render_transaction_exit_overlay(
         let transaction_state = tab
             .and_then(|tab| tab.as_console())
             .map(|console| console.transaction_state);
+        let summary = tab
+            .and_then(|t| t.as_console())
+            .and_then(|t| t.execution_target.as_ref())
+            .and_then(|target| {
+                let profile = app.profiles.iter().find(|p| p.id == target.profile_id)?;
+                Some(format!(
+                    "{}#{} {} / {} · {}",
+                    environment_badge(profile, theme).content,
+                    target.connection_label(&app.profiles),
+                    profile.name,
+                    target.database,
+                    tab?.title()
+                ))
+            })
+            .unwrap_or_else(|| tab.map_or("unknown", |tab| tab.title()).to_owned());
         render_transaction_summary_row(
             frame,
             Rect::new(inner.x, y, inner.width, 1),
             index == 0,
-            tab.map_or("unknown", |tab| tab.title()),
+            &summary,
             transaction_state,
             theme,
         );
@@ -6683,8 +6766,7 @@ fn render_transaction_exit_overlay(
                 }
         })
         .and_then(|tab| tab.as_console());
-    let running =
-        current_console.is_some_and(|console| console.query_status == QueryStatus::Running);
+    let running = current_console.is_some_and(|console| console.query_status.is_running());
     let outcome_unknown = current_console
         .is_some_and(|console| console.transaction_state == TransactionState::OutcomeUnknown);
     let commit_enabled = !current_console

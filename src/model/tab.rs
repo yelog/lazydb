@@ -319,6 +319,7 @@ pub struct DerivedResultState {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum ExecutionResult {
     Dispatched,
+    OutcomeUnknown,
     Succeeded,
     Failed,
     Cancelled,
@@ -356,7 +357,7 @@ impl ConsoleTab {
     }
 
     pub fn query_running(&self) -> bool {
-        self.query_status == QueryStatus::Running
+        self.query_status.is_running()
             || self.derived.as_ref().is_some_and(|derived| derived.running)
     }
 

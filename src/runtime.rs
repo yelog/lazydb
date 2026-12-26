@@ -19,6 +19,7 @@ use crate::{
     model::{
         execution_target::ExecutionTarget,
         profile_manager::{CredentialUpdate, ProfileChange, ProfileSubmission},
+        transaction::ManualInterruption,
         workspace::ConnectionIdentity,
     },
     persistence::{
@@ -114,7 +115,7 @@ struct ManualTransactionEntry {
     transaction_generation: u64,
     request_sender: tokio::sync::mpsc::UnboundedSender<crate::db::transaction::TransactionRequest>,
     worker_handle: JoinHandle<crate::db::transaction::WorkerDisposition>,
-    cancellation_sender: Option<tokio::sync::oneshot::Sender<()>>,
+    cancellation_sender: Option<(u64, tokio::sync::oneshot::Sender<()>)>,
     forced_close_handle: ForcedCloseHandle,
 }
 
@@ -1259,11 +1260,17 @@ impl Runtime {
             Command::CancelManual {
                 tab_id,
                 transaction_generation,
-                ..
+                query_generation,
+                connection,
             } => {
                 if let Some(entry) = self.manual_transactions.get_mut(&tab_id)
+                    && entry.connection == connection
                     && entry.transaction_generation == transaction_generation
-                    && let Some(cancel) = entry.cancellation_sender.take()
+                    && entry
+                        .cancellation_sender
+                        .as_ref()
+                        .is_some_and(|(generation, _)| *generation == query_generation)
+                    && let Some((_, cancel)) = entry.cancellation_sender.take()
                 {
                     let _ = cancel.send(());
                 }
@@ -5790,6 +5797,11 @@ impl Runtime {
                     let _ = sender.send(Action::RelationMutationSucceeded { request, result });
                 }
                 Ok(Err(error)) => {
+                    if transaction::connection_lost(&error)
+                        && let Ok(mut blocked) = blocked.lock()
+                    {
+                        blocked.insert((tab_id, request.connection));
+                    }
                     let _ = sender.send(Action::RelationMutationFailed {
                         request,
                         message: error.relation_diagnostic().as_ref().map_or_else(
@@ -5812,9 +5824,8 @@ impl Runtime {
             }
         }));
         if let Some(entry) = self.relation_transactions.get_mut(&tab_id) {
-            entry.cancellation_sender = Some(cancel);
+            entry.cancellation_sender = Some((generation, cancel));
         }
-        let _ = generation;
     }
 
     fn relation_transaction_end(
@@ -5909,7 +5920,7 @@ impl Runtime {
                     if let Ok(mut blocked) = blocked.lock() {
                         blocked.insert((tab_id, connection));
                     }
-                    let message = error.0;
+                    let message = transaction::failure_message(error);
                     let _ = sender.send(if commit {
                         Action::RelationCommitFailed {
                             tab_id,
@@ -6120,7 +6131,13 @@ impl Runtime {
         sql: String,
         source_sql: Option<String>,
     ) {
-        self.reap_finished_manual_worker(tab_id);
+        // Only a new transaction can replace a retired worker. Requests for the
+        // same generation must report the lost session, never start a new one.
+        if self.manual_transactions.get(&tab_id).is_some_and(|entry| {
+            entry.connection != connection || entry.transaction_generation != transaction_generation
+        }) {
+            self.reap_finished_manual_worker(tab_id);
+        }
         let (reply, result) = tokio::sync::oneshot::channel();
         let (cancel, cancel_receiver) = tokio::sync::oneshot::channel();
         let history_target = target.clone();
@@ -6139,6 +6156,8 @@ impl Runtime {
             && entry.console_id == console_id
             && entry.transaction_generation == transaction_generation
         {
+            let worker = entry.forced_close_handle.clone();
+            let started = std::time::Instant::now();
             let transaction_id = entry.transaction_id;
             let recorder = self.history_recorder.clone();
             let history = crate::model::sql_history::ExecutionHistory::running(
@@ -6171,7 +6190,7 @@ impl Runtime {
                     reply,
                 });
             }
-            entry.cancellation_sender = Some(cancel);
+            entry.cancellation_sender = Some((query_generation, cancel));
             let sender = self.event_sender.clone();
             self.query_tasks.insert(
                 (tab_id, query_generation),
@@ -6199,41 +6218,41 @@ impl Runtime {
                             });
                         }
                         Ok(Err(error)) => {
+                            let rolled_back = worker.cancelled_and_rolled_back();
+                            let category = error.history_snapshot().category;
+                            let lost = category == crate::db::ErrorCategory::Network;
                             if let Some(recorder) = &recorder {
-                                let status = if error.0 == "cancelled" {
-                                    crate::model::sql_history::HistoryExecutionStatus::Cancelled
+                                use crate::model::sql_history::{HistoryExecutionStatus as Status, HistoryResultCertainty as Certainty, HistoryTransactionOutcome};
+                                let elapsed = Some(started.elapsed().as_millis());
+                                if rolled_back {
+                                    let _ = recorder.resolve_transaction(transaction_id, HistoryTransactionOutcome::RolledBack).await;
+                                    let _ = recorder.finish_with_certainty(execution_id, Status::Cancelled, Certainty::Confirmed, None, None, elapsed).await;
                                 } else {
-                                    crate::model::sql_history::HistoryExecutionStatus::Failed
-                                };
-                                let certainty = if error.0 == "cancelled" {
-                                    crate::model::sql_history::HistoryResultCertainty::Unknown
-                                } else {
-                                    crate::model::sql_history::HistoryResultCertainty::Confirmed
-                                };
-                                let _ = recorder
-                                    .finish_with_certainty(
-                                        execution_id,
-                                        status,
-                                        certainty,
-                                        None,
-                                        None,
-                                        None,
-                                    )
-                                    .await;
+                                    let certainty = if lost {
+                                        let _ = recorder.resolve_transaction(transaction_id, HistoryTransactionOutcome::Unknown).await;
+                                        Certainty::Unknown
+                                    } else {
+                                        Certainty::Confirmed
+                                    };
+                                    let _ = recorder.finish_error(execution_id, Status::Failed, certainty, elapsed, category).await;
+                                }
                             }
                             let _ = sender.send(Action::ManualQueryFailed {
+                                interruption: if rolled_back {
+                                    Some(ManualInterruption::RolledBack)
+                                } else {
+                                    lost.then_some(ManualInterruption::OutcomeUnknown)
+                                },
                                 tab_id,
                                 query_generation,
                                 transaction_generation,
                                 connection,
-                                message: error.relation_diagnostic().map_or_else(
-                                    || error.0.clone(),
-                                    |diagnostic| diagnostic.safe_message(),
-                                ),
+                                message: transaction::failure_message(error),
                             });
                         }
                         Err(_) => {
                             if let Some(recorder) = &recorder {
+                                let _ = recorder.resolve_transaction(transaction_id, crate::model::sql_history::HistoryTransactionOutcome::Unknown).await;
                                 let _ = recorder
                                     .finish_with_certainty(
                                         execution_id,
@@ -6246,6 +6265,7 @@ impl Runtime {
                                     .await;
                             }
                             let _ = sender.send(Action::ManualQueryFailed {
+                                interruption: Some(ManualInterruption::OutcomeUnknown),
                                 tab_id,
                                 query_generation,
                                 transaction_generation,
@@ -6273,7 +6293,6 @@ impl Runtime {
         count_sql: String,
         page: crate::model::pagination::PageRequest,
     ) {
-        self.reap_finished_manual_worker(tab_id);
         let (reply, result) = tokio::sync::oneshot::channel();
         self.ensure_manual_worker_page(
             connection,
@@ -6288,11 +6307,39 @@ impl Runtime {
             page,
             reply,
         );
+        let entry = self.manual_transactions.get(&tab_id).filter(|entry| {
+            entry.connection == connection && entry.transaction_generation == transaction_generation
+        });
+        let worker = entry.map(|entry| entry.forced_close_handle.clone());
+        let history = self
+            .history_recorder
+            .clone()
+            .zip(entry.map(|entry| entry.transaction_id));
         let sender = self.event_sender.clone();
         self.query_tasks.insert(
             (tab_id, query_generation),
             tokio::spawn(async move {
-                match result.await {
+                let result = result.await;
+                let rolled_back = worker.is_some_and(|worker| worker.cancelled_and_rolled_back());
+                let interruption = match &result {
+                    Ok(Err(_)) if rolled_back => Some(ManualInterruption::RolledBack),
+                    Ok(Err(error)) if transaction::connection_lost(error) => {
+                        Some(ManualInterruption::OutcomeUnknown)
+                    }
+                    Err(_) => Some(ManualInterruption::OutcomeUnknown),
+                    _ => None,
+                };
+                if let Some((recorder, id)) = history
+                    && let Some(interruption) = interruption
+                {
+                    use crate::model::sql_history::HistoryTransactionOutcome;
+                    let outcome = match interruption {
+                        ManualInterruption::RolledBack => HistoryTransactionOutcome::RolledBack,
+                        ManualInterruption::OutcomeUnknown => HistoryTransactionOutcome::Unknown,
+                    };
+                    let _ = recorder.resolve_transaction(id, outcome).await;
+                }
+                match result {
                     Ok(Ok((outcome, pagination))) => {
                         let _ = sender.send(Action::ManualQueryPageFinished {
                             tab_id,
@@ -6305,18 +6352,17 @@ impl Runtime {
                     }
                     Ok(Err(error)) => {
                         let _ = sender.send(Action::ManualQueryPageFailed {
+                            interruption,
                             tab_id,
                             query_generation,
                             transaction_generation,
                             connection,
-                            message: error.relation_diagnostic().map_or_else(
-                                || error.0.clone(),
-                                |diagnostic| diagnostic.safe_message(),
-                            ),
+                            message: transaction::failure_message(error),
                         });
                     }
                     Err(_) => {
                         let _ = sender.send(Action::ManualQueryPageFailed {
+                            interruption,
                             tab_id,
                             query_generation,
                             transaction_generation,
@@ -6336,75 +6382,13 @@ impl Runtime {
         query_generation: u64,
         transaction_generation: u64,
     ) {
-        self.reap_finished_manual_worker(tab_id);
-        let Some(entry) = self.manual_transactions.get(&tab_id) else {
-            return;
-        };
-        let (reply, result) = tokio::sync::oneshot::channel();
-        if entry
-            .request_sender
-            .send(TransactionRequest::Commit { reply })
-            .is_err()
-        {
-            let _ = self.event_sender.send(Action::ManualCommitFailed {
-                tab_id,
-                query_generation,
-                transaction_generation,
-                connection,
-                message: "Commit acknowledgement was lost".to_owned(),
-                unknown: true,
-            });
-            return;
-        }
-        let sender = self.event_sender.clone();
-        let recorder = self.history_recorder.clone();
-        let transaction_id = entry.transaction_id;
-        self.background_tasks.push(tokio::spawn(async move {
-            match result.await {
-                Ok(Ok(())) => {
-                    if let Some(recorder) = &recorder {
-                        let _ = recorder
-                            .resolve_transaction(
-                                transaction_id,
-                                crate::model::sql_history::HistoryTransactionOutcome::Committed,
-                            )
-                            .await;
-                    }
-                    let _ = sender.send(Action::ManualCommitted {
-                        tab_id,
-                        query_generation,
-                        transaction_generation,
-                        connection,
-                    });
-                }
-                Ok(Err(error)) => {
-                    let unknown = error.relation_diagnostic().is_some_and(|diagnostic| {
-                        diagnostic.category == crate::db::transaction::RelationMutationCategory::ConnectionUnknown
-                    });
-                    let _ = sender.send(Action::ManualCommitFailed {
-                        tab_id,
-                        query_generation,
-                        transaction_generation,
-                        connection,
-                        message: error.relation_diagnostic().map_or_else(
-                            || error.0.clone(),
-                            |diagnostic| diagnostic.safe_message(),
-                        ),
-                        unknown,
-                    });
-                }
-                Err(_) => {
-                    let _ = sender.send(Action::ManualCommitFailed {
-                        tab_id,
-                        query_generation,
-                        transaction_generation,
-                        connection,
-                        message: "Commit acknowledgement was lost".to_owned(),
-                        unknown: true,
-                    });
-                }
-            }
-        }));
+        self.manual_transaction_end(
+            connection,
+            tab_id,
+            query_generation,
+            transaction_generation,
+            true,
+        );
     }
 
     fn manual_rollback(
@@ -6414,71 +6398,100 @@ impl Runtime {
         query_generation: u64,
         transaction_generation: u64,
     ) {
-        self.reap_finished_manual_worker(tab_id);
-        let Some(entry) = self.manual_transactions.get(&tab_id) else {
-            return;
-        };
+        self.manual_transaction_end(
+            connection,
+            tab_id,
+            query_generation,
+            transaction_generation,
+            false,
+        );
+    }
+
+    fn manual_transaction_end(
+        &mut self,
+        connection: ConnectionIdentity,
+        tab_id: Uuid,
+        query_generation: u64,
+        transaction_generation: u64,
+        commit: bool,
+    ) {
+        use crate::model::sql_history::HistoryTransactionOutcome as Outcome;
+
+        // Keep a closed worker's transaction ID for history. Never send this
+        // request to a replacement worker belonging to a different transaction.
+        let entry = self.manual_transactions.get(&tab_id).filter(|entry| {
+            entry.connection == connection && entry.transaction_generation == transaction_generation
+        });
+        let history = self
+            .history_recorder
+            .clone()
+            .zip(entry.map(|entry| entry.transaction_id));
         let (reply, result) = tokio::sync::oneshot::channel();
-        if entry
-            .request_sender
-            .send(TransactionRequest::Rollback { reply })
-            .is_err()
-        {
-            let _ = self.event_sender.send(Action::ManualRollbackFailed {
-                tab_id,
-                query_generation,
-                transaction_generation,
-                connection,
-                message: "Rollback acknowledgement was lost".to_owned(),
-                unknown: true,
-            });
-            return;
+        if let Some(entry) = entry.filter(|entry| !entry.worker_handle.is_finished()) {
+            let request = if commit {
+                TransactionRequest::Commit { reply }
+            } else {
+                TransactionRequest::Rollback { reply }
+            };
+            let _ = entry.request_sender.send(request);
+        } else {
+            // Follow the same path as a lost acknowledgement after dispatch.
+            drop(reply);
         }
         let sender = self.event_sender.clone();
-        let recorder = self.history_recorder.clone();
-        let transaction_id = entry.transaction_id;
         self.background_tasks.push(tokio::spawn(async move {
-            match result.await {
-                Ok(Ok(())) => {
-                    if let Some(recorder) = &recorder {
-                        let _ = recorder
-                            .resolve_transaction(
-                                transaction_id,
-                                crate::model::sql_history::HistoryTransactionOutcome::RolledBack,
-                            )
-                            .await;
-                    }
-                    let _ = sender.send(Action::ManualRolledBack {
-                        tab_id,
-                        query_generation,
-                        transaction_generation,
-                        connection,
-                    });
-                }
-                Ok(Err(error)) => {
-                    let _ = sender.send(Action::ManualRollbackFailed {
-                        tab_id,
-                        query_generation,
-                        transaction_generation,
-                        connection,
-                        message: error.relation_diagnostic().map_or_else(
-                            || error.0.clone(),
-                            |diagnostic| diagnostic.safe_message(),
-                        ),
-                        unknown: false,
-                    });
-                }
-                Err(_) => {
-                    let _ = sender.send(Action::ManualRollbackFailed {
-                        tab_id,
-                        query_generation,
-                        transaction_generation,
-                        connection,
-                        message: "Rollback acknowledgement was lost".to_owned(),
-                        unknown: true,
-                    });
-                }
+            let result = result.await;
+            let unknown = match &result {
+                Err(_) => true,
+                Ok(Err(error)) => transaction::connection_lost(error),
+                Ok(Ok(())) => false,
+            };
+            let outcome = match &result {
+                Ok(Ok(())) if commit => Some(Outcome::Committed),
+                Ok(Ok(())) => Some(Outcome::RolledBack),
+                _ if unknown || !commit => Some(Outcome::Unknown),
+                // A rejected commit may still allow an explicit rollback.
+                _ => None,
+            };
+            if let (Some((recorder, id)), Some(outcome)) = (history, outcome) {
+                let _ = recorder.resolve_transaction(id, outcome).await;
             }
+            let failure = match result {
+                Ok(Ok(())) => None,
+                Ok(Err(error)) => Some(transaction::failure_message(error)),
+                Err(_) if commit => Some("Commit acknowledgement was lost".to_owned()),
+                Err(_) => Some("Rollback acknowledgement was lost".to_owned()),
+            };
+            let _ = sender.send(match (commit, failure) {
+                (true, None) => Action::ManualCommitted {
+                    tab_id,
+                    query_generation,
+                    transaction_generation,
+                    connection,
+                },
+                (false, None) => Action::ManualRolledBack {
+                    tab_id,
+                    query_generation,
+                    transaction_generation,
+                    connection,
+                },
+                (true, Some(message)) => Action::ManualCommitFailed {
+                    tab_id,
+                    query_generation,
+                    transaction_generation,
+                    connection,
+                    message,
+                    unknown,
+                },
+                (false, Some(message)) => Action::ManualRollbackFailed {
+                    tab_id,
+                    query_generation,
+                    transaction_generation,
+                    connection,
+                    message,
+                    unknown,
+                },
+            });
         }));
     }
 
@@ -6489,7 +6502,7 @@ impl Runtime {
         target: ExecutionTarget,
         tab_id: Uuid,
         console_id: Uuid,
-        _query_generation: u64,
+        query_generation: u64,
         transaction_generation: u64,
         source_sql: String,
         dialect: crate::sql::SqlDialect,
@@ -6506,9 +6519,7 @@ impl Runtime {
         >,
     ) {
         let Some(entry) = self.manual_transactions.get_mut(&tab_id) else {
-            let _ = reply.send(Err(crate::db::transaction::TransactionError(
-                "Manual transaction worker is not active".into(),
-            )));
+            // Dropping the reply reports the same loss as a disconnected worker.
             return;
         };
         if entry.connection != connection
@@ -6542,7 +6553,7 @@ impl Runtime {
             })
             .is_ok()
         {
-            entry.cancellation_sender = Some(cancel);
+            entry.cancellation_sender = Some((query_generation, cancel));
         }
     }
 
@@ -8269,6 +8280,16 @@ fn query_error_certainty(
     {
         return HistoryResultCertainty::Unknown;
     }
+    if !kind.is_search_rest()
+        && error.category == crate::db::ErrorCategory::Network
+        && let Some(dialect) = crate::sql::SqlDialect::try_for_database_kind(kind)
+        && crate::sql::classify_sql(request, dialect)
+            .risks
+            .iter()
+            .any(|risk| *risk != crate::sql::SqlRisk::ReadOnly)
+    {
+        return HistoryResultCertainty::Unknown;
+    }
     if kind.is_search_rest()
         && (error.category == crate::db::ErrorCategory::Network
             || error.code.as_deref() == Some("search_rest_write_outcome_unknown"))
@@ -8614,7 +8635,12 @@ mod tests {
             }
             assert_eq!(
                 query_error_certainty(DatabaseKind::Postgres, "DELETE /books", &error),
-                HistoryResultCertainty::Confirmed,
+                if category == ErrorCategory::Network {
+                    // This is unclassified SQL for PostgreSQL, not a REST request.
+                    HistoryResultCertainty::Unknown
+                } else {
+                    HistoryResultCertainty::Confirmed
+                },
             );
         }
         for kind in [DatabaseKind::Elasticsearch, DatabaseKind::OpenSearch] {
@@ -8634,6 +8660,29 @@ mod tests {
                     HistoryResultCertainty::Confirmed,
                 );
             }
+        }
+    }
+
+    #[test]
+    fn network_loss_after_dispatch_leaves_writes_unconfirmed() {
+        use crate::{
+            db::ErrorCategory, model::sql_history::HistoryResultCertainty, profile::DatabaseKind,
+        };
+        let error = DatabaseError {
+            category: ErrorCategory::Network,
+            code: None,
+            message: "Connection lost".into(),
+            diagnostic: None,
+        };
+        for kind in [DatabaseKind::Postgres, DatabaseKind::MySql] {
+            assert_eq!(
+                query_error_certainty(kind, "SELECT id FROM orders", &error),
+                HistoryResultCertainty::Confirmed
+            );
+            assert_eq!(
+                query_error_certainty(kind, "SELECT 1; DELETE FROM orders", &error),
+                HistoryResultCertainty::Unknown
+            );
         }
     }
 
@@ -9074,7 +9123,11 @@ mod tests {
             .unwrap();
         assert!(matches!(
             cancelled,
-            Some(Action::QueryFailed { generation: 1, .. })
+            Some(Action::QueryCancellationCompleted {
+                generation: 1,
+                resolution: crate::model::workspace::QueryInterruption::NotSent,
+                ..
+            })
         ));
         assert!(runtime.query_control((tab_id, generation)).is_none());
 
@@ -9117,8 +9170,8 @@ mod tests {
             .iter()
             .find(|row| row.sql.starts_with("INSERT"))
             .unwrap();
-        assert_eq!(write.status, HistoryExecutionStatus::Cancelled);
-        assert_eq!(write.certainty, HistoryResultCertainty::Unknown);
+        assert_eq!(write.status, HistoryExecutionStatus::NotExecuted);
+        assert_eq!(write.certainty, HistoryResultCertainty::Confirmed);
         assert_eq!(write.source_sql, None);
         let pages = entries
             .iter()
@@ -9357,7 +9410,13 @@ mod tests {
                 .expect("cancelled DuckDB query should finish promptly")
                 .unwrap();
             let (failed_tab, failed_generation, message) = match action {
-                Action::QueryFailed {
+                Action::QueryCancellationCompleted {
+                    tab_id,
+                    generation,
+                    message,
+                    ..
+                }
+                | Action::QueryFailed {
                     tab_id,
                     generation,
                     message,
@@ -9691,9 +9750,10 @@ mod tests {
                 .chain(std::iter::from_fn(|| events.try_recv().ok()))
             {
                 match action {
-                    Action::QueryFailed {
+                    Action::QueryCancellationCompleted {
                         tab_id,
                         generation: failed_generation,
+                        resolution: crate::model::workspace::QueryInterruption::OutcomeUnknown,
                         ..
                     } if tab_id == query_tab && failed_generation == generation => {
                         query_failed = true;
@@ -9868,6 +9928,78 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn absent_manual_worker_reports_unknown_for_commit_rollback_and_pages() {
+        use crate::model::pagination::{PageRequest, PageSize};
+
+        let (sender, mut events) = mpsc::unbounded_channel();
+        let dir = tempfile::tempdir().unwrap();
+        let profile = import_connection_url("postgres://localhost/test", None)
+            .unwrap()
+            .profile;
+        let target = ExecutionTarget::from_profile(&profile);
+        let connection = ConnectionIdentity {
+            profile_id: profile.id,
+            generation: 1,
+        };
+        let mut runtime = Runtime::new(
+            vec![profile],
+            HashSet::new(),
+            HashMap::new(),
+            None,
+            ProfileStore::new(dir.path().join("connections.toml")),
+            Arc::new(NativeSecretStore),
+            sender,
+        );
+        let tab_id = Uuid::new_v4();
+        runtime.manual_commit(connection, tab_id, 2, 4);
+        assert!(matches!(
+            timeout(Duration::from_secs(2), events.recv())
+                .await
+                .unwrap(),
+            Some(Action::ManualCommitFailed {
+                unknown: true,
+                query_generation: 2,
+                ..
+            })
+        ));
+        runtime.manual_rollback(connection, tab_id, 3, 4);
+        assert!(matches!(
+            timeout(Duration::from_secs(2), events.recv())
+                .await
+                .unwrap(),
+            Some(Action::ManualRollbackFailed {
+                unknown: true,
+                query_generation: 3,
+                ..
+            })
+        ));
+        runtime.manual_execute_page(
+            connection,
+            target,
+            tab_id,
+            tab_id,
+            4,
+            4,
+            "SELECT 1".into(),
+            crate::sql::SqlDialect::Postgres,
+            "SELECT 1".into(),
+            PageRequest::first(PageSize::Ten),
+        );
+        assert!(matches!(
+            timeout(Duration::from_secs(2), events.recv())
+                .await
+                .unwrap(),
+            Some(Action::ManualQueryPageFailed {
+                interruption: Some(ManualInterruption::OutcomeUnknown),
+                query_generation: 4,
+                ..
+            })
+        ));
+        assert!(!runtime.manual_transactions.contains_key(&tab_id));
+        runtime.shutdown().await;
+    }
+
+    #[tokio::test]
     async fn manual_commit_propagates_structured_unknown_outcome() {
         let profile = import_connection_url("cockroachdb://root@localhost/defaultdb", None)
             .unwrap()
@@ -9907,13 +10039,31 @@ mod tests {
             }
             WorkerDisposition::Quarantine
         });
+        let store = crate::persistence::sql_history::HistoryStore::open(
+            temp.path().join("history.sqlite3"),
+        )
+        .await
+        .unwrap();
+        let recorder = crate::history::HistoryRecorder::default_capacity(store.clone());
+        runtime.set_history_recorder(recorder.clone());
+        let transaction_id = Uuid::new_v4();
+        let row = crate::model::sql_history::ExecutionHistory::running(
+            Uuid::new_v4(),
+            Some(transaction_id),
+            &target,
+            "SELECT 1".into(),
+            None,
+            crate::model::sql_history::HistoryLanguage::Sql,
+        );
+        let id = row.execution_id;
+        recorder.start(row).await.unwrap();
         runtime.manual_transactions.insert(
             tab_id,
             ManualTransactionEntry {
                 connection,
                 target,
                 console_id: tab_id,
-                transaction_id: Uuid::new_v4(),
+                transaction_id,
                 transaction_generation: 4,
                 request_sender,
                 worker_handle,
@@ -9929,6 +10079,24 @@ mod tests {
         assert!(
             matches!(action, Action::ManualCommitFailed { unknown: true, message, .. } if message.contains("commit outcome is unknown") && message.contains("SQLSTATE 40003") && !message.contains("lazydb-relation-diagnostic"))
         );
+        recorder.flush().await.unwrap();
+        assert_eq!(
+            store.detail(id).await.unwrap().unwrap().transaction_outcome,
+            crate::model::sql_history::HistoryTransactionOutcome::Unknown
+        );
+
+        // The table and editable-result path uses the same driver errors.
+        let entry = runtime.manual_transactions.remove(&tab_id).unwrap();
+        runtime.relation_transactions.insert(tab_id, entry);
+        runtime.relation_transaction_end(tab_id, 4, connection, true);
+        let action = timeout(Duration::from_secs(2), events.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            action, Action::RelationCommitFailed { unknown: true, message, .. }
+            if message.contains("SQLSTATE 40003") && !message.contains("lazydb-relation-diagnostic")
+        ));
         runtime.shutdown().await;
     }
 
@@ -10014,6 +10182,21 @@ mod tests {
             "SELECT 1".into(),
             PageRequest::first(PageSize::Ten),
         );
+        let mut stale = connection;
+        stale.generation += 1;
+        for (old, query_generation) in [(connection, 1), (stale, 2)] {
+            runtime.dispatch(Command::CancelManual {
+                connection: old,
+                tab_id,
+                query_generation,
+                transaction_generation: 4,
+            });
+            assert!(
+                runtime.manual_transactions[&tab_id]
+                    .cancellation_sender
+                    .is_some()
+            );
+        }
         runtime.dispatch(Command::CancelManual {
             connection,
             tab_id,

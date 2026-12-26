@@ -2,7 +2,7 @@ use crate::{
     app::App,
     model::{
         transaction::{TransactionMode, TransactionState},
-        workspace::ExecutionConfirmFocus,
+        workspace::{ExecutionConfirmFocus, ExecutionConfirmation},
     },
     security::sanitize_terminal_text,
     sql::{ExecutionDraft, SqlDialect, SqlRisk},
@@ -14,6 +14,7 @@ use ratatui::{
     text::{Line, Span},
     widgets::Paragraph,
 };
+use unicode_width::UnicodeWidthStr;
 
 use super::{HitRegion, HitTarget, UiState, centered, dialog, sql_preview, theme::Theme};
 
@@ -51,9 +52,14 @@ fn summary(draft: &ExecutionDraft, app: &App) -> Summary {
     };
     let has_unknown = draft.risks.contains(&SqlRisk::Unknown);
     let mut counts = Vec::new();
+    let lock_only = draft
+        .statements
+        .iter()
+        .filter(|statement| statement.main_reason().level == crate::sql::RiskLevel::LockingRead)
+        .count();
     for (risk, label) in [
         (SqlRisk::ReadOnly, "read-only"),
-        (SqlRisk::Dml, "data-changing or lock-acquiring"),
+        (SqlRisk::Dml, "data-changing"),
         (SqlRisk::Ddl, "schema changes"),
         (SqlRisk::TransactionControl, "transaction control"),
     ] {
@@ -62,12 +68,20 @@ fn summary(draft: &ExecutionDraft, app: &App) -> Summary {
             .iter()
             .filter(|candidate| **candidate == risk)
             .count();
+        let count = if risk == SqlRisk::Dml {
+            count.saturating_sub(lock_only)
+        } else {
+            count
+        };
         if count > 0 {
             counts.push(format!("{count} {label}"));
         }
     }
+    if lock_only > 0 {
+        counts.push(format!("{lock_only} locking read"));
+    }
     if has_unknown {
-        counts.push("effects could not be fully determined".into());
+        counts.push("impact unknown".into());
     }
     let transaction = match (draft.transaction_mode, draft.transaction_state) {
         (TransactionMode::Auto, TransactionState::Idle) => {
@@ -79,10 +93,10 @@ fn summary(draft: &ExecutionDraft, app: &App) -> Summary {
         }
         _ => format!("{:?}/{:?}", draft.transaction_mode, draft.transaction_state),
     };
-    let warning = (draft.dialect == SqlDialect::MySql
+    let warning = (matches!(draft.dialect, SqlDialect::MySql | SqlDialect::MariaDb)
         && draft.transaction_mode == TransactionMode::Manual
         && draft.risks.contains(&SqlRisk::Ddl))
-    .then(|| "MySQL DDL can implicitly commit changes".into());
+    .then(|| "DDL can implicitly commit changes".into());
     let connection = profile.map_or("unavailable connection", |profile| profile.name.as_str());
     let mut target = vec![format!("Connection: {connection}")];
     if native_rest {
@@ -110,13 +124,7 @@ fn summary(draft: &ExecutionDraft, app: &App) -> Summary {
         )
     };
     Summary {
-        title: match profile {
-            Some(profile) => format!(
-                "[{}] {title}",
-                super::profiles::environment_name(profile.environment)
-            ),
-            None => title,
-        },
+        title,
         scope: if native_rest {
             "Scope: One complete REST request".into()
         } else {
@@ -124,9 +132,9 @@ fn summary(draft: &ExecutionDraft, app: &App) -> Summary {
         },
         target,
         risks: if counts.is_empty() {
-            "Effects could not be fully determined".into()
+            "Impact unknown".into()
         } else {
-            counts.join("; ")
+            counts.join(" · ")
         },
         transaction: if native_rest {
             "REST cannot be rolled back here".into()
@@ -137,6 +145,12 @@ fn summary(draft: &ExecutionDraft, app: &App) -> Summary {
     }
 }
 
+fn clean_field(text: &str) -> String {
+    sanitize_terminal_text(text)
+        .replace('\n', "<LF>")
+        .replace('\t', "    ")
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn render(
     frame: &mut Frame<'_>,
@@ -144,6 +158,7 @@ pub(crate) fn render(
     draft: &ExecutionDraft,
     focus: ExecutionConfirmFocus,
     offset: usize,
+    confirmation: &ExecutionConfirmation,
     app: &App,
     state: &mut UiState,
     theme: Theme,
@@ -160,34 +175,79 @@ pub(crate) fn render(
     });
     let width = usize::from(inner.width);
     let info = summary(draft, app);
-    // Layout must count terminal rows, including hard wraps of long paths.
-    // Keep the safety information fixed even if the target itself needs scrolling.
-    let mut summary_lines = vec![Line::styled(info.title, theme.title(true))];
     let risk_style = Style::new().fg(theme.warning);
-    summary_lines.extend(
-        super::wrap_cells(&format!("Risk: {}", info.risks), width)
-            .into_iter()
-            .map(|text| Line::styled(text, risk_style)),
+    let safety = &confirmation.context;
+    let title = format!(
+        "[{}] {} #{}  {}",
+        super::profiles::environment_name(safety.environment),
+        if safety.read_only { "RO" } else { "RW" },
+        safety.connection_label,
+        info.title,
     );
-    summary_lines.push(Line::raw(format!("Transaction: {}", info.transaction)));
+    let mut summary_lines = vec![
+        Line::styled(title, theme.title(true)),
+        Line::raw(format!("Transaction: {}", info.transaction)),
+    ];
+    let mut details = vec![];
+    if let Some(statement) = draft.highest_risk() {
+        let reason = statement.main_reason();
+        let mut headline = format!(
+            "#{}/{}  {}",
+            statement.number, draft.statement_count, reason.message
+        );
+        if let Some(object) = &reason.object {
+            headline.push_str("  ");
+            headline.push_str(&clean_field(object));
+        }
+        if headline.width() > width {
+            headline = super::truncate_to_cells(&headline, width.saturating_sub(1)) + "…";
+        }
+        summary_lines.push(Line::styled(
+            headline,
+            risk_style.add_modifier(Modifier::BOLD),
+        ));
+        if statement.may_affect_all_rows {
+            summary_lines.push(Line::styled(
+                "May affect the entire table. Rows unknown",
+                risk_style,
+            ));
+        }
+        for statement in &draft.statements {
+            let reasons = statement
+                .reasons
+                .iter()
+                .map(|reason| match &reason.object {
+                    Some(object) => format!("{} ({object})", reason.message),
+                    None => reason.message.to_owned(),
+                })
+                .collect::<Vec<_>>()
+                .join(" · ");
+            let mut explanation = format!("#{}  {reasons}", statement.number);
+            if !statement.objects.is_empty() {
+                explanation.push_str(" · Objects: ");
+                explanation.push_str(&statement.objects.join(", "));
+            }
+            details.push(explanation);
+        }
+    }
     if let Some(warning) = info.warning {
         summary_lines.push(Line::styled(
             warning,
             risk_style.add_modifier(Modifier::BOLD),
         ));
     }
-    summary_lines.push(Line::raw(info.scope));
-    // Reserve the actions, the preview heading, and at least one content row.
-    let fixed_rows = usize::from(inner.height.saturating_sub(5));
-    let summary_height = summary_lines.len().min(fixed_rows) as u16;
-    let mut preview = summary_lines.split_off(usize::from(summary_height));
-    // Pin each complete field that fits, so scrolling a large database path
-    // never hides a short connection name or leaves a misleading partial name.
-    for field in info.target {
-        let field = sanitize_terminal_text(&field)
-            .replace('\n', "<LF>")
-            .replace('\t', "    ");
-        let lines = super::wrap_cells(&field, width);
+    let counts = format!("Risk: {}", info.risks);
+    if counts.width() > width {
+        details.insert(0, counts.clone());
+    }
+    summary_lines.push(Line::styled(counts, risk_style));
+    // The target input, actions, preview heading and a scrollable content row
+    // each have reserved space, including on a 56x16 terminal.
+    let actions_height = if width < 36 { 4 } else { 3 };
+    let fixed_rows = usize::from(inner.height.saturating_sub(actions_height + 2));
+    let mut preview = summary_lines.split_off(fixed_rows.min(summary_lines.len()));
+    for field in info.target.into_iter().chain([info.scope]) {
+        let lines = super::wrap_cells(&clean_field(&field), width);
         if preview.is_empty() && summary_lines.len() + lines.len() <= fixed_rows {
             summary_lines.extend(lines.into_iter().map(Line::raw));
         } else {
@@ -195,6 +255,13 @@ pub(crate) fn render(
         }
     }
     let has_target = !preview.is_empty();
+    for field in details {
+        preview.extend(
+            super::wrap_cells(&clean_field(&field), width)
+                .into_iter()
+                .map(Line::raw),
+        );
+    }
     preview.extend(sql_preview::lines(
         &draft.sql,
         draft.dialect,
@@ -206,7 +273,7 @@ pub(crate) fn render(
         [
             Constraint::Length(summary_lines.len() as u16),
             Constraint::Min(2),
-            Constraint::Length(3),
+            Constraint::Length(actions_height),
         ],
     )
     .split(inner);
@@ -233,9 +300,44 @@ pub(crate) fn render(
     ))];
     preview_lines.extend(shown);
     frame.render_widget(Paragraph::new(preview_lines), sections[1]);
-    let actions = dialog::render_actions(
+    let mut buttons = sections[2];
+    if let Some(word) = &safety.word {
+        let input_area = Rect::new(buttons.x, buttons.y, buttons.width, 1);
+        let focused = focus == ExecutionConfirmFocus::Target;
+        let prefix = format!("{} Type {word} > ", if focused { ">" } else { " " });
+        if focused {
+            super::render_text_input(
+                frame,
+                input_area,
+                &prefix,
+                &confirmation.input,
+                theme.title(true),
+                state,
+            );
+        } else {
+            frame.render_widget(
+                Paragraph::new(format!(
+                    "{prefix}{}",
+                    clean_field(confirmation.input.value())
+                )),
+                input_area,
+            );
+        }
+        state.hit_regions.push(HitRegion {
+            area: input_area,
+            target: HitTarget::ExecutionTargetInput,
+        });
+        buttons.y = buttons.y.saturating_add(1);
+        buttons.height = buttons.height.saturating_sub(1);
+    }
+    let actions = dialog::render_actions_aligned(
         frame,
-        Rect::new(sections[2].x, sections[2].y, sections[2].width, 2),
+        Rect::new(
+            buttons.x,
+            buttons.y,
+            buttons.width,
+            buttons.height.saturating_sub(1),
+        ),
         &[
             dialog::DialogButton {
                 label: "Cancel",
@@ -244,13 +346,26 @@ pub(crate) fn render(
                 enabled: true,
             },
             dialog::DialogButton {
-                label: "Execute",
+                label: if safety.word.is_some() {
+                    if confirmation.enabled() {
+                        "Execute once"
+                    } else {
+                        "Execute locked"
+                    }
+                } else {
+                    "Execute"
+                },
                 tone: dialog::DialogTone::Danger,
                 emphasis: dialog::DialogEmphasis::Primary,
-                enabled: true,
+                enabled: confirmation.enabled(),
             },
         ],
-        usize::from(focus == ExecutionConfirmFocus::Execute),
+        match focus {
+            ExecutionConfirmFocus::Cancel => Some(0),
+            ExecutionConfirmFocus::Execute => Some(1),
+            ExecutionConfirmFocus::Target => None,
+        },
+        dialog::DialogActionAlignment::Center,
         theme,
     );
     for action in actions {
@@ -267,11 +382,15 @@ pub(crate) fn render(
         frame,
         Rect::new(
             sections[2].x,
-            sections[2].y.saturating_add(2),
+            sections[2].bottom().saturating_sub(1),
             sections[2].width,
             1,
         ),
-        "Tab / Left / Right switch   Enter activate   Up / Down preview   Esc cancel",
+        if width < 76 {
+            "Tab focus   Enter apply   ↓ scroll   Esc cancel"
+        } else {
+            "Tab switch   Enter activate   Up / Down preview   Esc cancel"
+        },
         theme,
         state,
     );

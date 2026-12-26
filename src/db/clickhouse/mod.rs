@@ -8,4 +8,5 @@ mod relation;
 mod transport;
 mod value;
 
+pub(crate) use query::prepare_statement;
 pub use transport::ClickHouseAdapter;

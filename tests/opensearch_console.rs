@@ -608,7 +608,7 @@ fn opensearch_rest_history_copies_the_complete_native_request() {
 }
 
 #[test]
-fn opensearch_cancelled_request_rejects_late_results_before_and_after_rerun() {
+fn opensearch_finalized_cancellation_rejects_late_results_before_and_after_rerun() {
     use lazydb::{
         db::query::{QueryOutcome, QueryStats},
         model::{tab::ExecutionResult, workspace::QueryStatus},
@@ -633,6 +633,17 @@ fn opensearch_cancelled_request_rejects_late_results_before_and_after_rerun() {
         .unwrap();
     let cancel = app.update(Action::CancelActiveQuery);
     assert!(cancel.iter().any(|command| matches!(command, Command::CancelQuery { tab_id: id, generation: old } if *id == tab_id && *old == generation)));
+    assert_eq!(
+        app.active_console().query_status,
+        QueryStatus::CancelRequested
+    );
+    app.update(Action::QueryCancellationCompleted {
+        tab_id,
+        generation,
+        connection,
+        resolution: lazydb::model::workspace::QueryInterruption::OutcomeUnknown,
+        message: "Driver stopped waiting".into(),
+    });
     for rerun in [false, true] {
         if rerun {
             assert!(app.update(Action::RunActiveSql).iter().any(|command| matches!(command, Command::RunQuery { generation: new, .. } if *new > generation)));
@@ -640,7 +651,7 @@ fn opensearch_cancelled_request_rejects_late_results_before_and_after_rerun() {
         let expected_status = if rerun {
             QueryStatus::Running
         } else {
-            QueryStatus::Cancelled
+            QueryStatus::OutcomeUnknown
         };
         app.update(Action::QueryFinished {
             tab_id,
@@ -664,7 +675,7 @@ fn opensearch_cancelled_request_rejects_late_results_before_and_after_rerun() {
             if rerun {
                 ExecutionResult::Dispatched
             } else {
-                ExecutionResult::Cancelled
+                ExecutionResult::OutcomeUnknown
             }
         );
     }

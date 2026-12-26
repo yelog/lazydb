@@ -53,6 +53,10 @@ fn add_upsert_list_show_and_agent_query_work_across_processes() {
     let added: Value = serde_json::from_slice(&added.stdout).unwrap();
     assert_eq!(added["ok"], true);
     assert_eq!(added["data"]["changed"], true);
+    assert_eq!(added["data"]["environment"], "development");
+    let summary = run(&["show", "scratch", "--project", "."], &config, &project);
+    assert!(summary.status.success());
+    assert!(String::from_utf8_lossy(&summary.stdout).contains("environment=development RW"));
     let id = added["data"]["id"].as_str().unwrap().to_owned();
 
     let upserted = run(

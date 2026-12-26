@@ -216,7 +216,32 @@ async fn query_rejects_write_before_database_io() {
         .await
         .unwrap_err();
     assert!(error.message.contains("query rejected"));
+    assert!(error.message.contains("UPDATE missing outer WHERE"));
+    assert!(!error.message.contains("users"));
     assert!(!db.exists());
+}
+
+#[tokio::test]
+async fn production_denial_reports_the_risky_statement_before_database_io() {
+    let temp = TempDir::new().unwrap();
+    let path = temp.path().join("missing.db");
+    let mut profile = sqlite_profile(&path, "app-prod");
+    profile.read_only = false;
+    profile.environment = Environment::Production;
+    let service = service(&temp, vec![profile]);
+    let error = service
+        .execute(
+            None,
+            "SELECT 1; DELETE FROM orders; SELECT 2",
+            WritePolicy::NonProduction,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, AgentErrorCode::PolicyDenied);
+    assert!(error.message.contains("--write-policy all"));
+    assert!(error.message.contains("#2/3 DELETE missing outer WHERE"));
+    assert!(!error.message.contains("orders"));
+    assert!(!path.exists());
 }
 
 #[tokio::test]

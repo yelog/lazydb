@@ -1072,18 +1072,32 @@ last and stops, and `Esc`/`q` quits substitution.
 
 ### Execution Confirmation
 
-The dialog shows the target environment, risk, and transaction mode above
-the SQL preview. If a long target does not fit, it scrolls with the preview.
+The dialog shows the bound target, access, environment, transaction mode
+and the highest risk in the selected SQL. Use Up/Down and PageUp/PageDown
+to scroll through statement details, long targets and the SQL preview.
 
-`Enter` activates the focused action; the dialog opens with Cancel focused, so
-the first Enter cancels. `Esc`/`n`/`q` cancels; Tab/Shift-Tab/Left/Right changes
-the focused choice. Up/Down scrolls the read-only SQL preview and PageUp/
-PageDown moves by a page. `e` and `y` have no confirmation meaning.
+The dialog opens on Cancel. `Enter` on Cancel or `Esc` sends nothing.
+Use Tab or Shift-Tab to change focus. For an ordinary confirmation, move
+to Execute and press Enter. For a high-risk or unclassified production
+statement, press Tab, type the exact target shown and press Enter once.
+The prompt uses a short connection ID when the database name is missing,
+ambiguous, too long or unsuitable for typing, or SQL spans databases.
+Typing or pasting the target alone never executes SQL. Outside the input,
+`n` and `q` cancel. Inside it they are ordinary characters.
+
+Changes to the SQL, selection, connection, access or transaction invalidate
+the pending confirmation. Review the new target before trying again.
+
+After dispatch, `Ctrl-c` requests cancellation. Wait for a final result.
+A query can finish before cancellation takes effect. If the outcome is
+unknown, verify it on the database before retrying. LazyDB never resends
+the statement automatically.
 
 ### Manual Cancellation
 
-`Enter`/`c` confirms cancellation and rollback; `Esc`/`k` keeps the query
-running; Tab/Left/Right changes the choice.
+Tab/Left/Right changes the choice. Enter activates the selected action.
+`c` requests cancellation and rollback. `Esc` or `k` keeps the query
+running. LazyDB reports a rollback only after confirmation from the worker.
 
 ### Transaction Exit
 

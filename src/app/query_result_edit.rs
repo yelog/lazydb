@@ -485,7 +485,7 @@ impl App {
                 tab.result_edit = None;
                 tab.outcome = None;
                 tab.derived = None;
-                tab.query_status = QueryStatus::Failed;
+                tab.query_status = QueryStatus::OutcomeUnknown;
                 tab.query.capability = unavailable_sql_filter_after_unsuccessful_execution();
                 self.notify_error(
                     "Result set",

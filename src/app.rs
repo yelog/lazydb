@@ -12192,13 +12192,81 @@ impl App {
             | Action::ResultLastPage
             | Action::SetResultPageSize(_) => self.result_page(action),
             Action::ConfirmExecution => self.confirm_execution(),
+            Action::ClickExecute => {
+                if let Some(Overlay::ExecutionConfirm {
+                    focus,
+                    confirmation,
+                    ..
+                }) = self.overlay.as_mut()
+                    && confirmation.enabled()
+                {
+                    *focus = ExecutionConfirmFocus::Execute;
+                    return self.confirm_execution();
+                }
+                Vec::new()
+            }
             Action::CancelExecution => self.cancel_execution(),
             Action::ToggleExecutionConfirmationFocus => {
-                if let Some(Overlay::ExecutionConfirm { focus, .. }) = self.overlay.as_mut() {
+                if let Some(Overlay::ExecutionConfirm {
+                    focus,
+                    confirmation,
+                    ..
+                }) = self.overlay.as_mut()
+                {
                     *focus = match *focus {
+                        ExecutionConfirmFocus::Cancel if confirmation.context.word.is_some() => {
+                            ExecutionConfirmFocus::Target
+                        }
                         ExecutionConfirmFocus::Cancel => ExecutionConfirmFocus::Execute,
-                        ExecutionConfirmFocus::Execute => ExecutionConfirmFocus::Cancel,
+                        ExecutionConfirmFocus::Target if confirmation.enabled() => {
+                            ExecutionConfirmFocus::Execute
+                        }
+                        ExecutionConfirmFocus::Target | ExecutionConfirmFocus::Execute => {
+                            ExecutionConfirmFocus::Cancel
+                        }
                     };
+                }
+                Vec::new()
+            }
+            Action::FocusExecutionTargetInput => {
+                if let Some(Overlay::ExecutionConfirm {
+                    focus,
+                    confirmation,
+                    ..
+                }) = self.overlay.as_mut()
+                    && confirmation.context.word.is_some()
+                {
+                    *focus = ExecutionConfirmFocus::Target;
+                }
+                Vec::new()
+            }
+            Action::EditExecutionTargetInput(edit) => {
+                if let Some(Overlay::ExecutionConfirm {
+                    focus: ExecutionConfirmFocus::Target,
+                    confirmation,
+                    ..
+                }) = self.overlay.as_mut()
+                {
+                    confirmation.input.apply(edit);
+                }
+                Vec::new()
+            }
+            Action::PasteExecutionTargetInput(value) => {
+                if let Some(Overlay::ExecutionConfirm {
+                    focus: ExecutionConfirmFocus::Target,
+                    confirmation,
+                    ..
+                }) = self.overlay.as_mut()
+                {
+                    if value.chars().any(char::is_control) || value.len() > 128 {
+                        confirmation.input.clear();
+                        self.notify_warning(
+                            "Query",
+                            "Paste only the displayed target, without line breaks",
+                        );
+                    } else {
+                        confirmation.input.paste(value);
+                    }
                 }
                 Vec::new()
             }
@@ -12748,7 +12816,7 @@ impl App {
                     );
                     return Vec::new();
                 }
-                if tab.query_status == QueryStatus::Running {
+                if tab.query_status.is_running() {
                     self.notify_warning("LazyDB", "Cannot change target while a query is running");
                     return Vec::new();
                 }
@@ -12805,21 +12873,22 @@ impl App {
                 Vec::new()
             }
             Action::ConfirmManualCancellation => {
-                let Some(Overlay::ManualCancelConfirm { intent, focus }) = self.overlay.take()
-                else {
+                // Enter is routed by focus. Clicking the explicit action or
+                // pressing c must work even when Keep running is focused.
+                let Some(Overlay::ManualCancelConfirm { intent, .. }) = self.overlay else {
                     return Vec::new();
                 };
-                if focus != ManualCancelFocus::CancelQueryAndRollback {
-                    return Vec::new();
-                }
+                self.overlay = None;
                 let current = self
                     .tabs
                     .iter()
                     .find(|tab| tab.id() == intent.console_id)
                     .and_then(WorkspaceTab::as_console);
-                if self.connection.active_identity() != Some(intent.connection)
+                if !self.connection_identity_is_live(intent.connection)
                     || current.is_none_or(|tab| {
-                        tab.generation != intent.query_generation
+                        tab.execution_connection
+                            .is_some_and(|connection| connection != intent.connection)
+                            || tab.generation != intent.query_generation
                             || tab.transaction_generation != intent.transaction_generation
                             || tab.query_status != QueryStatus::Running
                     })
@@ -12833,15 +12902,15 @@ impl App {
                     .find(|tab| tab.id() == intent.console_id)
                     .and_then(WorkspaceTab::as_console_mut)
                     .unwrap();
-                tab.generation = tab.generation.saturating_add(1);
-                tab.query_status = QueryStatus::Cancelled;
+                // Keep the generation until the worker reports completion or rollback.
+                tab.query_status = QueryStatus::CancelRequested;
                 tab.query.capability = unavailable_sql_filter_after_unsuccessful_execution();
                 append_console_output_to_editor(
                     &mut self.editor,
                     tab,
                     OutputEntry::plain(
                         OutputKind::Cancelled,
-                        "Cancelling rolls back all uncommitted work in this transaction",
+                        "Cancellation requested; waiting for rollback confirmation",
                     ),
                 );
                 vec![Command::CancelManual {
@@ -12855,7 +12924,7 @@ impl App {
                 let Some(tab) = self.active_console_opt() else {
                     return Vec::new();
                 };
-                if tab.query_status == QueryStatus::Running
+                if tab.query_status.is_running()
                     || matches!(
                         tab.transaction_state,
                         TransactionState::Starting
@@ -12881,7 +12950,7 @@ impl App {
                 let Some(tab) = self.active_console_opt() else {
                     return Vec::new();
                 };
-                if tab.query_status == QueryStatus::Running
+                if tab.query_status.is_running()
                     || matches!(
                         tab.transaction_state,
                         TransactionState::Starting
@@ -14331,8 +14400,8 @@ impl App {
                         && console.execution_connection == Some(connection)
                     {
                         console.execution_connection = None;
-                        if console.query_status == QueryStatus::Running {
-                            console.query_status = QueryStatus::Failed;
+                        if console.query_status.is_running() {
+                            console.query_status = QueryStatus::OutcomeUnknown;
                         }
                         if console.transaction_state != TransactionState::Idle {
                             console.transaction_state = TransactionState::OutcomeUnknown;
@@ -14409,8 +14478,8 @@ impl App {
                                 .is_some_and(|target| target.profile_id == connection.profile_id));
                     if connection_matches {
                         tab.execution_connection = None;
-                        if tab.query_status == QueryStatus::Running {
-                            tab.query_status = QueryStatus::Failed;
+                        if tab.query_status.is_running() {
+                            tab.query_status = QueryStatus::OutcomeUnknown;
                             append_console_output_to_editor(
                                 &mut self.editor,
                                 tab,
@@ -14421,7 +14490,7 @@ impl App {
                     if connection_matches && tab.transaction_state != TransactionState::Idle {
                         tab.transaction_state = TransactionState::OutcomeUnknown;
                         tab.transaction_generation = tab.transaction_generation.saturating_add(1);
-                        tab.query_status = QueryStatus::Failed;
+                        tab.query_status = QueryStatus::OutcomeUnknown;
                         append_console_output_to_editor(
                             &mut self.editor,
                             tab,
@@ -14754,23 +14823,8 @@ impl App {
                 generation,
                 connection,
                 message,
-            } => {
-                if self.console_query_owner_matches(tab_id, generation, connection)
-                    && self
-                        .tabs
-                        .iter()
-                        .find(|tab| tab.id() == tab_id)
-                        .and_then(WorkspaceTab::as_console)
-                        .is_some_and(|tab| tab.query_status == QueryStatus::Cancelled)
-                {
-                    self.append_console_output(
-                        tab_id,
-                        OutputEntry::plain(OutputKind::Cancelled, &message),
-                    );
-                    self.notify_warning("BigQuery cancellation", message);
-                }
-                Vec::new()
-            }
+                resolution,
+            } => self.finish_interruption(tab_id, generation, connection, resolution, message),
             Action::QueryPageFinished {
                 tab_id,
                 generation,
@@ -15057,6 +15111,7 @@ impl App {
                 Vec::new()
             }
             Action::ManualQueryFailed {
+                interruption,
                 tab_id,
                 query_generation,
                 transaction_generation,
@@ -15070,12 +15125,12 @@ impl App {
                     connection,
                     TransactionState::Active,
                 ) {
-                    let aborts_on_statement_error = self.active_profile().is_some_and(|profile| {
-                        matches!(
-                            profile.kind,
-                            DatabaseKind::Postgres | DatabaseKind::CockroachDb
-                        )
-                    });
+                    if let Some(interruption) = interruption {
+                        return self
+                            .finish_manual_interruption(tab_id, interruption)
+                            .unwrap_or_default();
+                    }
+                    let aborts_on_statement_error = self.aborts_on_statement_error(connection);
                     let tab = self
                         .tabs
                         .iter_mut()
@@ -15097,51 +15152,11 @@ impl App {
                     {
                         apply_transaction_snapshot(tab, next);
                     }
-                } else if self.connection_identity_is_live(connection)
-                    && let Some(tab) = self
-                        .tabs
-                        .iter_mut()
-                        .find(|tab| tab.id() == tab_id)
-                        .and_then(WorkspaceTab::as_console_mut)
-                    && tab.transaction_generation == transaction_generation
-                    && tab.query_status == QueryStatus::Cancelled
-                {
-                    let event = if message.contains("acknowledgement was lost") {
-                        TransactionEvent::OutcomeUnknown
-                    } else {
-                        TransactionEvent::RolledBack
-                    };
-                    if tab.transaction_state == TransactionState::Active
-                        && let Ok(next) = transaction::transition(
-                            tab_snapshot(tab),
-                            if event == TransactionEvent::RolledBack {
-                                TransactionEvent::Rollback
-                            } else {
-                                TransactionEvent::OutcomeUnknown
-                            },
-                        )
-                    {
-                        let impact = std::mem::replace(
-                            &mut tab.pending_catalog_change_impact,
-                            sql::CatalogChangeImpact::None,
-                        );
-                        apply_transaction_snapshot(tab, next);
-                        if event == TransactionEvent::RolledBack
-                            && let Ok(next) = transaction::transition(
-                                tab_snapshot(tab),
-                                TransactionEvent::RolledBack,
-                            )
-                        {
-                            apply_transaction_snapshot(tab, next);
-                        }
-                        if event == TransactionEvent::OutcomeUnknown {
-                            return self.reconcile_catalog_change(tab_id, impact);
-                        }
-                    }
                 }
                 Vec::new()
             }
             Action::ManualQueryPageFailed {
+                interruption,
                 tab_id,
                 query_generation,
                 transaction_generation,
@@ -15155,6 +15170,12 @@ impl App {
                     connection,
                     TransactionState::Active,
                 ) {
+                    if let Some(interruption) = interruption {
+                        return self
+                            .finish_manual_interruption(tab_id, interruption)
+                            .unwrap_or_default();
+                    }
+                    let aborts_on_statement_error = self.aborts_on_statement_error(connection);
                     let tab = self
                         .tabs
                         .iter_mut()
@@ -15163,6 +15184,14 @@ impl App {
                         .unwrap();
                     tab.query_status = QueryStatus::Failed;
                     tab.query.error = Some(crate::security::sanitize_terminal_text(&message));
+                    if aborts_on_statement_error
+                        && let Ok(next) = transaction::transition(
+                            tab_snapshot(tab),
+                            TransactionEvent::StatementFailed,
+                        )
+                    {
+                        apply_transaction_snapshot(tab, next);
+                    }
                 }
                 Vec::new()
             }
@@ -20504,7 +20533,7 @@ impl App {
     fn has_running_query(&self) -> bool {
         self.tabs.iter().any(|tab| {
             tab.as_console()
-                .is_some_and(|tab| tab.query_status == QueryStatus::Running)
+                .is_some_and(|tab| tab.query_status.is_running())
                 || matches!(tab, WorkspaceTab::Relation(relation) if match relation.view {
                     RelationView::Data => matches!(relation.data, RelationLoad::Loading { .. }),
                     RelationView::Ddl => matches!(relation.ddl, RelationLoad::Loading { .. }),
@@ -27578,6 +27607,179 @@ mod tests {
     }
 
     #[test]
+    fn cancellation_waits_for_the_driver_and_a_completed_result_wins_the_race() {
+        let (mut app, tab_id, generation) = connected_query_app("SELECT * FROM users");
+        let connection = app.connection.active_identity().unwrap();
+        assert!(matches!(
+            app.update(Action::CancelActiveQuery).as_slice(),
+            [Command::CancelQuery { .. }]
+        ));
+        assert!(app.update(Action::CancelActiveQuery).is_empty());
+        assert_eq!(
+            app.active_console().query_status,
+            QueryStatus::CancelRequested
+        );
+        app.update(Action::QueryFinished {
+            tab_id,
+            generation,
+            connection,
+            outcome: crate::db::query::QueryOutcome {
+                result_sets: vec![],
+                stats: crate::db::query::QueryStats::new(
+                    std::time::Duration::ZERO,
+                    std::time::Duration::ZERO,
+                    0,
+                ),
+            },
+        });
+        assert_eq!(app.active_console().query_status, QueryStatus::Idle);
+        assert_eq!(
+            app.active_console().last_execution.as_ref().unwrap().result,
+            ExecutionResult::Succeeded
+        );
+        app.update(Action::QueryCancellationCompleted {
+            tab_id,
+            generation,
+            connection,
+            resolution: crate::model::workspace::QueryInterruption::OutcomeUnknown,
+            message: "late cancellation".into(),
+        });
+        assert_eq!(app.active_console().query_status, QueryStatus::Idle);
+    }
+
+    #[test]
+    fn cancelling_during_begin_targets_the_manual_worker_and_waits_for_the_reply() {
+        let (mut app, tab_id, query_generation) = connected_query_app("SELECT * FROM users");
+        let connection = app.connection.active_identity().unwrap();
+        let tab = app.active_console_mut();
+        let transaction_generation = tab.transaction_generation;
+        tab.transaction_mode = TransactionMode::Manual;
+        tab.transaction_state = TransactionState::Starting;
+        assert!(app.update(Action::CancelActiveQuery).is_empty());
+        app.update(Action::ToggleManualCancellationFocus);
+        assert!(matches!(
+            app.update(Action::ConfirmManualCancellation).as_slice(),
+            [Command::CancelManual { .. }]
+        ));
+        app.update(Action::ManualStarted {
+            tab_id,
+            query_generation,
+            transaction_generation,
+            connection,
+        });
+        assert_eq!(
+            app.active_console().query_status,
+            QueryStatus::CancelRequested
+        );
+        assert_eq!(
+            app.active_console().transaction_state,
+            TransactionState::Active
+        );
+    }
+
+    #[test]
+    fn lost_manual_reply_without_cancellation_is_also_unknown() {
+        let (mut app, tab_id, query_generation) = connected_query_app("SELECT * FROM users");
+        let connection = app.connection.active_identity().unwrap();
+        let tab = app.active_console_mut();
+        let transaction_generation = tab.transaction_generation;
+        tab.transaction_mode = TransactionMode::Manual;
+        tab.transaction_state = TransactionState::Active;
+        app.update(Action::ManualQueryFailed {
+            tab_id,
+            query_generation,
+            transaction_generation,
+            connection,
+            interruption: Some(crate::model::transaction::ManualInterruption::OutcomeUnknown),
+            message: "lost reply".into(),
+        });
+        assert_eq!(
+            app.active_console().query_status,
+            QueryStatus::OutcomeUnknown
+        );
+        assert_eq!(
+            app.active_console().transaction_state,
+            TransactionState::OutcomeUnknown
+        );
+    }
+
+    #[test]
+    fn manual_cancel_defaults_to_keep_running_and_explicit_action_works_without_tab() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let mut keys = crate::input::keymap::Keymap::default();
+        let (mut app, _, _) = connected_query_app("SELECT 1");
+        let tab = app.active_console_mut();
+        tab.transaction_mode = TransactionMode::Manual;
+        tab.transaction_state = TransactionState::Active;
+        app.update(Action::CancelActiveQuery);
+        let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+        let enter = keys.map(key(KeyCode::Enter), &app).unwrap();
+        assert_eq!(enter, Action::CancelManualCancellation);
+        assert!(app.update(enter).is_empty());
+        assert_eq!(app.active_console().query_status, QueryStatus::Running);
+        app.update(Action::CancelActiveQuery);
+        assert!(
+            keys.map(
+                KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL),
+                &app
+            )
+            .is_none()
+        );
+        let cancel = keys.map(key(KeyCode::Char('c')), &app).unwrap();
+        assert_eq!(cancel, Action::ConfirmManualCancellation);
+        assert!(matches!(
+            app.update(cancel).as_slice(),
+            [Command::CancelManual { .. }]
+        ));
+        assert!(app.update(Action::ConfirmManualCancellation).is_empty());
+    }
+
+    #[test]
+    fn manual_cancellation_only_reports_rollback_after_worker_confirmation() {
+        use crate::model::transaction::ManualInterruption;
+        for (interruption, status, state) in [
+            (
+                Some(ManualInterruption::RolledBack),
+                QueryStatus::Cancelled,
+                TransactionState::Idle,
+            ),
+            (
+                Some(ManualInterruption::OutcomeUnknown),
+                QueryStatus::OutcomeUnknown,
+                TransactionState::OutcomeUnknown,
+            ),
+            (None, QueryStatus::Failed, TransactionState::Aborted),
+        ] {
+            let (mut app, tab_id, query_generation) = connected_query_app("SELECT * FROM users");
+            let connection = app.connection.active_identity().unwrap();
+            let tab = app.active_console_mut();
+            let transaction_generation = tab.transaction_generation;
+            tab.transaction_mode = TransactionMode::Manual;
+            tab.transaction_state = TransactionState::Active;
+            app.update(Action::CancelActiveQuery);
+            app.update(Action::ToggleManualCancellationFocus);
+            assert!(matches!(
+                app.update(Action::ConfirmManualCancellation).as_slice(),
+                [Command::CancelManual { .. }]
+            ));
+            assert_eq!(
+                app.active_console().query_status,
+                QueryStatus::CancelRequested
+            );
+            app.update(Action::ManualQueryFailed {
+                tab_id,
+                query_generation,
+                transaction_generation,
+                connection,
+                interruption,
+                message: "cancelled".into(),
+            });
+            assert_eq!(app.active_console().query_status, status);
+            assert_eq!(app.active_console().transaction_state, state);
+        }
+    }
+
+    #[test]
     fn bigquery_cancellation_completion_requires_cancelled_owner_and_generation() {
         for stale in ["current", "new-run", "other-connection", "other-tab"] {
             let (mut app, tab_id, generation) = connected_query_app("SELECT * FROM users");
@@ -27600,12 +27802,20 @@ mod tests {
                 _ => {}
             }
             app.update(Action::QueryCancellationCompleted {
+                resolution: crate::model::workspace::QueryInterruption::OutcomeUnknown,
                 tab_id: completion_tab,
                 generation,
                 connection,
                 message: "cancellation request accepted; remote final state unknown".into(),
             });
-            assert_eq!(app.active_console().query_status, QueryStatus::Cancelled);
+            assert_eq!(
+                app.active_console().query_status,
+                if stale == "current" {
+                    QueryStatus::OutcomeUnknown
+                } else {
+                    QueryStatus::CancelRequested
+                }
+            );
             if stale == "current" {
                 assert_eq!(app.notifications.history().count(), notifications + 1);
                 assert!(
@@ -27652,8 +27862,9 @@ mod tests {
         ));
         assert_eq!(
             tab.last_execution.as_ref().map(|last| &last.result),
-            Some(&ExecutionResult::Cancelled)
+            Some(&ExecutionResult::Dispatched)
         );
+        assert_eq!(tab.query_status, QueryStatus::CancelRequested);
     }
 
     #[test]

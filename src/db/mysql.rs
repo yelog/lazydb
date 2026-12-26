@@ -3794,7 +3794,7 @@ impl TransactionBackend for MySqlTransactionBackend {
         self.adapter
             .execute_connection(&mut self.connection, sql, QueryBudget::INTERACTIVE)
             .await
-            .map_err(Into::into)
+            .map_err(|error| TransactionError::sqlx_execute(self.adapter.kind, error))
     }
     async fn relation_mutation(
         &mut self,
@@ -4159,7 +4159,7 @@ impl TransactionBackend for MySqlTransactionBackend {
     async fn commit(&mut self) -> Result<(), TransactionError> {
         <MySql as sqlx::Database>::TransactionManager::commit(&mut self.connection)
             .await
-            .map_err(|error| TransactionError(error.to_string()))
+            .map_err(|error| TransactionError::sqlx_commit(self.adapter.kind, error))
     }
     async fn rollback(&mut self) -> Result<(), TransactionError> {
         <MySql as sqlx::Database>::TransactionManager::rollback(&mut self.connection)

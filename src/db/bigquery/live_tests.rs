@@ -219,15 +219,19 @@ async fn bigquery_live_running_job_confirmed_stopped() -> anyhow::Result<()> {
         eprintln!("observed RUNNING for {}", guard.job.id);
         let cancellation = adapter.cancel_job(&guard.job, "live acceptance").await;
         eprintln!("{}", cancellation.message);
-        if cancellation.code.as_deref() != Some("cancel_requested") {
+        let accepted = matches!(
+            cancellation.code.as_deref(),
+            Some("cancel_requested" | "job_stopped")
+        );
+        if !accepted {
             // Diagnose a failed cancellation without replaying SQL or changing
             // its failed acceptance verdict. Cancelling the same job is safe.
             if let Err(error) = adapter.request(Method::POST, &["projects", &guard.job.project, "jobs", &guard.job.id, "cancel"], &guard.job.params(), None).await {
                 eprintln!("native cancel diagnostic: category={:?}, code={:?}, {}", error.category, error.code, error.message);
             }
         }
-        ensure!(cancellation.code.as_deref() == Some("cancel_requested"), "native cancellation was not accepted");
-        // Acceptance is not termination: independently poll the same job.
+        ensure!(accepted, "native cancellation was not accepted");
+        // Independently verify the same job even if jobs.cancel already saw it stop.
         let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
         loop {
             resource = adapter.get(&["projects", &guard.job.project, "jobs", &guard.job.id], &guard.job.params()).await?;

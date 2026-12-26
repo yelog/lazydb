@@ -45,6 +45,30 @@ pub enum PolicyError {
 }
 
 impl PolicyError {
+    /// Keep transport messages free of SQL text, literals and object names.
+    /// Profile/server capability errors retain their existing actionable text.
+    pub(super) fn explain(self, profile: &ConnectionProfile, sql: &str) -> String {
+        let mut explanation = self.to_string();
+        if matches!(
+            self,
+            Self::ReadOnlyQueryRequired | Self::UnknownSql | Self::ProductionWriteDisabled
+        ) && let Some(dialect) = SqlDialect::try_for_database_kind(profile.kind)
+        {
+            let analysis = classify_sql(sql, dialect);
+            if let Some(statement) = crate::sql::highest_risk(&analysis.statements)
+                .filter(|statement| statement.risk != SqlRisk::ReadOnly)
+            {
+                explanation.push_str(&format!(
+                    " (#{}/{} {})",
+                    statement.number,
+                    analysis.statement_count,
+                    statement.main_reason().message
+                ));
+            }
+        }
+        explanation
+    }
+
     pub const fn reason(self) -> &'static str {
         match self {
             Self::ProfileReadOnly => "profile_read_only",

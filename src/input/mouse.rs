@@ -1376,7 +1376,8 @@ pub fn map_mouse(event: MouseEvent, ui: &UiState, app: &App) -> Option<Action> {
                     Some(Action::ActivateManualCancellationKeepRunning)
                 }
                 HitTarget::ManualCancellationConfirm => Some(Action::ConfirmManualCancellation),
-                HitTarget::ExecutionConfirm => Some(Action::ConfirmExecution),
+                HitTarget::ExecutionConfirm => Some(Action::ClickExecute),
+                HitTarget::ExecutionTargetInput => Some(Action::FocusExecutionTargetInput),
                 HitTarget::PrincipalMutationCancel => Some(Action::CancelPrincipalMutation),
                 HitTarget::PrincipalMutationApply => Some(Action::ConfirmPrincipalMutation),
                 HitTarget::PrincipalPermission(index) => {
@@ -1948,7 +1949,9 @@ fn focus_at(ui: &UiState, column: u16, row: u16) -> Option<Focus> {
         | HitTarget::PrincipalDropConfirm
         | HitTarget::SqlEditorListDeleteCancel => None,
         HitTarget::ManualCancellationKeepRunning | HitTarget::ManualCancellationConfirm => None,
-        HitTarget::ExecutionConfirm | HitTarget::ExecutionCancel => None,
+        HitTarget::ExecutionConfirm
+        | HitTarget::ExecutionCancel
+        | HitTarget::ExecutionTargetInput => None,
         HitTarget::PrincipalMutationCancel | HitTarget::PrincipalMutationApply => None,
         HitTarget::PrincipalPermission(_) => Some(Focus::Results),
         HitTarget::PrincipalAccessSection(_)

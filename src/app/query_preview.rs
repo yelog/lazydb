@@ -13,6 +13,7 @@ impl App {
     pub(crate) fn preview_query_key(&self) -> Option<(Uuid, u64, ConnectionIdentity)> {
         let tab = self.active_console_opt()?;
         if !tab.query_running()
+            || tab.query_status == QueryStatus::CancelRequested
             || tab.result_view != ResultView::Data
             || tab.transaction_mode != TransactionMode::Auto
         {
@@ -180,6 +181,20 @@ mod tests {
                     message: "failed".into(),
                 }
             });
+            if cancel {
+                assert_eq!(
+                    app.active_console().query_status,
+                    QueryStatus::CancelRequested
+                );
+                assert!(!help_has(&app, HelpShortcutId::ResultsNextSet));
+                app.update(Action::QueryCancellationCompleted {
+                    tab_id,
+                    generation,
+                    connection,
+                    resolution: crate::model::workspace::QueryInterruption::OutcomeUnknown,
+                    message: "Driver stopped waiting".into(),
+                });
+            }
             app.update(Action::SetResultView(ResultView::Data));
             assert!(help_has(&app, HelpShortcutId::ResultsNextSet));
             assert!(!help_has(&app, HelpShortcutId::ResultsPageSize));

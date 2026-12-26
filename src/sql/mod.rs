@@ -60,7 +60,10 @@ pub use relation_filter::{
     RelationColumnSort, RelationFilterError, SortDirection, cycle_relation_column_sort,
     relation_column_sort_projection, relation_filter_for_values, validate_relation_preview_options,
 };
-pub use risk::{SqlRisk, SqlRiskAggregate, SqlRiskAnalysis, classify_sql};
+pub(crate) use risk::highest_risk;
+pub use risk::{
+    RiskLevel, RiskReason, SqlRisk, SqlRiskAggregate, SqlRiskAnalysis, StatementRisk, classify_sql,
+};
 pub use scope::{
     ResolvedScope, ScopeKind, ScopeSelection, ScopeSource, resolve_scope, scan_statements,
 };

@@ -30,10 +30,43 @@ use crate::{
             ExecutionHistory, HistoryExecutionStatus as Status, HistoryLanguage,
             HistoryResultCertainty as Certainty,
         },
-        workspace::ConnectionIdentity,
+        workspace::{ConnectionIdentity, QueryInterruption},
     },
     sql::{self, DerivedQueryError, PaginatedSql, SqlDialect},
 };
+
+impl QueryInterruption {
+    fn history(self) -> (Status, Certainty) {
+        match self {
+            Self::NotSent => (Status::NotExecuted, Certainty::Confirmed),
+            Self::Stopped => (Status::Cancelled, Certainty::Confirmed),
+            Self::Completed => (Status::Succeeded, Certainty::Confirmed),
+            Self::Failed => (Status::Failed, Certainty::Confirmed),
+            Self::OutcomeUnknown => (Status::Cancelled, Certainty::Unknown),
+        }
+    }
+}
+
+fn interruption(
+    kind: crate::profile::DatabaseKind,
+    error: &DatabaseError,
+) -> Option<QueryInterruption> {
+    if error.category != ErrorCategory::Cancelled {
+        return None;
+    }
+    Some(match (kind, error.code.as_deref()) {
+        (_, Some("not_sent")) => QueryInterruption::NotSent,
+        (crate::profile::DatabaseKind::BigQuery, Some("job_completed")) => {
+            QueryInterruption::Completed
+        }
+        (crate::profile::DatabaseKind::BigQuery, Some("job_failed")) => QueryInterruption::Failed,
+        (crate::profile::DatabaseKind::BigQuery, Some("job_stopped" | "stopped")) => {
+            QueryInterruption::Stopped
+        }
+        // Dropping a client future does not establish what happened on the server.
+        _ => QueryInterruption::OutcomeUnknown,
+    })
+}
 
 enum DriverCancellation {
     Cooperative,
@@ -48,6 +81,42 @@ pub(super) struct QueryControl {
     driver: StdMutex<DriverCancellation>,
     operation_id: Uuid,
     stream: OnceLock<QueryStream>,
+}
+
+struct PageFailure {
+    message: String,
+    category: ErrorCategory,
+    resolution: Option<QueryInterruption>,
+}
+
+impl From<String> for PageFailure {
+    fn from(message: String) -> Self {
+        Self {
+            message,
+            category: ErrorCategory::Internal,
+            resolution: None,
+        }
+    }
+}
+
+impl PageFailure {
+    fn from_driver(database: &DatabaseConnection, error: &DatabaseError) -> Self {
+        Self {
+            message: error.output_message(),
+            category: error.category,
+            resolution: interruption(database.kind(), error),
+        }
+    }
+}
+
+fn page_status<T>(result: &Result<T, PageFailure>) -> (Status, Certainty) {
+    match result {
+        Ok(_) => (Status::Succeeded, Certainty::Confirmed),
+        Err(failure) => failure
+            .resolution
+            .map(QueryInterruption::history)
+            .unwrap_or((Status::Failed, Certainty::Confirmed)),
+    }
 }
 
 impl QueryControl {
@@ -95,6 +164,13 @@ impl QueryControl {
         sql: &str,
         visible_rows: usize,
     ) -> Result<QueryOutcome, DatabaseError> {
+        if self.token.is_cancelled() {
+            return Err(DatabaseError {
+                code: Some("not_sent".into()),
+                message: "Cancelled before dispatch".into(),
+                ..cancelled()
+            });
+        }
         let budget = QueryBudget::INTERACTIVE;
         match database {
             DatabaseConnection::BigQuery(adapter) => {
@@ -161,8 +237,9 @@ impl QueryControl {
                 // history, even when the history queue is temporarily full.
                 tokio::select! {
                     biased;
-                    _ = self.token.cancelled() => Err(cancelled()),
+                    // A definitive response takes precedence over a concurrent stop request.
                     result = database.execute_with_budget(sql, QueryOptions { budget, stream }) => result,
+                    _ = self.token.cancelled() => Err(cancelled()),
                 }
             }
         }
@@ -191,38 +268,28 @@ impl QueryControl {
     }
 
     async fn finish_history(
-        &self,
         history: Option<(&HistoryRecorder, Uuid)>,
         status: Status,
         certainty: Certainty,
         affected: Option<u64>,
         returned: Option<usize>,
         elapsed: Option<u128>,
+        error: Option<ErrorCategory>,
     ) {
         if let Some((recorder, execution_id)) = history {
-            if self.token.is_cancelled() {
+            if status == Status::Failed
+                && let Some(category) = error
+            {
                 let _ = recorder
-                    .finish_with_certainty(
-                        execution_id,
-                        Status::Cancelled,
-                        Certainty::Unknown,
-                        None,
-                        None,
-                        None,
-                    )
+                    .finish_error(execution_id, status, certainty, elapsed, category)
                     .await;
-            } else {
-                let _ = recorder
-                    .finish_with_certainty(
-                        execution_id,
-                        status,
-                        certainty,
-                        affected,
-                        returned,
-                        elapsed,
-                    )
-                    .await;
+                return;
             }
+            // A cancellation request may race with an already definitive reply.
+            // Use the observed outcome, never overwrite success based on the token.
+            let _ = recorder
+                .finish_with_certainty(execution_id, status, certainty, affected, returned, elapsed)
+                .await;
         }
     }
 
@@ -233,7 +300,7 @@ impl QueryControl {
         history: Option<(&HistoryRecorder, &str)>,
         mut page: PageRequest,
         build: impl Fn(PageRequest) -> Result<PaginatedSql, DerivedQueryError>,
-    ) -> Result<(QueryOutcome, ResultPagination), String> {
+    ) -> Result<(QueryOutcome, ResultPagination), PageFailure> {
         let (recorder, source_sql) = history.unzip();
         let mut query = build(page).map_err(|error| error.0)?;
         let total = if page.resolve_total {
@@ -246,19 +313,19 @@ impl QueryControl {
                     HistoryLanguage::Sql,
                 )
                 .await;
+            let started = std::time::Instant::now();
             let result = self.execute(database, &query.count_sql, 0).await;
             let count = match &result {
-                Ok(outcome) => count_from_outcome(outcome).map_err(|error| error.0),
-                Err(error) => Err(error.output_message()),
+                Ok(outcome) => {
+                    count_from_outcome(outcome).map_err(|error| PageFailure::from(error.0))
+                }
+                Err(error) => Err(PageFailure::from_driver(database, error)),
             };
-            self.finish_history(
+            let (status, certainty) = page_status(&count);
+            Self::finish_history(
                 history,
-                if count.is_ok() {
-                    Status::Succeeded
-                } else {
-                    Status::Failed
-                },
-                Certainty::Confirmed,
+                status,
+                certainty,
                 None,
                 result
                     .as_ref()
@@ -268,12 +335,18 @@ impl QueryControl {
                 result
                     .as_ref()
                     .ok()
-                    .map(|outcome| outcome.stats.total().as_millis()),
+                    .map(|outcome| outcome.stats.total().as_millis())
+                    .or_else(|| Some(started.elapsed().as_millis())),
+                count.as_ref().err().map(|e| e.category),
             )
             .await;
             let total = count?;
             if self.token.is_cancelled() {
-                return Err("Query cancelled".into());
+                return Err(PageFailure {
+                    message: "Page request cancelled before dispatch".into(),
+                    category: ErrorCategory::Cancelled,
+                    resolution: Some(QueryInterruption::NotSent),
+                });
             }
             page.offset = ResultPagination::last_offset(page.size, total);
             query = build(page).map_err(|error| error.0)?;
@@ -290,26 +363,27 @@ impl QueryControl {
                 HistoryLanguage::Sql,
             )
             .await;
+        let started = std::time::Instant::now();
         let result = self
             .execute(database, &query.page_sql, page.size.get())
             .await;
-        self.finish_history(
+        let result = result.map_err(|error| PageFailure::from_driver(database, &error));
+        let (status, certainty) = page_status(&result);
+        Self::finish_history(
             history,
-            if result.is_ok() {
-                Status::Succeeded
-            } else {
-                Status::Failed
-            },
-            Certainty::Confirmed,
+            status,
+            certainty,
             None,
             result.as_ref().ok().map(|outcome| outcome.stats.row_count),
             result
                 .as_ref()
                 .ok()
-                .map(|outcome| outcome.stats.total().as_millis()),
+                .map(|outcome| outcome.stats.total().as_millis())
+                .or_else(|| Some(started.elapsed().as_millis())),
+            result.as_ref().err().map(|e| e.category),
         )
         .await;
-        let mut outcome = result.map_err(|error| error.to_string())?;
+        let mut outcome = result?;
         let pagination = ResultPagination::from_query(page, &mut outcome, total);
         Ok((outcome, pagination))
     }
@@ -376,20 +450,21 @@ impl Runtime {
             let history = control
                 .start_history(recorder.as_ref(), &target, &sql, None, language)
                 .await;
+            let started = std::time::Instant::now();
             let database =
                 match console_database(connection, duckdb_sessions, &control, &target).await {
                     Ok(database) => database,
                     Err(message) => {
-                        control
-                            .finish_history(
-                                history,
-                                Status::Failed,
-                                Certainty::Confirmed,
-                                None,
-                                None,
-                                None,
-                            )
-                            .await;
+                        QueryControl::finish_history(
+                            history,
+                            Status::Failed,
+                            Certainty::Confirmed,
+                            None,
+                            None,
+                            Some(started.elapsed().as_millis()),
+                            (!native_rest).then_some(ErrorCategory::Configuration),
+                        )
+                        .await;
                         drop(control);
                         let _ = sender.send(Action::QueryFailed {
                             tab_id,
@@ -419,69 +494,76 @@ impl Runtime {
                         .await
                 }
             };
-            let cancelled = control.token.is_cancelled();
-            match &result {
+            let action = match result {
                 Ok(outcome) => {
                     let status = if outcome.stats.response_error.is_some() {
                         Status::Failed
                     } else {
                         Status::Succeeded
                     };
-                    control
-                        .finish_history(
-                            history,
-                            status,
-                            Certainty::Confirmed,
-                            Some(
-                                outcome
-                                    .result_sets
-                                    .iter()
-                                    .map(|set| set.affected_rows)
-                                    .sum(),
-                            ),
-                            Some(outcome.stats.fetched_row_count),
-                            Some(outcome.stats.total().as_millis()),
-                        )
-                        .await;
-                }
-                Err(error) => {
-                    control
-                        .finish_history(
-                            history,
-                            Status::Failed,
-                            query_error_certainty(database.kind(), &sql, error),
-                            None,
-                            None,
-                            None,
-                        )
-                        .await;
-                }
-            }
-            let action = if is_bigquery && cancelled {
-                let message = match result {
-                    Err(error) => error.output_message(),
-                    Ok(_) => "BigQuery job completed before cancellation was observed; results were not collected".into(),
-                };
-                Action::QueryCancellationCompleted {
-                    tab_id,
-                    generation,
-                    connection: expected,
-                    message,
-                }
-            } else {
-                match result {
-                    Ok(outcome) => Action::QueryFinished {
+                    QueryControl::finish_history(
+                        history,
+                        status,
+                        Certainty::Confirmed,
+                        Some(
+                            outcome
+                                .result_sets
+                                .iter()
+                                .map(|set| set.affected_rows)
+                                .sum(),
+                        ),
+                        Some(outcome.stats.fetched_row_count),
+                        Some(outcome.stats.total().as_millis()),
+                        None,
+                    )
+                    .await;
+                    Action::QueryFinished {
                         tab_id,
                         generation,
                         connection: expected,
                         outcome,
-                    },
-                    Err(error) => Action::QueryFailed {
-                        tab_id,
-                        generation,
-                        connection: expected,
-                        message: error.output_message(),
-                    },
+                    }
+                }
+                Err(error) => {
+                    let resolution = interruption(database.kind(), &error);
+                    let (status, certainty) = resolution
+                        .map(QueryInterruption::history)
+                        .unwrap_or_else(|| {
+                            (
+                                Status::Failed,
+                                query_error_certainty(database.kind(), &sql, &error),
+                            )
+                        });
+                    QueryControl::finish_history(
+                        history,
+                        status,
+                        certainty,
+                        None,
+                        None,
+                        Some(started.elapsed().as_millis()),
+                        (!native_rest).then_some(error.category),
+                    )
+                    .await;
+                    let message = error.output_message();
+                    if let Some(resolution) = resolution.or_else(|| {
+                        (certainty == Certainty::Unknown)
+                            .then_some(QueryInterruption::OutcomeUnknown)
+                    }) {
+                        Action::QueryCancellationCompleted {
+                            tab_id,
+                            generation,
+                            connection: expected,
+                            message,
+                            resolution,
+                        }
+                    } else {
+                        Action::QueryFailed {
+                            tab_id,
+                            generation,
+                            connection: expected,
+                            message,
+                        }
+                    }
                 }
             };
             drop(control);
@@ -510,7 +592,7 @@ impl Runtime {
         let task = tokio::spawn(async move {
             let result =
                 match console_database(connection, duckdb_sessions, &control, &target).await {
-                    Err(message) => Err(message),
+                    Err(message) => Err(PageFailure::from(message)),
                     Ok(database) => {
                         let history = recorder.as_ref().map(|r| (r, source_sql.as_str()));
                         control
@@ -529,7 +611,18 @@ impl Runtime {
                     outcome,
                     pagination,
                 },
-                Err(message) => Action::QueryPageFailed {
+                Err(PageFailure {
+                    message,
+                    resolution: Some(resolution),
+                    ..
+                }) => Action::QueryCancellationCompleted {
+                    tab_id,
+                    generation,
+                    connection: expected,
+                    message,
+                    resolution,
+                },
+                Err(PageFailure { message, .. }) => Action::QueryPageFailed {
                     tab_id,
                     generation,
                     connection: expected,
@@ -610,19 +703,18 @@ impl Runtime {
             let result =
                 match console_database(connection, duckdb_sessions, &control, &target).await {
                     Err(message) => Err(message),
-                    Ok(database) => {
-                        control
-                            .page(&database, &target, None, page, |page| {
-                                sql::build_derived_paginated_query(
-                                    &source_sql,
-                                    &where_clause,
-                                    &order_by_clause,
-                                    dialect,
-                                    page,
-                                )
-                            })
-                            .await
-                    }
+                    Ok(database) => control
+                        .page(&database, &target, None, page, |page| {
+                            sql::build_derived_paginated_query(
+                                &source_sql,
+                                &where_clause,
+                                &order_by_clause,
+                                dialect,
+                                page,
+                            )
+                        })
+                        .await
+                        .map_err(|failure| failure.message),
                 };
             drop(control);
             let _ = sender.send(match result {
@@ -653,7 +745,7 @@ fn cancelled() -> DatabaseError {
     DatabaseError {
         category: ErrorCategory::Cancelled,
         code: Some("cancelled".into()),
-        message: "Query cancelled".into(),
+        message: "Local wait stopped after a cancellation request".into(),
         diagnostic: None,
     }
 }
@@ -689,6 +781,52 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
+
+    #[test]
+    fn cancellation_history_matches_final_driver_evidence() {
+        use crate::profile::DatabaseKind;
+        for (code, resolution, expected) in [
+            (
+                "job_completed",
+                QueryInterruption::Completed,
+                (Status::Succeeded, Certainty::Confirmed),
+            ),
+            (
+                "job_stopped",
+                QueryInterruption::Stopped,
+                (Status::Cancelled, Certainty::Confirmed),
+            ),
+            (
+                "job_failed",
+                QueryInterruption::Failed,
+                (Status::Failed, Certainty::Confirmed),
+            ),
+            (
+                "cancel_requested",
+                QueryInterruption::OutcomeUnknown,
+                (Status::Cancelled, Certainty::Unknown),
+            ),
+            (
+                "local_wait_stopped",
+                QueryInterruption::OutcomeUnknown,
+                (Status::Cancelled, Certainty::Unknown),
+            ),
+        ] {
+            let error = DatabaseError {
+                code: Some(code.into()),
+                ..cancelled()
+            };
+            assert_eq!(
+                interruption(DatabaseKind::BigQuery, &error),
+                Some(resolution)
+            );
+            assert_eq!(resolution.history(), expected);
+        }
+        assert_eq!(
+            interruption(DatabaseKind::Postgres, &cancelled()),
+            Some(QueryInterruption::OutcomeUnknown)
+        );
+    }
 
     #[tokio::test]
     async fn cancellation_does_not_wait_for_a_duckdb_transaction_to_release_its_session() {

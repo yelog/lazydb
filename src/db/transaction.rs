@@ -1,8 +1,10 @@
 use async_trait::async_trait;
 use futures_util::future::BoxFuture;
 
+use crate::profile::DatabaseKind;
+
 use super::{
-    DatabaseError,
+    DatabaseError, ErrorCategory,
     mutation::{MutationResult, RelationMutationRequest},
     query::QueryOutcome,
 };
@@ -90,6 +92,44 @@ impl RelationMutationDiagnostic {
 const RELATION_DIAGNOSTIC_PREFIX: &str = "[lazydb-relation-diagnostic]";
 
 impl TransactionError {
+    pub(crate) fn sqlx_commit(kind: DatabaseKind, error: sqlx::Error) -> Self {
+        let message = error.to_string();
+        let error = DatabaseError::from_sqlx(error, ErrorCategory::Sql);
+        Self::connection_failure(kind, "commit", &error).unwrap_or(Self(message))
+    }
+
+    pub(crate) fn sqlx_execute(kind: DatabaseKind, error: DatabaseError) -> Self {
+        Self::connection_failure(kind, "execute", &error).unwrap_or_else(|| error.into())
+    }
+
+    // The worker needs a typed indication that the server reply was lost.
+    // Keep raw transport messages and server DETAIL out of the diagnostic.
+    fn connection_failure(
+        kind: DatabaseKind,
+        operation: &str,
+        error: &DatabaseError,
+    ) -> Option<Self> {
+        let sqlstate = error.code.as_deref().filter(|code| {
+            code.len() == 5
+                && code
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || b.is_ascii_uppercase())
+                && (code.starts_with("08") || *code == "40003")
+        });
+        if error.category != ErrorCategory::Network && sqlstate.is_none() {
+            return None;
+        }
+        let driver = super::descriptor::descriptor(kind).display_name;
+        Some(Self::relation(RelationMutationDiagnostic {
+            category: RelationMutationCategory::ConnectionUnknown,
+            sqlstate: sqlstate.map(str::to_owned),
+            operation: operation.into(),
+            relation: format!("{driver} transaction"),
+            context: None,
+            message: format!("{operation} outcome is unknown. Verify the result before retrying"),
+        }))
+    }
+
     pub fn history_snapshot(&self) -> super::HistoryErrorSnapshot {
         if let Some(diagnostic) = self.relation_diagnostic() {
             return super::HistoryErrorSnapshot {
@@ -165,6 +205,68 @@ pub trait TransactionBackend: Send + 'static {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sqlx_transaction_transport_failures_keep_category_without_driver_text() {
+        for kind in [
+            DatabaseKind::Postgres,
+            DatabaseKind::MySql,
+            DatabaseKind::MariaDb,
+        ] {
+            for error in [
+                sqlx::Error::Io(std::io::ErrorKind::ConnectionReset.into()),
+                sqlx::Error::Tls(Box::new(std::io::Error::other("private transport detail"))),
+                sqlx::Error::Protocol("private transport detail".into()),
+            ] {
+                let error = TransactionError::sqlx_commit(kind, error);
+                assert_eq!(error.history_snapshot().category, ErrorCategory::Network);
+                let diagnostic = error.relation_diagnostic().unwrap();
+                assert!(
+                    diagnostic
+                        .safe_message()
+                        .contains("commit outcome is unknown")
+                );
+                assert!(!error.0.contains("private transport detail"));
+            }
+            let error = DatabaseError::from_sqlx(
+                sqlx::Error::Protocol("private transport detail".into()),
+                ErrorCategory::Sql,
+            );
+            let error = TransactionError::sqlx_execute(kind, error);
+            assert_eq!(error.history_snapshot().category, ErrorCategory::Network);
+            assert!(!error.0.contains("private transport detail"));
+        }
+    }
+
+    #[test]
+    fn sqlx_transaction_uses_sqlstate_and_keeps_ordinary_error_formatting() {
+        let kind = DatabaseKind::Postgres;
+        let mut error = DatabaseError {
+            category: ErrorCategory::Sql,
+            code: Some("42P01".into()),
+            message: "relation \"connection lost\" does not exist".into(),
+            diagnostic: Some(Box::new(super::super::DatabaseDiagnostic {
+                detail: Some("private detail".into()),
+                ..Default::default()
+            })),
+        };
+        let formatted = error.output_message();
+        let ordinary = TransactionError::sqlx_execute(kind, error.clone());
+        assert_eq!(ordinary.0, formatted);
+        assert!(ordinary.relation_diagnostic().is_none());
+        let failure = sqlx::Error::RowNotFound;
+        let formatted = failure.to_string();
+        assert_eq!(TransactionError::sqlx_commit(kind, failure).0, formatted);
+
+        for code in ["08006", "08S01", "40003"] {
+            error.code = Some(code.into());
+            let failure = TransactionError::sqlx_execute(kind, error.clone());
+            let snapshot = failure.history_snapshot();
+            assert_eq!(snapshot.category, ErrorCategory::Network);
+            assert_eq!(snapshot.code.as_deref(), Some(code));
+            assert!(!failure.0.contains("private detail"));
+        }
+    }
 
     #[test]
     fn relation_diagnostic_round_trips_sqlstate_and_safe_context() {

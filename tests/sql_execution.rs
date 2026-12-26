@@ -774,3 +774,440 @@ fn failed_page_request_keeps_the_displayed_page() {
     assert_eq!(app.active_console().pagination, before);
     assert_eq!(app.active_console().grid, before_grid);
 }
+
+fn production_console(policy: ConfirmationPolicy) -> App {
+    production_console_for("postgres://db.example.test/billing", policy)
+}
+
+fn production_console_for(url: &str, policy: ConfirmationPolicy) -> App {
+    let mut profile = import_connection_url(url, Some("billing-eu"))
+        .unwrap()
+        .profile;
+    profile.environment = lazydb::profile::Environment::Production;
+    profile.read_only = false;
+    let profile_id = profile.id;
+    let kind = profile.kind;
+    let database = profile.database.clone().unwrap_or_default();
+    let mut app = App::with_confirmation_policy(vec![profile], policy);
+    app.update(Action::NewConsole);
+    app.update(Action::RequestProfileConnect { profile_id });
+    app.update(Action::ConnectionSucceeded {
+        profile_id,
+        generation: app.connection.pending_generation.unwrap(),
+        server: ServerInfo {
+            kind,
+            version: "test".into(),
+            database,
+            current_user: None,
+        },
+        mutation_capabilities: Default::default(),
+    });
+    app
+}
+
+fn challenge(app: &App) -> Option<&str> {
+    let Some(Overlay::ExecutionConfirm { confirmation, .. }) = &app.overlay else {
+        panic!("expected confirmation");
+    };
+    confirmation.context.word.as_deref()
+}
+
+fn confirmation_screen(app: &App) -> String {
+    use ratatui::{Terminal, backend::TestBackend};
+    let mut terminal = Terminal::new(TestBackend::new(56, 16)).unwrap();
+    let mut state = lazydb::ui::UiState::default();
+    terminal
+        .draw(|frame| lazydb::ui::render_with_state(frame, app, &mut state))
+        .unwrap();
+    terminal
+        .backend()
+        .buffer()
+        .content
+        .chunks(56)
+        .map(|row| row.iter().map(|cell| cell.symbol()).collect::<String>())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+#[test]
+fn production_ordinary_reads_and_writes_keep_the_original_number_of_steps() {
+    let mut app = production_console(ConfirmationPolicy::RiskyOnly);
+    app.update(Action::ReplaceEditor("SELECT 1".into()));
+    assert!(matches!(
+        app.update(Action::RunActiveSql).as_slice(),
+        [Command::RunQueryPage { .. }]
+    ));
+    assert!(app.overlay.is_none());
+
+    for (sql, all) in [
+        ("SELECT 1", false),
+        ("SELECT 1", true),
+        ("SELECT 1; SELECT 2", true),
+        ("UPDATE public.orders SET total = 1 WHERE id = 2", false),
+        ("ALTER TABLE orders ADD COLUMN note text", false),
+        ("SELECT * FROM public.orders FOR UPDATE", false),
+    ] {
+        let mut app = production_console(if sql == "SELECT 1" && !all {
+            ConfirmationPolicy::Always
+        } else {
+            ConfirmationPolicy::RiskyOnly
+        });
+        app.update(Action::ReplaceEditor(sql.into()));
+        assert!(
+            app.update(if all {
+                Action::RunAllSql
+            } else {
+                Action::RunActiveSql
+            })
+            .is_empty(),
+            "{sql}"
+        );
+        assert_eq!(challenge(&app), None, "{sql}");
+        if sql.ends_with("FOR UPDATE") {
+            let screen = confirmation_screen(&app);
+            assert!(screen.contains("may acquire locks"), "{screen}");
+            assert!(!screen.contains("data-changing"), "{screen}");
+        }
+        app.update(Action::ToggleExecutionConfirmationFocus);
+        assert_eq!(app.update(Action::ConfirmExecution).len(), 1, "{sql}");
+    }
+}
+
+#[test]
+fn production_table_replacement_and_true_numeric_filters_need_the_exact_target() {
+    for (url, sql) in [
+        (
+            "duckdb::memory:",
+            "CREATE OR REPLACE TABLE main.users AS SELECT 1",
+        ),
+        ("sqlite::memory:", "DELETE FROM orders WHERE 1"),
+        (
+            "mysql://db.example.test/billing",
+            "UPDATE orders SET total = 0 WHERE id = 5 OR 1",
+        ),
+    ] {
+        let mut app = production_console_for(url, ConfirmationPolicy::RiskyOnly);
+        app.update(Action::ReplaceEditor(sql.into()));
+        assert!(app.update(Action::RunActiveSql).is_empty(), "{sql}");
+        let word = challenge(&app).expect("target check").to_owned();
+        app.update(Action::ToggleExecutionConfirmationFocus);
+        assert!(app.update(Action::ConfirmExecution).is_empty(), "{sql}");
+        assert!(
+            app.update(Action::PasteExecutionTargetInput(word))
+                .is_empty()
+        );
+        assert!(matches!(
+            app.update(Action::ConfirmExecution).as_slice(),
+            [Command::RunQuery { sql: sent, .. }] if sent == sql
+        ));
+    }
+}
+
+#[test]
+fn production_batch_pins_the_actual_risk_and_never_submits_on_input_or_key_repeat() {
+    use crossterm::event::KeyEventKind;
+    use lazydb::input::keymap::{Keymap, map_paste};
+    let sql = "SELECT 1; DELETE FROM public.orders; SELECT 2;";
+    let mut app = production_console(ConfirmationPolicy::RiskyOnly);
+    app.update(Action::ReplaceEditor(sql.into()));
+    assert!(app.update(Action::RunAllSql).is_empty());
+    assert_eq!(challenge(&app), Some("billing"));
+    let screen = confirmation_screen(&app);
+    for text in [
+        "PRODUCTION",
+        "RW",
+        "Transaction: Auto-commit",
+        "#2/3",
+        "public.orders",
+        "DELETE missing outer WHERE",
+        "Rows unknown",
+        "Type billing",
+        "[ > Cancel ]",
+        "Execute locked",
+    ] {
+        assert!(screen.contains(text), "missing {text}\n{screen}");
+    }
+    assert!(app.update(Action::ClickExecute).is_empty());
+    assert!(app.update(Action::ConfirmExecution).is_empty());
+    assert!(app.overlay.is_none());
+    app.update(Action::RunAllSql);
+    let mut keymap = Keymap::default();
+    dispatch_editor_key(
+        &mut app,
+        &mut keymap,
+        KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE),
+    );
+    for c in "billingx".chars() {
+        let edit = keymap
+            .map(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE), &app)
+            .unwrap();
+        assert!(app.update(edit).is_empty());
+    }
+    assert!(app.update(Action::ConfirmExecution).is_empty());
+    assert!(app.overlay.is_some());
+    dispatch_editor_key(
+        &mut app,
+        &mut keymap,
+        KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL),
+    );
+    for action in map_paste("billing\n".into(), &app) {
+        assert!(app.update(action).is_empty());
+    }
+    assert!(app.update(Action::ConfirmExecution).is_empty());
+    for action in map_paste("billing".into(), &app) {
+        assert!(app.update(action).is_empty());
+    }
+    assert!(confirmation_screen(&app).contains("Execute once"));
+    for code in [KeyCode::Enter, KeyCode::Tab] {
+        assert_eq!(
+            keymap.map(
+                KeyEvent::new_with_kind(code, KeyModifiers::NONE, KeyEventKind::Repeat),
+                &app
+            ),
+            None
+        );
+    }
+    let enter = keymap
+        .map(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), &app)
+        .unwrap();
+    assert!(
+        matches!(app.update(enter).as_slice(), [Command::RunQuery { sql: sent, .. }] if sent == sql)
+    );
+    assert!(app.update(Action::ConfirmExecution).is_empty());
+    assert!(app.update(Action::ClickExecute).is_empty());
+}
+
+#[test]
+fn production_stale_review_or_permission_change_never_dispatches() {
+    for change in [
+        "database",
+        "reconnect",
+        "reconnecting",
+        "disconnect",
+        "bound connection",
+        "read-only",
+        "environment",
+        "transaction",
+        "sql",
+        "range",
+        "document",
+    ] {
+        let mut app = production_console(ConfirmationPolicy::RiskyOnly);
+        app.update(Action::ReplaceEditor("DELETE FROM orders".into()));
+        app.update(Action::RunActiveSql);
+        app.update(Action::ToggleExecutionConfirmationFocus);
+        app.update(Action::PasteExecutionTargetInput("billing".into()));
+        match change {
+            "database" => {
+                app.active_console_mut()
+                    .execution_target
+                    .as_mut()
+                    .unwrap()
+                    .database = "other".into()
+            }
+            "reconnect" => app.connection.generation += 1,
+            "disconnect" => {
+                app.connection.status = lazydb::model::workspace::ConnectionStatus::Disconnected
+            }
+            "reconnecting" => {
+                app.sessions
+                    .force_reconnect(app.active_console().execution_target.clone().unwrap());
+            }
+            "bound connection" => {
+                app.active_console_mut().execution_connection = Some(ConnectionIdentity {
+                    profile_id: app.profiles[0].id,
+                    generation: 1234,
+                })
+            }
+            "read-only" => app.profiles[0].read_only = true,
+            "environment" => {
+                app.profiles[0].environment = lazydb::profile::Environment::Development
+            }
+            "transaction" => app.active_console_mut().transaction_generation += 1,
+            "document" => {
+                app.update(Action::ReplaceEditor("DELETE FROM other".into()));
+            }
+            "sql" | "range" => {
+                let Some(Overlay::ExecutionConfirm { draft, .. }) = &mut app.overlay else {
+                    panic!()
+                };
+                if change == "sql" {
+                    draft.sql.push_str(" WHERE id = 2");
+                } else {
+                    draft.source = ScopeSource::Contiguous(TextRange::new(1, draft.sql.len()));
+                }
+            }
+            _ => unreachable!(),
+        }
+        assert!(app.update(Action::ConfirmExecution).is_empty(), "{change}");
+        assert!(app.overlay.is_none(), "{change}");
+        assert!(app.update(Action::ConfirmExecution).is_empty());
+        assert!(!app.active_console().query_running());
+    }
+}
+
+#[test]
+fn readonly_rejects_unsafe_or_unclassified_sql_before_confirmation() {
+    for sql in [
+        "DELETE FROM t",
+        "DROP TABLE t",
+        "CALL f()",
+        "SELECT * FROM t FOR UPDATE",
+        "SELECT 1; INVALID SQL",
+        "BEGIN",
+    ] {
+        let mut app = production_console(ConfirmationPolicy::Always);
+        app.profiles[0].read_only = true;
+        app.update(Action::ReplaceEditor(sql.into()));
+        assert!(app.update(Action::RunAllSql).is_empty(), "{sql}");
+        assert!(app.overlay.is_none(), "{sql}");
+        assert!(
+            app.notifications
+                .history()
+                .any(|notification| notification.body.contains("read-only")),
+            "{sql}"
+        );
+        assert!(app.active_console().last_execution.is_none());
+    }
+}
+
+#[test]
+fn unknowns_manual_transactions_and_ambiguous_names_cannot_skip_target_verification() {
+    let mut app = production_console(ConfirmationPolicy::RiskyOnly);
+    app.update(Action::ReplaceEditor("CALL run_action()".into()));
+    app.update(Action::RunActiveSql);
+    assert_eq!(challenge(&app), Some("billing"));
+    let screen = confirmation_screen(&app);
+    assert!(screen.contains("Impact unknown"), "{screen}");
+    app.update(Action::CancelExecution);
+    let mut duplicate = app.profiles[0].clone();
+    duplicate.id = uuid::Uuid::from_u128(duplicate.id.as_u128() ^ 1);
+    app.profiles.push(duplicate);
+    let label = app
+        .active_console()
+        .execution_target
+        .as_ref()
+        .unwrap()
+        .connection_label(&app.profiles);
+    assert_ne!(
+        label,
+        lazydb::model::execution_target::ExecutionTarget::from_profile(&app.profiles[1])
+            .connection_label(&app.profiles)
+    );
+    app.active_console_mut().transaction_mode = lazydb::model::transaction::TransactionMode::Manual;
+    app.update(Action::ReplaceEditor("DROP TABLE public.orders".into()));
+    app.update(Action::RunActiveSql);
+    assert_eq!(challenge(&app), Some(label.as_str()));
+    assert!(confirmation_screen(&app).contains(&format!("Type {label}")));
+    app.update(Action::ToggleExecutionConfirmationFocus);
+    app.update(Action::PasteExecutionTargetInput("billing".into()));
+    assert!(app.update(Action::ClickExecute).is_empty());
+    app.update(Action::EditExecutionTargetInput(
+        lazydb::model::text_input::TextInputEdit::Clear,
+    ));
+    app.update(Action::PasteExecutionTargetInput(label));
+    assert!(
+        matches!(app.update(Action::ClickExecute).as_slice(), [Command::ManualExecute { sql, .. }] if sql == "DROP TABLE public.orders")
+    );
+}
+
+#[test]
+fn explicit_cross_database_and_long_duplicate_names_pin_the_connection_identifier() {
+    for (url, sql) in [
+        (
+            "mysql://db.example.test/billing",
+            "DELETE FROM other.orders",
+        ),
+        (
+            "postgres://db.example.test/extra_long_database_name_europe_west",
+            "DELETE FROM orders",
+        ),
+    ] {
+        let mut app = production_console_for(url, ConfirmationPolicy::RiskyOnly);
+        if url.starts_with("postgres") {
+            let mut duplicate = app.profiles[0].clone();
+            duplicate.id = uuid::Uuid::new_v4();
+            app.profiles.push(duplicate);
+        }
+        let label = app
+            .active_console()
+            .execution_target
+            .as_ref()
+            .unwrap()
+            .connection_label(&app.profiles);
+        app.update(Action::ReplaceEditor(sql.into()));
+        assert!(app.update(Action::RunActiveSql).is_empty());
+        assert_eq!(challenge(&app), Some(label.as_str()));
+        let screen = confirmation_screen(&app);
+        if url.starts_with("mysql") {
+            assert!(screen.contains("other.orders"), "{screen}");
+        }
+        for offset in [0, 100] {
+            app.update(Action::ScrollExecutionConfirmation { rows: offset });
+            let screen = confirmation_screen(&app);
+            assert!(screen.contains(&format!("Type {label}")), "{screen}");
+            assert!(screen.contains("DELETE missing outer WHERE"), "{screen}");
+            assert!(screen.contains("[ > Cancel ]"), "{screen}");
+        }
+    }
+}
+
+#[test]
+fn driver_and_transaction_restrictions_apply_before_confirmation() {
+    for (url, sql) in [
+        (
+            "mysql://db.example.test/billing",
+            "SAVEPOINT a /*! ; DELETE FROM t */",
+        ),
+        (
+            "postgres://db.example.test/billing",
+            "BEGIN; DELETE FROM orders",
+        ),
+        (
+            "clickhouse://db.example.test/billing",
+            "SELECT 1 FORMAT JSON",
+        ),
+        ("clickhouse://db.example.test/billing", "BEGIN"),
+        (
+            "jdbc:oracle:thin:@localhost:1521/XEPDB1?user=test_user",
+            "SELECT 1 FROM dual; DELETE FROM t",
+        ),
+    ] {
+        let mut app = production_console_for(url, ConfirmationPolicy::Always);
+        if sql.starts_with("SAVEPOINT") {
+            app.active_console_mut().transaction_mode =
+                lazydb::model::transaction::TransactionMode::Manual;
+            app.active_console_mut().transaction_state =
+                lazydb::model::transaction::TransactionState::Active;
+        }
+        app.update(Action::ReplaceEditor(sql.into()));
+        assert!(app.update(Action::RunAllSql).is_empty(), "{sql}");
+        assert!(app.overlay.is_none(), "{sql}");
+        assert!(app.active_console().last_execution.is_none());
+    }
+}
+
+#[test]
+fn ordinary_confirmation_survives_in_development_and_manual_ddl_keeps_the_commit_warning() {
+    let mut app = production_console_for(
+        "mysql://db.example.test/billing",
+        ConfirmationPolicy::RiskyOnly,
+    );
+    app.profiles[0].environment = lazydb::profile::Environment::Staging;
+    app.active_console_mut().transaction_mode = lazydb::model::transaction::TransactionMode::Manual;
+    app.update(Action::ReplaceEditor(
+        "ALTER TABLE orders DROP COLUMN notes".into(),
+    ));
+    app.update(Action::RunActiveSql);
+    assert_eq!(challenge(&app), None);
+    let screen = confirmation_screen(&app);
+    assert!(
+        screen.contains("DROP COLUMN") && screen.contains("implicitly commit"),
+        "{screen}"
+    );
+    app.update(Action::ToggleExecutionConfirmationFocus);
+    assert!(matches!(
+        app.update(Action::ConfirmExecution).as_slice(),
+        [Command::ManualExecute { .. }]
+    ));
+}

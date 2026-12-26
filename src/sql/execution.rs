@@ -8,7 +8,7 @@ use crate::{
         transaction::{TransactionMode, TransactionState},
         workspace::ConnectionIdentity,
     },
-    sql::{ScopeKind, ScopeSource, SqlDialect, SqlRisk, classify_sql},
+    sql::{ScopeKind, ScopeSource, SqlDialect, SqlRisk, StatementRisk, classify_sql},
 };
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -25,6 +25,7 @@ pub struct ExecutionDraft {
     pub dialect: SqlDialect,
     pub statement_count: usize,
     pub risks: Vec<SqlRisk>,
+    pub statements: Vec<StatementRisk>,
     pub transaction_mode: TransactionMode,
     pub transaction_state: TransactionState,
     pub catalog_change_impact: crate::sql::CatalogChangeImpact,
@@ -60,6 +61,7 @@ impl ExecutionDraft {
             dialect,
             statement_count: analysis.statement_count,
             risks: analysis.risks,
+            statements: analysis.statements,
             transaction_mode,
             transaction_state,
             catalog_change_impact,
@@ -71,6 +73,10 @@ impl ExecutionDraft {
             || self.scope == ScopeKind::FullBuffer
             || self.statement_count != 1
             || self.risks.iter().any(|risk| *risk != SqlRisk::ReadOnly)
+    }
+
+    pub fn highest_risk(&self) -> Option<&StatementRisk> {
+        super::highest_risk(&self.statements)
     }
 
     pub fn has_mixed_transaction_control(&self) -> bool {

@@ -69,6 +69,7 @@ fn cockroach_and_postgres_statement_errors_abort_manual_transactions() {
         tab.generation = 2;
         let tab_id = tab.id;
         app.update(lazydb::action::Action::ManualQueryFailed {
+            interruption: None,
             tab_id,
             query_generation: 2,
             transaction_generation: 4,
@@ -82,6 +83,22 @@ fn cockroach_and_postgres_statement_errors_abort_manual_transactions() {
             app.active_console().transaction_state,
             TransactionState::Aborted,
             "{url}"
+        );
+        app.active_console_mut().transaction_state = TransactionState::Active;
+        app.update(lazydb::action::Action::ManualQueryPageFailed {
+            interruption: None,
+            tab_id,
+            query_generation: 2,
+            transaction_generation: 4,
+            connection: lazydb::identity::ConnectionIdentity {
+                profile_id,
+                generation: 1,
+            },
+            message: "count statement failed".into(),
+        });
+        assert_eq!(
+            app.active_console().transaction_state,
+            TransactionState::Aborted
         );
     }
 }

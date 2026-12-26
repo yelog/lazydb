@@ -1030,6 +1030,47 @@ fn cell_editor_value(editor: &crate::model::relation_edit::CellEditorState) -> S
     editor.input.value().unwrap_or_default().to_owned()
 }
 
+fn data_block(
+    app: &App,
+    tab: &crate::model::relation::RelationTab,
+    width: u16,
+    theme: Theme,
+) -> ratatui::widgets::Block<'static> {
+    let block = panel_block(" RELATION DATA ", app.focus == Focus::Results, theme);
+    let Some(profile) = app
+        .profiles
+        .iter()
+        .find(|p| p.id == tab.descriptor.key.profile_id)
+    else {
+        return block;
+    };
+    let target = crate::model::execution_target::ExecutionTarget::from_profile(profile);
+    let database = tab
+        .descriptor
+        .qualified_name
+        .database
+        .as_deref()
+        .unwrap_or(&target.database);
+    let status = match tab.transaction_state {
+        crate::model::transaction::TransactionState::Idle => "IDLE",
+        crate::model::transaction::TransactionState::OutcomeUnknown => "UNKNOWN",
+        crate::model::transaction::TransactionState::Active => "ACTIVE",
+        crate::model::transaction::TransactionState::Aborted => "ABORTED",
+        _ => "PENDING",
+    };
+    let label = format!("TX {status} ");
+    let badge = super::environment_badge(profile, theme);
+    let remaining = width.saturating_sub(17 + label.len() as u16 + badge.content.len() as u16);
+    let detail = format!(
+        "#{} {} / {} ",
+        target.connection_label(&app.profiles),
+        profile.name,
+        database
+    );
+    let detail = super::truncate_to_cell_width(&sanitize_terminal_text(&detail), remaining);
+    block.title_top(Line::from(vec![badge, Span::raw(label), Span::raw(detail)]).right_aligned())
+}
+
 fn render_data(
     frame: &mut Frame<'_>,
     area: Rect,
@@ -1123,7 +1164,7 @@ fn render_data(
             }
         });
         let status = status.or_else(|| limit_notice.as_deref().map(|text| (text, false, false)));
-        let block = panel_block(" RELATION DATA ", app.focus == Focus::Results, theme);
+        let block = data_block(app, tab, area.width, theme);
         let inner = block.inner(area);
         frame.render_widget(block, area);
         let query_height = if native_rest {
@@ -1256,7 +1297,7 @@ fn render_data(
             );
         }
     } else if let Some((message, retry, cancel)) = status {
-        let block = panel_block(" RELATION DATA ", app.focus == Focus::Results, theme);
+        let block = data_block(app, tab, area.width, theme);
         let inner = block.inner(area);
         frame.render_widget(block, area);
         let body = Layout::default()

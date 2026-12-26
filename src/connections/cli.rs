@@ -95,6 +95,7 @@ struct ConnectionSummary {
     default_schema: Option<String>,
     user: Option<String>,
     read_only: bool,
+    environment: crate::profile::Environment,
     credential_storage: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
     ssh: Option<ConnectionSshSummary>,
@@ -820,6 +821,7 @@ fn summarize(profile: &ConnectionProfile, changed: Option<bool>) -> ConnectionSu
         default_schema: profile.default_schema.clone(),
         user: profile.user.clone(),
         read_only: profile.read_only,
+        environment: profile.environment,
         credential_storage,
         ssh: profile.ssh.as_ref().map(|ssh| ConnectionSshSummary {
             host: ssh.host.clone(),
@@ -920,7 +922,16 @@ fn render_connection_line(value: &serde_json::Value) -> String {
             format!(" ssh={host}{port}")
         })
         .unwrap_or_default();
-    format!("{name} ({kind}, {scope}) id={id}{ssh}{changed}")
+    let environment = value
+        .get("environment")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("unknown");
+    let access = match value.get("read_only").and_then(serde_json::Value::as_bool) {
+        Some(true) => "RO",
+        Some(false) => "RW",
+        None => "unknown",
+    };
+    format!("{name} ({kind}, {scope}) id={id}{ssh}{changed} environment={environment} {access}")
 }
 
 pub fn render_error(command: &'static str, error: &ConnectionCliError, json: bool) -> String {

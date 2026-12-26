@@ -678,8 +678,12 @@ pub enum Action {
     RunActiveSql,
     RunAllSql,
     ConfirmExecution,
+    ClickExecute,
     CancelExecution,
     ToggleExecutionConfirmationFocus,
+    FocusExecutionTargetInput,
+    EditExecutionTargetInput(crate::model::text_input::TextInputEdit),
+    PasteExecutionTargetInput(String),
     ConfirmPrincipalMutation,
     CancelPrincipalMutation,
     TogglePrincipalMutationFocus,
@@ -1403,6 +1407,7 @@ pub enum Action {
         message: String,
     },
     QueryCancellationCompleted {
+        resolution: crate::model::workspace::QueryInterruption,
         tab_id: Uuid,
         generation: u64,
         connection: ConnectionIdentity,
@@ -1493,6 +1498,7 @@ pub enum Action {
         pagination: crate::model::pagination::ResultPagination,
     },
     ManualQueryFailed {
+        interruption: Option<crate::model::transaction::ManualInterruption>,
         tab_id: Uuid,
         query_generation: u64,
         transaction_generation: u64,
@@ -1500,6 +1506,7 @@ pub enum Action {
         message: String,
     },
     ManualQueryPageFailed {
+        interruption: Option<crate::model::transaction::ManualInterruption>,
         tab_id: Uuid,
         query_generation: u64,
         transaction_generation: u64,

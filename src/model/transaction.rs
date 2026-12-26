@@ -96,6 +96,12 @@ impl DeferredIntentQueue {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ManualInterruption {
+    RolledBack,
+    OutcomeUnknown,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct CancellationIntent {
     pub console_id: Uuid,
     pub query_generation: u64,

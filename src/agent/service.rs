@@ -252,7 +252,7 @@ impl AgentService {
         };
         super::policy::authorize_query(selected.profile, sql).map_err(|error| AgentError {
             code: AgentErrorCode::PolicyDenied,
-            message: format!("query rejected: {error}"),
+            message: format!("query rejected: {}", error.explain(selected.profile, sql)),
         })?;
         let password = self
             .credential_resolver
@@ -410,7 +410,7 @@ impl AgentService {
         super::policy::authorize_write(selected.profile, policy, sql).map_err(|error| {
             AgentError {
                 code: super::selection::AgentErrorCode::PolicyDenied,
-                message: format!("write rejected: {error}"),
+                message: format!("write rejected: {}", error.explain(selected.profile, sql)),
             }
         })?;
         let password = self

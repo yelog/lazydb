@@ -972,7 +972,9 @@ impl ProfileDraft {
         self.database.set(parsed.database.unwrap_or_default());
         self.schema.set(parsed.default_schema.unwrap_or_default());
         self.ssl_mode = parsed.ssl_mode;
-        self.read_only = parsed.read_only;
+        // A URL without a read-only flag must not silently unlock production.
+        self.read_only =
+            parsed.read_only || (self.environment == Environment::Production && self.read_only);
         self.sqlite_memory = parsed.sqlite_memory;
         self.sqlite_path.set(
             parsed
@@ -2620,6 +2622,28 @@ mod tests {
     use super::*;
 
     #[test]
+    fn production_starts_read_only_and_requires_explicit_write_choice() {
+        let mut state = ProfileManagerState::new(false);
+        state.start_new(DatabaseKind::Postgres);
+        state.selected_field = ProfileField::Environment;
+        state.cycle(-1);
+        let draft = state.draft.as_ref().unwrap();
+        assert_eq!(draft.environment, Environment::Production);
+        assert!(draft.read_only);
+        state.selected_field = ProfileField::ReadOnly;
+        state.toggle();
+        assert!(!state.draft.as_ref().unwrap().read_only);
+        let mut existing =
+            crate::profile::import_connection_url("postgres://localhost/billing", None)
+                .unwrap()
+                .profile;
+        existing.environment = Environment::Production;
+        existing.read_only = false;
+        state.start_edit(&existing, false);
+        assert!(!state.draft.as_ref().unwrap().read_only);
+    }
+
+    #[test]
     fn url_parse_deadline_is_trailing_and_not_due_early() {
         let start = Instant::now();
         let mut draft = ProfileDraft::new(DatabaseKind::Postgres);
@@ -3347,6 +3371,12 @@ impl ProfileManagerState {
                     ],
                     delta,
                 );
+                // Editing an existing production profile leaves its saved choice
+                // untouched. Explicitly switching into production starts read-only.
+                if draft.environment == Environment::Production {
+                    draft.read_only = true;
+                    draft.refresh_url();
+                }
             }
             ProfileField::PasswordStorage => {
                 draft.password_storage =

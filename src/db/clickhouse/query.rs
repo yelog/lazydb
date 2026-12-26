@@ -36,14 +36,7 @@ impl ClickHouseAdapter {
         sql: &str,
         budget: QueryBudget,
     ) -> Result<QueryOutcome, DatabaseError> {
-        let statement = if is_row_returning_query(sql) {
-            append_grid_format(sql)?
-        } else {
-            sql.trim().trim_end_matches(';').trim_end().to_owned()
-        };
-        if statement.is_empty() {
-            return Err(DatabaseError::configuration("SQL query is empty"));
-        }
+        let statement = prepare_statement(sql)?;
         let response = self.query_response(&statement).await?;
         let mut stream = response.bytes_stream();
         let mut accumulator = QueryOutcomeAccumulator::with_budget(budget);
@@ -166,6 +159,17 @@ fn invalid_response(message: &str) -> DatabaseError {
         message: sanitize_terminal_text(message),
         diagnostic: None,
     }
+}
+
+pub(crate) fn prepare_statement(sql: &str) -> Result<String, DatabaseError> {
+    if is_row_returning_query(sql) {
+        return append_grid_format(sql);
+    }
+    let statement = sql.trim().trim_end_matches(';').trim_end();
+    if statement.is_empty() {
+        return Err(DatabaseError::configuration("SQL query is empty"));
+    }
+    Ok(statement.to_owned())
 }
 
 fn append_grid_format(sql: &str) -> Result<String, DatabaseError> {

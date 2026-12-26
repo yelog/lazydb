@@ -198,6 +198,7 @@ pub enum Overlay {
         draft: ExecutionDraft,
         focus: ExecutionConfirmFocus,
         preview_offset: usize,
+        confirmation: Box<ExecutionConfirmation>,
     },
     PrincipalMutationConfirm {
         plan: crate::db::principal::PrincipalMutationPlan,
@@ -346,7 +347,33 @@ pub struct ProfileAccessOption {
 pub enum ExecutionConfirmFocus {
     #[default]
     Cancel,
+    Target,
     Execute,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ExecutionConfirmation {
+    pub context: ExecutionContext,
+    pub input: TextInput,
+}
+
+impl ExecutionConfirmation {
+    pub fn enabled(&self) -> bool {
+        self.context
+            .word
+            .as_deref()
+            .is_none_or(|word| word == self.input.value())
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ExecutionContext {
+    pub kind: DatabaseKind,
+    pub environment: crate::profile::Environment,
+    pub read_only: bool,
+    pub connection_label: String,
+    pub word: Option<String>,
+    pub bound_connection: Option<ConnectionIdentity>,
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -361,7 +388,24 @@ pub enum QueryStatus {
     #[default]
     Idle,
     Running,
+    CancelRequested,
     Cancelled,
+    OutcomeUnknown,
+    Failed,
+}
+
+impl QueryStatus {
+    pub fn is_running(self) -> bool {
+        matches!(self, Self::Running | Self::CancelRequested)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum QueryInterruption {
+    NotSent,
+    Stopped,
+    OutcomeUnknown,
+    Completed,
     Failed,
 }
 

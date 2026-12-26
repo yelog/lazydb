@@ -79,9 +79,18 @@ impl BigQueryAdapter {
             && error.category != ErrorCategory::Cancelled
         {
             let cancellation = self.cancel_job(&guard.job, "waiting failed").await;
-            error.code = Some("job_outcome_unknown".into());
-            error.message.push_str("; ");
-            error.message.push_str(&cancellation.message);
+            // A final jobs.get can settle the original job despite the earlier
+            // polling failure. Keep the same outcome as explicit cancellation.
+            if matches!(
+                cancellation.code.as_deref(),
+                Some("job_completed" | "job_failed" | "job_stopped")
+            ) {
+                *error = cancellation;
+            } else {
+                error.code = Some("job_outcome_unknown".into());
+                error.message.push_str("; ");
+                error.message.push_str(&cancellation.message);
+            }
         }
         guard.armed = false;
         result

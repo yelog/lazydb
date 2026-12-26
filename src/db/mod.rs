@@ -242,8 +242,16 @@ impl DatabaseError {
             };
         }
 
+        // A query stream may fail after dispatch, before the final server
+        // reply. Preserve that distinction even when the caller defaults to Sql.
+        let category = match &error {
+            sqlx::Error::Io(_) | sqlx::Error::Tls(_) | sqlx::Error::Protocol(_) => {
+                ErrorCategory::Network
+            }
+            _ => default_category,
+        };
         Self {
-            category: default_category,
+            category,
             code: None,
             message: sanitize_terminal_text(&error.to_string()),
             diagnostic: None,
@@ -1902,6 +1910,25 @@ impl DatabaseConnection {
 #[cfg(test)]
 mod tests {
     use super::{DatabaseDiagnostic, DatabaseError, DatabaseErrorPosition, ErrorCategory};
+
+    #[test]
+    fn sqlx_stream_transport_failures_keep_their_network_category() {
+        for error in [
+            sqlx::Error::Io(std::io::ErrorKind::ConnectionReset.into()),
+            sqlx::Error::Tls(Box::new(std::io::Error::from(
+                std::io::ErrorKind::UnexpectedEof,
+            ))),
+            sqlx::Error::Protocol("truncated reply".into()),
+        ] {
+            let mapped = DatabaseError::from_sqlx(error, ErrorCategory::Sql);
+            assert_eq!(mapped.category, ErrorCategory::Network);
+            assert_eq!(mapped.history_snapshot().category, ErrorCategory::Network);
+        }
+        assert_eq!(
+            DatabaseError::from_sqlx(sqlx::Error::RowNotFound, ErrorCategory::Sql).category,
+            ErrorCategory::Sql
+        );
+    }
 
     #[test]
     fn output_message_formats_postgres_diagnostics_without_changing_display() {

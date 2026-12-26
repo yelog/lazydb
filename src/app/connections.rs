@@ -245,7 +245,7 @@ impl App {
         else {
             return Vec::new();
         };
-        if tab.query_status == QueryStatus::Running {
+        if tab.query_status.is_running() {
             self.notify_warning("LazyDB", "Cannot change target while a query is running");
             return Vec::new();
         }
@@ -627,7 +627,10 @@ impl App {
                 .find(|tab| tab.id() == tab_id)
                 .and_then(WorkspaceTab::as_console)
                 .is_some_and(|tab| {
-                    tab.query_status != QueryStatus::Cancelled && !tab.has_result_changes()
+                    !matches!(
+                        tab.query_status,
+                        QueryStatus::Cancelled | QueryStatus::OutcomeUnknown
+                    ) && !tab.has_result_changes()
                 })
     }
 

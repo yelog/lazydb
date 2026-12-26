@@ -3438,17 +3438,12 @@ impl TransactionBackend for MsSqlTransactionBackend {
     }
 
     async fn cancel(&mut self) -> Result<(), TransactionError> {
-        // Tiberius exposes no TDS attention/cancel primitive. Closing the dedicated transport
-        // is the only safe way to interrupt a running request; the worker will quarantine this
-        // backend rather than trying to reuse a stream whose response was abandoned.
-        let Some(client) = self.client.take() else {
-            return Err(TransactionError(
-                "SQL Server transaction client is closed".into(),
-            ));
-        };
-        drop(client);
-        self.depth = 0;
-        Ok(())
+        // Tiberius can only close this dedicated transport. Preserve the last
+        // known depth and quarantine the worker: no rollback reply was received.
+        drop(self.client.take());
+        Err(TransactionError(
+            "SQL Server connection closed during cancellation. Rollback outcome unknown".into(),
+        ))
     }
 
     fn depth(&self) -> usize {
@@ -4887,6 +4882,25 @@ mod tests {
             catalog_scope: CatalogScope::for_profile(DatabaseKind::SqlServer, "app", Some("dbo")),
             ssh: None,
         }
+    }
+
+    #[tokio::test]
+    async fn cancellation_without_a_server_reply_cannot_confirm_rollback() {
+        let settings = MsSqlConnectSettings::from_profile(
+            &profile(SslMode::Require),
+            Some(&SecretString::from("secret")),
+        )
+        .unwrap();
+        let mut backend = MsSqlTransactionBackend {
+            client: None,
+            database: settings.database.clone(),
+            settings,
+            depth: 1,
+        };
+        let error = backend.cancel().await.unwrap_err();
+        assert!(error.0.contains("outcome unknown"));
+        assert_eq!(backend.depth(), 1);
+        assert!(backend.rollback().await.is_err());
     }
 
     #[tokio::test]

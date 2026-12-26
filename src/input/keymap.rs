@@ -168,6 +168,27 @@ impl Keymap {
         if matches!(event.kind, KeyEventKind::Release) {
             return None;
         }
+        // A second Ctrl-C while the confirmation is open must not fall
+        // through to the global quit binding or confirm a rollback.
+        if let Some(Overlay::ManualCancelConfirm { focus, .. }) = &app.overlay {
+            self.pending = None;
+            if event.kind != KeyEventKind::Press || !event.modifiers.is_empty() {
+                return None;
+            }
+            return match event.code {
+                KeyCode::Enter
+                    if *focus == crate::model::workspace::ManualCancelFocus::KeepRunning =>
+                {
+                    Some(Action::CancelManualCancellation)
+                }
+                KeyCode::Enter | KeyCode::Char('c') => Some(Action::ConfirmManualCancellation),
+                KeyCode::Esc | KeyCode::Char('k') => Some(Action::CancelManualCancellation),
+                KeyCode::Tab | KeyCode::Left | KeyCode::Right => {
+                    Some(Action::ToggleManualCancellationFocus)
+                }
+                _ => None,
+            };
+        }
         if let Some(Overlay::WorkspaceRecovery(view)) = &app.overlay {
             use crate::model::workspace_recovery::RecoveryAction as Recovery;
             use crate::persistence::workspace::recovery::Finish;
@@ -821,8 +842,18 @@ impl Keymap {
                 _ => None,
             };
         }
-        if matches!(app.overlay, Some(Overlay::ExecutionConfirm { .. })) {
+        if let Some(Overlay::ExecutionConfirm { focus, .. }) = &app.overlay {
             self.pending = None;
+            if event.kind == KeyEventKind::Repeat
+                && matches!(event.code, KeyCode::Enter | KeyCode::Tab | KeyCode::BackTab)
+            {
+                return None;
+            }
+            if *focus == crate::model::workspace::ExecutionConfirmFocus::Target
+                && let Some(edit) = map_single_line_text_input_edit(event)
+            {
+                return Some(Action::EditExecutionTargetInput(edit));
+            }
             return match event.code {
                 KeyCode::Enter => Some(Action::ConfirmExecution),
                 KeyCode::Esc | KeyCode::Char('n') | KeyCode::Char('q') => {
@@ -1002,23 +1033,6 @@ impl Keymap {
                 KeyCode::Backspace => Some(Action::MongoPrincipalConfirmationBackspace),
                 KeyCode::Char(ch) if event.modifiers.is_empty() => {
                     Some(Action::MongoPrincipalConfirmationInsert(ch))
-                }
-                _ => None,
-            };
-        }
-        if matches!(app.overlay, Some(Overlay::ManualCancelConfirm { .. })) {
-            self.pending = None;
-            return match event.code {
-                KeyCode::Enter => match app.overlay {
-                    Some(Overlay::ManualCancelConfirm {
-                        focus: crate::model::workspace::ManualCancelFocus::KeepRunning,
-                        ..
-                    }) => Some(Action::CancelManualCancellation),
-                    _ => Some(Action::ConfirmManualCancellation),
-                },
-                KeyCode::Esc | KeyCode::Char('k') => Some(Action::CancelManualCancellation),
-                KeyCode::Tab | KeyCode::Left | KeyCode::Right => {
-                    Some(Action::ToggleManualCancellationFocus)
                 }
                 _ => None,
             };
@@ -4647,6 +4661,12 @@ pub fn map_paste(value: String, app: &App) -> Vec<Action> {
     }
     if app.omni.is_some() {
         return vec![Action::OmniPaste(value)];
+    }
+    if let Some(Overlay::ExecutionConfirm { focus, .. }) = &app.overlay {
+        return (*focus == crate::model::workspace::ExecutionConfirmFocus::Target)
+            .then_some(Action::PasteExecutionTargetInput(value))
+            .into_iter()
+            .collect();
     }
     if app
         .overlay

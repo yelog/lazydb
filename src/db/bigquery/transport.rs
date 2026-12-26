@@ -273,34 +273,38 @@ impl BigQueryAdapter {
             self.get(&["projects", &job.project, "jobs", &job.id], &params),
         )
         .await;
-        let final_state = match state {
+        let (final_state, code) = match state {
             Ok(Ok(value))
-                if value.pointer("/status/state").and_then(Value::as_str) == Some("DONE") =>
+                if value.pointer("/status/state").and_then(Value::as_str) == Some("DONE")
+                    && job.clone().accept_reference(&value).is_ok() =>
             {
                 if value
                     .pointer("/status/errorResult/reason")
                     .and_then(Value::as_str)
                     == Some("stopped")
                 {
-                    "remote job confirmed stopped"
+                    ("remote job confirmed stopped", "job_stopped")
                 } else if value.pointer("/status/errorResult").is_some() {
-                    "remote job finished with an error"
+                    ("remote job finished with an error", "job_failed")
                 } else {
-                    "remote job completed; results were not collected"
+                    (
+                        "remote job completed; results were not collected",
+                        "job_completed",
+                    )
                 }
             }
-            _ => "remote final state unknown; the job may still run and incur charges",
-        };
-        DatabaseError {
-            category: ErrorCategory::Cancelled,
-            code: Some(
+            _ => (
+                "remote final state unknown; the job may still run and incur charges",
                 if accepted {
                     "cancel_requested"
                 } else {
                     "local_wait_stopped"
-                }
-                .into(),
+                },
             ),
+        };
+        DatabaseError {
+            category: ErrorCategory::Cancelled,
+            code: Some(code.into()),
             message: format!(
                 "BigQuery {cause}; local waiting stopped; {}; {final_state} (project {}, job {}, location {})",
                 if accepted {

@@ -926,8 +926,38 @@ plaintext, `require` enables encryption while trusting the server certificate,
 and `verify-ca`/`verify-full` enable encryption with certificate verification.
 `prefer` is the default and fails closed as verified TLS in the native TDS
 adapter. `verify-full`/`verify-identity` is recommended for remote production
-connections. SQL Server cancellation closes the active session; SQL Server rolls
-back any open transaction on that session.
+connections. SQL Server cancellation closes the active session. If LazyDB
+cannot verify the rollback, it reports an unknown outcome.
+
+## Environment and execution safety
+
+The SQL editor and data views show the bound target, environment
+(`DEV`, `STG`, `PROD`) and access (`RO` or `RW`). Selecting another
+connection in Explorer leaves the running tab's target unchanged. Connection
+summaries in the CLI include the environment and read-only setting.
+
+Switching a profile to Production in the connection form selects read-only.
+Explicitly turn it off to allow writes. Opening a saved profile preserves
+its original choice. Pasting a new URL cannot silently remove read-only
+protection from a production profile. Set the environment explicitly in
+the form. LazyDB does not infer it from the connection name.
+
+A normal single read keeps its usual behavior. Full-buffer execution,
+batches and the configured confirmation policy still apply. The TUI reports
+the highest risk in the batch and identifies the relevant statements.
+Production requires a one-time target check for the following cases.
+
+- An `UPDATE` or `DELETE` has no outer `WHERE` or an obviously true condition
+  such as `1=1`. A filter inside a subquery does not protect the outer write.
+- A destructive schema change can remove data, for example `DROP`,
+  `TRUNCATE` or dropping a column.
+- LazyDB cannot determine the effect of the SQL.
+
+A filter can still match many rows. LazyDB does not issue extra queries
+to predict the affected row count. Manual transactions keep these checks.
+The dialog cannot override read-only restrictions, driver capabilities
+or the independent CLI and MCP write policies. See
+[Execution Confirmation](keybindings.md#execution-confirmation).
 
 ## Read-only
 

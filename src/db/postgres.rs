@@ -6677,7 +6677,7 @@ impl TransactionBackend for PostgresTransactionBackend {
         self.adapter
             .execute_connection(&mut self.connection, sql, QueryBudget::INTERACTIVE)
             .await
-            .map_err(Into::into)
+            .map_err(|error| TransactionError::sqlx_execute(DatabaseKind::Postgres, error))
     }
     async fn relation_mutation(
         &mut self,
@@ -6909,7 +6909,7 @@ impl TransactionBackend for PostgresTransactionBackend {
     async fn commit(&mut self) -> Result<(), TransactionError> {
         <Postgres as sqlx::Database>::TransactionManager::commit(&mut self.connection)
             .await
-            .map_err(|error| TransactionError(error.to_string()))
+            .map_err(|error| TransactionError::sqlx_commit(DatabaseKind::Postgres, error))
     }
     async fn rollback(&mut self) -> Result<(), TransactionError> {
         <Postgres as sqlx::Database>::TransactionManager::rollback(&mut self.connection)

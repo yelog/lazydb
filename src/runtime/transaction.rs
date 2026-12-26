@@ -9,6 +9,16 @@ use crate::db::transaction::{
     TransactionBackend, TransactionError, TransactionRequest, WorkerDisposition,
 };
 
+pub(super) fn connection_lost(error: &TransactionError) -> bool {
+    error.history_snapshot().category == crate::db::ErrorCategory::Network
+}
+
+pub(super) fn failure_message(error: TransactionError) -> String {
+    error
+        .relation_diagnostic()
+        .map_or(error.0, |diagnostic| diagnostic.safe_message())
+}
+
 #[derive(Clone)]
 pub struct ForcedCloseHandle {
     state: Arc<Mutex<ForcedCloseState>>,
@@ -16,6 +26,9 @@ pub struct ForcedCloseHandle {
 
 #[derive(Default)]
 struct ForcedCloseState {
+    // One handle belongs to one worker, which exits after cancellation.
+    // A backend error string is never evidence of a successful rollback.
+    cancelled_and_rolled_back: bool,
     requested: bool,
     completed: bool,
 }
@@ -25,6 +38,13 @@ impl ForcedCloseHandle {
         Self {
             state: Arc::new(Mutex::new(ForcedCloseState::default())),
         }
+    }
+
+    pub(crate) fn cancelled_and_rolled_back(&self) -> bool {
+        self.state
+            .lock()
+            .expect("forced-close mutex poisoned")
+            .cancelled_and_rolled_back
     }
 
     pub fn requested(&self) -> bool {
@@ -175,7 +195,11 @@ where
                     let mut cancel = Some(cancel);
                     let outcome = execute_or_cancel(guard.backend_mut(), &sql, &mut cancel).await;
                     if let Some(result) = outcome {
+                        let lost = result.as_ref().is_err_and(connection_lost);
                         let _ = reply.send(result);
+                        if lost {
+                            return WorkerDisposition::Quarantine;
+                        }
                         if guard.backend_mut().depth() == 0 {
                             guard.disarm();
                             return WorkerDisposition::ImplicitlyEnded;
@@ -211,8 +235,13 @@ where
                         {
                             Ok(count) => Some(count),
                             Err(PageError::Statement(error)) => {
+                                let lost = connection_lost(&error);
                                 let _ = reply.send(Err(error));
-                                return WorkerDisposition::Quarantine;
+                                if lost {
+                                    return WorkerDisposition::Quarantine;
+                                }
+                                // A rejected COUNT still needs its pinned worker for ROLLBACK.
+                                continue;
                             }
                             Err(PageError::Cancelled(disposition)) => {
                                 if disposition == WorkerDisposition::CancelledAndRolledBack {
@@ -234,7 +263,7 @@ where
                             Ok(query) => query.page_sql,
                             Err(error) => {
                                 let _ = reply.send(Err(TransactionError(error.to_string())));
-                                return WorkerDisposition::Quarantine;
+                                continue;
                             }
                         };
                     match page_step(
@@ -262,7 +291,11 @@ where
                             let _ = reply.send(Ok((outcome, pagination)));
                         }
                         Err(PageError::Statement(error)) => {
+                            let lost = connection_lost(&error);
                             let _ = reply.send(Err(error));
+                            if lost {
+                                return WorkerDisposition::Quarantine;
+                            }
                         }
                     }
                 }
@@ -287,7 +320,11 @@ where
                         guard.disarm();
                         return WorkerDisposition::CancelledAndRolledBack;
                     };
+                    let lost = result.as_ref().is_err_and(connection_lost);
                     let _ = reply.send(result);
+                    if lost {
+                        return WorkerDisposition::Quarantine;
+                    }
                 }
                 TransactionRequest::Commit { reply } => {
                     let result = guard.backend_mut().commit().await;
@@ -345,12 +382,19 @@ async fn cancel_and_rollback<B: TransactionBackend>(
     if guard.backend_mut().cancel().await.is_err() {
         return WorkerDisposition::Quarantine;
     }
-    // Some backends cancel by closing the session, leaving no client to roll back.
-    if guard.backend_mut().depth() != 0
-        && (guard.backend_mut().rollback().await.is_err() || guard.backend_mut().depth() != 0)
+    // Closing a session is not an acknowledgement of ROLLBACK.
+    if guard.backend_mut().depth() == 0
+        || guard.backend_mut().rollback().await.is_err()
+        || guard.backend_mut().depth() != 0
     {
         return WorkerDisposition::Quarantine;
     }
+    guard
+        .forced_close
+        .state
+        .lock()
+        .expect("forced-close mutex poisoned")
+        .cancelled_and_rolled_back = true;
     guard.disarm();
     WorkerDisposition::CancelledAndRolledBack
 }
@@ -413,14 +457,14 @@ async fn page_step<B: TransactionBackend, T>(
                     .await
             }
             Err(PageError::Statement(error)) => {
+                let category = error.history_snapshot().category;
+                let certainty = if category == crate::db::ErrorCategory::Network {
+                    Certainty::Unknown
+                } else {
+                    Certainty::Confirmed
+                };
                 recorder
-                    .finish_error(
-                        id,
-                        Status::Failed,
-                        Certainty::Confirmed,
-                        elapsed,
-                        error.history_snapshot().category,
-                    )
+                    .finish_error(id, Status::Failed, certainty, elapsed, category)
                     .await
             }
             Err(PageError::Cancelled(disposition)) => {
@@ -446,6 +490,15 @@ async fn execute_or_cancel<B: TransactionBackend>(
     let Some(cancellation) = cancel.as_mut() else {
         return Some(backend.execute(sql).await);
     };
+    // The user may have cancelled while BEGIN or the previous COUNT ran.
+    match cancellation.try_recv() {
+        Ok(()) => return None,
+        Err(tokio::sync::oneshot::error::TryRecvError::Closed) => {
+            *cancel = None;
+            return Some(backend.execute(sql).await);
+        }
+        Err(tokio::sync::oneshot::error::TryRecvError::Empty) => {}
+    }
     let execute = backend.execute(sql);
     tokio::pin!(execute);
     tokio::select! {
@@ -530,6 +583,7 @@ mod tests {
         log: Arc<Mutex<Vec<String>>>,
         depth: usize,
         begin_fails: bool,
+        execute_error: Option<TransactionError>,
         cancel_fails: bool,
         cancel_closes: bool,
         commit_fails: bool,
@@ -551,6 +605,9 @@ mod tests {
         }
         async fn execute(&mut self, sql: &str) -> Result<QueryOutcome, TransactionError> {
             self.log.lock().unwrap().push(sql.to_owned());
+            if let Some(error) = self.execute_error.take() {
+                return Err(error);
+            }
             if sql.contains("slow") {
                 tokio::time::sleep(Duration::from_secs(60)).await;
             }
@@ -875,11 +932,9 @@ mod tests {
             })
             .unwrap();
         cancel.send(()).unwrap();
-        assert!(result.await.unwrap().is_err());
-        assert_eq!(
-            worker.worker.await.unwrap(),
-            WorkerDisposition::CancelledAndRolledBack
-        );
+        assert!(result.await.is_err());
+        assert_eq!(worker.worker.await.unwrap(), WorkerDisposition::Quarantine);
+        assert!(!worker.forced_close.cancelled_and_rolled_back());
         assert!(!log.lock().unwrap().iter().any(|entry| entry == "rollback"));
     }
 
@@ -1007,10 +1062,19 @@ mod tests {
                 .await
                 .unwrap();
                 cancel.send(()).unwrap();
-                assert_eq!(result.await.unwrap().unwrap_err().0, "cancelled");
+                if cancel_closes {
+                    assert!(result.await.is_err());
+                    assert_eq!(worker.worker.await.unwrap(), WorkerDisposition::Quarantine);
+                } else {
+                    assert_eq!(result.await.unwrap().unwrap_err().0, "cancelled");
+                    assert_eq!(
+                        worker.worker.await.unwrap(),
+                        WorkerDisposition::CancelledAndRolledBack
+                    );
+                }
                 assert_eq!(
-                    worker.worker.await.unwrap(),
-                    WorkerDisposition::CancelledAndRolledBack
+                    worker.forced_close.cancelled_and_rolled_back(),
+                    !cancel_closes
                 );
                 let log = log.lock().unwrap();
                 assert!(log.iter().any(|entry| entry == "cancel"));
@@ -1121,6 +1185,195 @@ mod tests {
             .await
             .unwrap();
         adapter.close().await;
+    }
+
+    #[tokio::test]
+    async fn manual_execution_and_page_history_distinguish_disconnects_from_sql_errors() {
+        use crate::{
+            action::Action,
+            db::{
+                ErrorCategory,
+                transaction::{RelationMutationCategory, RelationMutationDiagnostic},
+            },
+            model::{
+                pagination::{PageRequest, PageSize},
+                sql_history::{
+                    HistoryExecutionStatus, HistoryResultCertainty, HistoryTransactionOutcome,
+                },
+                transaction::ManualInterruption,
+            },
+            persistence::{
+                profiles::ProfileStore,
+                secrets::NativeSecretStore,
+                sql_history::{HistoryPageRequest, HistoryStore},
+            },
+            runtime::{ManualTransactionEntry, Runtime},
+        };
+        use uuid::Uuid;
+
+        let first = PageRequest::first(PageSize::Ten);
+        let last = PageRequest::last(PageSize::Ten, 0);
+        for (page, lost) in [
+            (None, true),
+            (Some(first), true),
+            (Some(last), true),
+            (None, false),
+            (Some(first), false),
+            (Some(last), false),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let store = HistoryStore::open(dir.path().join("history.sqlite3"))
+                .await
+                .unwrap();
+            let recorder = crate::history::HistoryRecorder::default_capacity(store.clone());
+            let (sender, mut events) = mpsc::unbounded_channel();
+            let profile = crate::profile::import_connection_url("postgres://localhost/test", None)
+                .unwrap()
+                .profile;
+            let target = ExecutionTarget::from_profile(&profile);
+            let connection = ConnectionIdentity {
+                profile_id: profile.id,
+                generation: 1,
+            };
+            let mut runtime = Runtime::new(
+                vec![profile],
+                Default::default(),
+                Default::default(),
+                None,
+                ProfileStore::new(dir.path().join("connections.toml")),
+                Arc::new(NativeSecretStore),
+                sender,
+            );
+            runtime.set_history_recorder(recorder.clone());
+            let error = TransactionError::relation(RelationMutationDiagnostic {
+                category: if lost {
+                    RelationMutationCategory::ConnectionUnknown
+                } else {
+                    RelationMutationCategory::Constraint
+                },
+                sqlstate: None,
+                operation: "execute".into(),
+                relation: "test".into(),
+                context: None,
+                message: "statement failed".into(),
+            });
+            let worker = spawn_transaction_worker(Fake {
+                execute_error: Some(error),
+                ..Fake::default()
+            });
+            let tab_id = Uuid::new_v4();
+            let transaction_id = Uuid::new_v4();
+            runtime.manual_transactions.insert(
+                tab_id,
+                ManualTransactionEntry {
+                    connection,
+                    target: target.clone(),
+                    console_id: tab_id,
+                    transaction_id,
+                    transaction_generation: 4,
+                    request_sender: worker.requests,
+                    worker_handle: worker.worker,
+                    cancellation_sender: None,
+                    forced_close_handle: worker.forced_close.clone(),
+                },
+            );
+            if let Some(page) = page {
+                runtime.manual_execute_page(
+                    connection,
+                    target,
+                    tab_id,
+                    tab_id,
+                    2,
+                    4,
+                    "SELECT * FROM items".into(),
+                    crate::sql::SqlDialect::Postgres,
+                    "count".into(),
+                    page,
+                );
+            } else {
+                runtime.manual_execute(
+                    connection,
+                    target,
+                    tab_id,
+                    tab_id,
+                    2,
+                    4,
+                    "UPDATE items SET price = 1".into(),
+                    None,
+                );
+            }
+            let action = tokio::time::timeout(Duration::from_secs(2), events.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            let (interruption, message) = match (page, action) {
+                (
+                    None,
+                    Action::ManualQueryFailed {
+                        interruption,
+                        message,
+                        ..
+                    },
+                )
+                | (
+                    Some(_),
+                    Action::ManualQueryPageFailed {
+                        interruption,
+                        message,
+                        ..
+                    },
+                ) => (interruption, message),
+                (_, action) => panic!("unexpected event: {action:?}"),
+            };
+            assert_eq!(
+                interruption,
+                lost.then_some(ManualInterruption::OutcomeUnknown)
+            );
+            assert_eq!(message, "execute on test: statement failed");
+            assert_eq!(worker.forced_close.requested(), lost);
+            recorder.flush().await.unwrap();
+            let rows = store
+                .page(HistoryPageRequest {
+                    limit: 10,
+                    search: None,
+                    cursor: None,
+                    status: None,
+                    transaction_outcome: None,
+                    database: None,
+                })
+                .await
+                .unwrap()
+                .items;
+            assert_eq!(rows.len(), 1);
+            let row = &rows[0];
+            assert_eq!(row.status, HistoryExecutionStatus::Failed);
+            assert_eq!(row.transaction_id, Some(transaction_id));
+            if lost {
+                assert_eq!(row.error_category, Some(ErrorCategory::Network));
+                assert_eq!(row.certainty, HistoryResultCertainty::Unknown);
+                assert_eq!(row.transaction_outcome, HistoryTransactionOutcome::Unknown);
+            } else {
+                assert_eq!(row.error_category, Some(ErrorCategory::Constraint));
+                assert_eq!(row.certainty, HistoryResultCertainty::Confirmed);
+                assert_eq!(row.transaction_outcome, HistoryTransactionOutcome::Pending);
+                runtime.manual_rollback(connection, tab_id, 3, 4);
+                let completion = tokio::time::timeout(Duration::from_secs(2), events.recv())
+                    .await
+                    .unwrap();
+                assert!(matches!(completion, Some(Action::ManualRolledBack { .. })));
+                recorder.flush().await.unwrap();
+                assert_eq!(
+                    store
+                        .detail(row.execution_id)
+                        .await
+                        .unwrap()
+                        .unwrap()
+                        .transaction_outcome,
+                    HistoryTransactionOutcome::RolledBack
+                );
+            }
+            runtime.shutdown().await;
+        }
     }
 
     #[tokio::test]

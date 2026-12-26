@@ -6915,8 +6915,15 @@ fn execution_confirmation_keeps_production_risk_and_transaction_visible_for_long
         panic!("expected a write confirmation")
     };
     draft.target.database = format!("/tmp/{}/orders.db", "长路径/".repeat(16));
+    app.notifications.push(
+        lazydb::model::notification::NotificationLevel::Warning,
+        "Workspace recovery",
+        "Startup recovery notice",
+        std::time::Instant::now(),
+    );
     for (width, height) in [(160, 45), (100, 28), (80, 24), (56, 16)] {
         let output = render(&app, width, height);
+        assert!(!output.contains("Startup recovery notice"));
         for label in [
             "PRODUCTION",
             "Connection: orbital-lab",
@@ -8016,6 +8023,37 @@ fn quit_panel_remains_readable_at_minimum_terminal_size() {
 }
 
 #[test]
+fn editor_and_table_show_permissions_of_their_bound_target() {
+    use lazydb::profile::Environment;
+    let mut app = fixture();
+    let mut bound = app.profiles[0].clone();
+    bound.id = uuid::Uuid::new_v4();
+    bound.environment = Environment::Production;
+    bound.read_only = true;
+    bound.name = "billing".into();
+    app.active_console_mut().execution_target =
+        Some(lazydb::model::execution_target::ExecutionTarget::from_profile(&bound));
+    let id = bound.id;
+    app.profiles.push(bound);
+    for width in [56, 80, 120] {
+        let output = render(&app, width, 28);
+        assert!(output.contains("[PROD] RO"), "{output}");
+        assert!(output.contains("TX AUTO"), "{output}");
+    }
+    let mut table = lazydb::model::relation::RelationTab::new("orders");
+    table.descriptor.key.profile_id = id;
+    table.transaction_state = lazydb::model::transaction::TransactionState::Active;
+    app.tabs.push(WorkspaceTab::Relation(table));
+    app.active_tab = app.tabs.len() - 1;
+    let output = render(&app, 100, 28);
+    assert!(output.contains("[PROD] RO"), "{output}");
+    app.update(Action::OpenTransactionControl);
+    let output = render(&app, 100, 28);
+    assert!(output.contains("[PROD] RO"), "{output}");
+    assert!(output.contains("billing /"), "{output}");
+}
+
+#[test]
 fn editor_context_keeps_transaction_visible_when_narrow() {
     let mut app = fixture();
     app.active_console_mut().transaction_mode = lazydb::model::transaction::TransactionMode::Manual;
@@ -8037,6 +8075,8 @@ fn sql_editor_border_only_shows_non_idle_query_status() {
     let cases = [
         (QueryStatus::Idle, None),
         (QueryStatus::Running, Some("QUERY RUNNING")),
+        (QueryStatus::CancelRequested, Some("CANCEL REQUESTED")),
+        (QueryStatus::OutcomeUnknown, Some("OUTCOME UNKNOWN")),
         (QueryStatus::Cancelled, Some("QUERY CANCELLED")),
         (QueryStatus::Failed, Some("QUERY ERROR")),
     ];

@@ -323,3 +323,219 @@ fn duckdb_file_and_extension_side_effects_are_unknown() {
         vec![SqlRisk::ReadOnly, SqlRisk::ReadOnly]
     );
 }
+
+#[test]
+fn write_nodes_explain_their_own_conditions_and_keep_source_offsets() {
+    let sql = "SELECT '中文';\n/* WHERE id = 1 */ DELETE FROM public.orders;\nSELECT 2;";
+    let analysis = classify_sql(sql, SqlDialect::Postgres);
+    assert_eq!(analysis.statements.len(), 3);
+    let danger = &analysis.statements[1];
+    assert_eq!(danger.number, 2);
+    assert_eq!(
+        danger.range.get(sql),
+        Some("/* WHERE id = 1 */ DELETE FROM public.orders;")
+    );
+    assert!(danger.high_risk());
+    assert_eq!(
+        danger.main_reason().object.as_deref(),
+        Some("public.orders")
+    );
+    assert!(danger.main_reason().message.contains("missing outer WHERE"));
+    assert!(!analysis.statements[0].high_risk());
+    assert!(!analysis.statements[2].high_risk());
+
+    for source in [
+        "UPDATE t SET x = 'WHERE id = 42'",
+        "UPDATE t SET x = (SELECT id FROM s WHERE id = 1)",
+        "UPDATE t SET x = 0 -- WHERE id = 3",
+        "WITH changed AS (UPDATE t SET x = 1 RETURNING id) SELECT * FROM changed WHERE id = 1",
+        "WITH moved AS (DELETE FROM t RETURNING *) INSERT INTO s SELECT * FROM moved WHERE id = 1",
+    ] {
+        let analysis = classify_sql(source, SqlDialect::Postgres);
+        let detail = &analysis.statements[0];
+        assert_eq!(detail.risk, SqlRisk::Dml, "{source}");
+        assert!(detail.high_risk(), "{source} {detail:?}");
+        assert_eq!(
+            detail.main_reason().object.as_deref(),
+            Some("t"),
+            "{source}"
+        );
+    }
+    let two_writes = classify_sql(
+        "WITH safe AS (UPDATE a SET x = 1 WHERE id = 1 RETURNING *) DELETE FROM b",
+        SqlDialect::Postgres,
+    );
+    let detail = &two_writes.statements[0];
+    assert!(
+        detail
+            .reasons
+            .iter()
+            .any(|reason| reason.level == lazydb::sql::RiskLevel::Review
+                && reason.object.as_deref() == Some("a"))
+    );
+    assert!(
+        detail
+            .reasons
+            .iter()
+            .any(|reason| reason.level == lazydb::sql::RiskLevel::Destructive
+                && reason.object.as_deref() == Some("b"))
+    );
+}
+
+#[test]
+fn literal_tautologies_and_destructive_ddl_require_a_target_check_but_locks_do_not() {
+    for sql in [
+        "DELETE FROM t WHERE TRUE",
+        "UPDATE t SET x = 2 WHERE ((1) = (1))",
+        "UPDATE t SET x = 2 WHERE id = 2 OR TRUE",
+        "DROP TABLE t",
+        "TRUNCATE TABLE t",
+        "ALTER TABLE t ADD COLUMN x int, DROP COLUMN old_value",
+    ] {
+        let analysis = classify_sql(sql, SqlDialect::Postgres);
+        let detail = &analysis.statements[0];
+        assert_ne!(detail.risk, SqlRisk::Unknown, "{sql}");
+        assert!(detail.high_risk(), "{sql} {detail:?}");
+        assert_eq!(detail.main_reason().object.as_deref(), Some("t"), "{sql}");
+    }
+    for sql in [
+        "UPDATE t SET x = 1 WHERE id = id",
+        "DELETE FROM t WHERE id = 1 AND TRUE",
+        "UPDATE t SET x = 2 WHERE name = '1=1'",
+        "ALTER TABLE t ADD COLUMN x int",
+        "SELECT * FROM t FOR UPDATE",
+    ] {
+        let detail = &classify_sql(sql, SqlDialect::Postgres).statements[0];
+        assert!(!detail.high_risk(), "{sql} {detail:?}");
+    }
+    let lock = classify_sql("SELECT * FROM t FOR UPDATE", SqlDialect::Postgres);
+    assert!(lock.statements[0].main_reason().message.contains("locks"));
+    let unknown = classify_sql("NOT A SQL DIALECT", SqlDialect::Postgres);
+    assert_eq!(unknown.risks, [SqlRisk::Unknown]);
+    assert!(unknown.statements[0].high_risk());
+    assert!(
+        unknown.statements[0]
+            .main_reason()
+            .message
+            .contains("unknown")
+    );
+}
+
+#[test]
+fn numeric_predicates_require_target_checks_only_when_they_are_true() {
+    for dialect in [
+        SqlDialect::MySql,
+        SqlDialect::MariaDb,
+        SqlDialect::Sqlite,
+        SqlDialect::DuckDb,
+        SqlDialect::Snowflake,
+    ] {
+        for sql in [
+            "DELETE FROM t WHERE 1",
+            "DELETE FROM t WHERE (-2)",
+            "UPDATE t SET x = 2 WHERE id = 5 OR (1.0)",
+        ] {
+            let detail = &classify_sql(sql, dialect).statements[0];
+            assert_eq!(detail.risk, SqlRisk::Dml, "{dialect:?} {sql}");
+            assert!(
+                detail.high_risk() && detail.may_affect_all_rows,
+                "{detail:?}"
+            );
+        }
+        for predicate in ["0", "id = 5 AND 1", "name = '1'"] {
+            let sql = format!("DELETE FROM t WHERE {predicate}");
+            assert!(
+                !classify_sql(&sql, dialect).statements[0].high_risk(),
+                "{sql}"
+            );
+        }
+    }
+    let postgres = classify_sql("DELETE FROM t WHERE 1", SqlDialect::Postgres);
+    assert!(!postgres.statements[0].high_risk());
+}
+
+#[test]
+fn replacing_a_table_reports_the_destructive_target() {
+    let dialect = SqlDialect::DuckDb;
+    let replaced = classify_sql("CREATE OR REPLACE TABLE main.users AS SELECT 1", dialect);
+    let detail = &replaced.statements[0];
+    assert_eq!(detail.risk, SqlRisk::Ddl);
+    assert_eq!(
+        detail.main_reason().level,
+        lazydb::sql::RiskLevel::Destructive
+    );
+    assert_eq!(detail.main_reason().object.as_deref(), Some("main.users"));
+    let created = classify_sql("CREATE TABLE main.users AS SELECT 1", dialect);
+    assert!(!created.statements[0].high_risk());
+}
+
+#[test]
+fn dialect_specific_join_limit_and_database_names_stay_visible() {
+    for sql in ["DROP INDEX i ON other.t", "DROP TRIGGER other.t"] {
+        let drop = classify_sql(sql, SqlDialect::MySql);
+        let detail = &drop.statements[0];
+        assert!(detail.high_risk());
+        assert_eq!(detail.main_reason().object.as_deref(), Some("other.t"));
+        assert_eq!(detail.databases, ["other"]);
+    }
+    for (sql, restriction) in [
+        (
+            "UPDATE other.t JOIN db.s ON t.id = s.id SET t.x = 2",
+            "JOIN",
+        ),
+        ("DELETE FROM other.t LIMIT 10", "LIMIT"),
+    ] {
+        let detail = &classify_sql(sql, SqlDialect::MySql).statements[0];
+        assert_eq!(detail.risk, SqlRisk::Dml, "{detail:?}");
+        assert!(detail.high_risk());
+        assert!(
+            detail
+                .reasons
+                .iter()
+                .any(|reason| reason.message.contains(restriction))
+        );
+        assert!(detail.databases.iter().any(|database| database == "other"));
+        assert!(detail.objects.iter().any(|name| name == "other.t"));
+    }
+    let sql = "SELECT 1\r\nGO\r\nDELETE FROM [sales].[dbo].[orders]\r\nGO";
+    let detail = &classify_sql(sql, SqlDialect::SqlServer).statements[1];
+    assert_eq!(
+        detail.range.get(sql),
+        Some("DELETE FROM [sales].[dbo].[orders]")
+    );
+    assert_eq!(detail.databases, ["sales"]);
+}
+
+#[test]
+fn executable_mysql_comments_and_ambiguous_modes_are_unknown_but_quoted_markers_are_inert() {
+    for dialect in [SqlDialect::MySql, SqlDialect::MariaDb] {
+        assert_eq!(
+            classify_sql("SELECT 1 /*! FOR UPDATE */", dialect).risks,
+            [SqlRisk::Unknown]
+        );
+        assert_eq!(
+            classify_sql("DELETE FROM t /*!99999 WHERE id = 1 */", dialect).risks,
+            [SqlRisk::Unknown]
+        );
+        assert_eq!(
+            classify_sql("SELECT '/*! FOR UPDATE */'", dialect).risks,
+            [SqlRisk::ReadOnly]
+        );
+        assert_eq!(
+            classify_sql("SELECT 1; /*! DELETE FROM t */", dialect).risks,
+            [SqlRisk::ReadOnly, SqlRisk::Unknown]
+        );
+        assert_eq!(
+            classify_sql(r"SELECT '\'; DELETE FROM t; -- '", dialect).risks,
+            [SqlRisk::Unknown]
+        );
+    }
+    assert_eq!(
+        classify_sql("SELECT 1 /*M! FOR UPDATE */", SqlDialect::MariaDb).risks,
+        [SqlRisk::Unknown]
+    );
+    assert_eq!(
+        classify_sql("SELECT 'unterminated", SqlDialect::Oracle).risks,
+        [SqlRisk::Unknown]
+    );
+}

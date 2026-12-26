@@ -1,4 +1,5 @@
 use super::*;
+use crate::model::workspace::{ExecutionConfirmation, ExecutionContext};
 
 impl App {
     pub(super) fn run_active_sql(&mut self, full_buffer: bool) -> Vec<Command> {
@@ -135,50 +136,7 @@ impl App {
             self.notify_warning("Query", "No active database connection");
             return Vec::new();
         };
-        if native_rest {
-            return self.run_console_sql_on_session(tab_id, target, connection, scope, dialect);
-        }
-        match sql::classify_transaction_sql(&scope.sql, dialect) {
-            sql::TransactionSqlClassification::Control(control) => {
-                return self.dispatch_transaction_sql(tab_id, connection, control, scope.sql);
-            }
-            sql::TransactionSqlClassification::Unsupported(_) => {}
-            sql::TransactionSqlClassification::Data { .. } => {}
-        }
-        let tab = self.active_console();
-        if tab.query_running() {
-            return Vec::new();
-        }
-        let draft = sql::ExecutionDraft::new(
-            tab_id,
-            tab.generation,
-            connection,
-            target,
-            tab.transaction_generation,
-            self.active_editor_revision(),
-            scope.kind,
-            scope.source,
-            scope.sql,
-            dialect,
-            tab.transaction_mode,
-            tab.transaction_state,
-        );
-        if draft.has_mixed_transaction_control() {
-            self.notify_warning(
-                "Query",
-                "Mixed transaction-control and data SQL is rejected",
-            );
-            return Vec::new();
-        }
-        if draft.requires_confirmation(self.confirmation_policy == ConfirmationPolicy::Always) {
-            self.overlay = Some(Overlay::ExecutionConfirm {
-                draft,
-                focus: ExecutionConfirmFocus::Cancel,
-                preview_offset: 0,
-            });
-            return Vec::new();
-        }
-        self.dispatch_draft(draft)
+        self.run_console_sql_on_session(tab_id, target, connection, scope, dialect)
     }
 
     pub(super) fn run_console_sql_on_session(
@@ -192,28 +150,94 @@ impl App {
         if self.guard_result_changes(tab_id) {
             return Vec::new();
         }
-        if self
+        let Some(profile) = self
             .profiles
             .iter()
-            .any(|profile| profile.id == target.profile_id && profile.kind.is_search_rest())
-        {
+            .find(|profile| profile.id == target.profile_id)
+        else {
+            self.notify_warning("Query", "Connection is no longer available");
+            return Vec::new();
+        };
+        if profile.kind.is_search_rest() {
             return self.run_search_rest_request(tab_id, target, connection, scope);
         }
-        if let Some(profile) = self.profiles.iter().find(|profile| {
-            profile.id == target.profile_id && profile.kind == DatabaseKind::BigQuery
-        }) && let Err(error) =
-            crate::db::bigquery::authorize_statement(&scope.sql, profile.read_only)
+        if SqlDialect::try_for_database_kind(profile.kind) != Some(dialect)
+            || connection.profile_id != profile.id
+        {
+            self.notify_warning("Query", "Execution target or SQL dialect changed");
+            return Vec::new();
+        }
+        if profile.kind == DatabaseKind::BigQuery
+            && let Err(error) =
+                crate::db::bigquery::authorize_statement(&scope.sql, profile.read_only)
         {
             self.notify_warning("BigQuery", error.message);
             return Vec::new();
         }
+        if dialect == SqlDialect::SqlServer
+            && let Err(error) = sql::split_sql_server_batches(&scope.sql)
+        {
+            self.notify_warning("SQL Server", error.to_string());
+            return Vec::new();
+        }
+        if dialect == SqlDialect::ClickHouse
+            && let Err(error) = crate::db::clickhouse::prepare_statement(&scope.sql)
+        {
+            self.notify_warning("ClickHouse", error.message);
+            return Vec::new();
+        }
+        let read_only = profile.read_only;
+        let manual_supported =
+            crate::db::capabilities::DatabaseCapabilities::for_kind(profile.kind)
+                .manual_transactions;
         self.normalize_tidb_console_mode(tab_id);
         match sql::classify_transaction_sql(&scope.sql, dialect) {
             sql::TransactionSqlClassification::Control(control) => {
+                if read_only {
+                    self.notify_warning(
+                        "Transaction",
+                        "This connection is read-only. Transaction control is disabled",
+                    );
+                    return Vec::new();
+                }
+                if !manual_supported {
+                    self.notify_warning(
+                        "Transaction",
+                        "This driver does not support manual transactions",
+                    );
+                    return Vec::new();
+                }
+                // Savepoint controls forward the original text to the driver.
+                // A lexical control prefix alone cannot authorize that text.
+                if matches!(
+                    control,
+                    sql::TransactionControl::Savepoint(_)
+                        | sql::TransactionControl::ReleaseSavepoint(_)
+                        | sql::TransactionControl::RollbackToSavepoint(_)
+                ) && sql::classify_sql(&scope.sql, dialect).risks
+                    != [sql::SqlRisk::TransactionControl]
+                {
+                    self.notify_warning("Transaction", "Cannot verify a single savepoint command");
+                    return Vec::new();
+                }
                 return self.dispatch_transaction_sql(tab_id, connection, control, scope.sql);
             }
-            sql::TransactionSqlClassification::Unsupported(_)
-            | sql::TransactionSqlClassification::Data { .. } => {}
+            sql::TransactionSqlClassification::Unsupported(
+                sql::TransactionSqlError::MixedControlAndData,
+            ) => {
+                self.notify_warning(
+                    "Query",
+                    "Mixed transaction-control and data SQL is rejected",
+                );
+                return Vec::new();
+            }
+            _ => {}
+        }
+        if dialect == SqlDialect::Oracle
+            && let Err(error) = sql::oracle::prepare_oracle_statement(&scope.sql)
+        {
+            self.notify_warning("Oracle", error.to_string());
+            return Vec::new();
         }
         let Some(tab) = self
             .tabs
@@ -224,6 +248,20 @@ impl App {
             return Vec::new();
         };
         if tab.query_running() {
+            return Vec::new();
+        }
+        if tab.transaction_mode == TransactionMode::Manual && !manual_supported {
+            self.notify_warning("Transaction", "This driver requires auto-commit mode");
+            return Vec::new();
+        }
+        if !matches!(
+            tab.transaction_state,
+            TransactionState::Idle | TransactionState::Active
+        ) {
+            self.notify_warning(
+                "Transaction",
+                "Check the current transaction state before running SQL",
+            );
             return Vec::new();
         }
         let draft = sql::ExecutionDraft::new(
@@ -240,20 +278,36 @@ impl App {
             tab.transaction_mode,
             tab.transaction_state,
         );
-        if draft.has_mixed_transaction_control() {
+        if draft.has_transaction_control() {
             self.notify_warning(
                 "Query",
-                "Mixed transaction-control and data SQL is rejected",
+                if draft.has_mixed_transaction_control() {
+                    "Mixed transaction-control and data SQL is rejected"
+                } else {
+                    "Run one supported transaction-control statement at a time"
+                },
+            );
+            return Vec::new();
+        }
+        if read_only
+            && (draft.statement_count == 0
+                || draft
+                    .risks
+                    .iter()
+                    .any(|risk| *risk != sql::SqlRisk::ReadOnly))
+        {
+            let reason = draft.highest_risk().map_or_else(
+                || "Impact unknown".to_owned(),
+                |statement| format!("#{} {}", statement.number, statement.main_reason().message),
+            );
+            self.notify_warning(
+                "Query",
+                format!("This connection is read-only. {reason}. SQL was not sent"),
             );
             return Vec::new();
         }
         if draft.requires_confirmation(self.confirmation_policy == ConfirmationPolicy::Always) {
-            self.overlay = Some(Overlay::ExecutionConfirm {
-                draft,
-                focus: ExecutionConfirmFocus::Cancel,
-                preview_offset: 0,
-            });
-            return Vec::new();
+            return self.review_execution(draft);
         }
         self.dispatch_draft(draft)
     }
@@ -316,6 +370,7 @@ impl App {
             sql: scope.sql,
             dialect: SqlDialect::Generic,
             statement_count: 1,
+            statements: Vec::new(),
             risks: vec![if read_only {
                 sql::SqlRisk::ReadOnly
             } else {
@@ -326,12 +381,7 @@ impl App {
             catalog_change_impact: sql::CatalogChangeImpact::None,
         };
         if !read_only || self.confirmation_policy == ConfirmationPolicy::Always {
-            self.overlay = Some(Overlay::ExecutionConfirm {
-                draft,
-                focus: ExecutionConfirmFocus::Cancel,
-                preview_offset: 0,
-            });
-            return Vec::new();
+            return self.review_execution(draft);
         }
         self.dispatch_draft(draft)
     }
@@ -344,17 +394,16 @@ impl App {
         sql: String,
     ) -> Vec<Command> {
         use sql::TransactionControl;
-        if self.profiles.iter().any(|profile| {
-            profile.id == connection.profile_id && profile.kind == DatabaseKind::TiDb
-        }) {
-            self.normalize_tidb_console_mode(tab_id);
+        let Some(tab) = self
+            .active_console_opt()
+            .filter(|tab| tab.id == tab_id && !tab.query_running())
+        else {
             self.notify_warning(
                 "Transaction",
-                "TiDB manual transactions are not implemented",
+                "Return to the original idle console to run transaction control",
             );
             return Vec::new();
-        }
-        let tab = self.active_console();
+        };
         let console_id = tab.id;
         let Some(target) = tab.execution_target.clone() else {
             self.notify_warning("Query", "Select an execution target before running SQL");
@@ -468,8 +517,126 @@ impl App {
         }]
     }
 
+    fn execution_context(&self, draft: &sql::ExecutionDraft) -> Option<ExecutionContext> {
+        let profile = self
+            .profiles
+            .iter()
+            .find(|profile| profile.id == draft.target.profile_id)?;
+        let tab = self
+            .tabs
+            .iter()
+            .find(|tab| tab.id() == draft.console_id)?
+            .as_console()?;
+        let connection_label = draft.target.connection_label(&self.profiles);
+        let word = if profile.environment == crate::profile::Environment::Production
+            && !profile.kind.is_search_rest()
+            && draft
+                .highest_risk()
+                .is_none_or(sql::StatementRisk::high_risk)
+        {
+            let database = &draft.target.database;
+            let duplicate = |target: &ExecutionTarget| {
+                target.profile_id != profile.id && target.database.eq_ignore_ascii_case(database)
+            };
+            let ambiguous = self
+                .profiles
+                .iter()
+                .any(|other| duplicate(&ExecutionTarget::from_profile(other)))
+                || self
+                    .sessions
+                    .iter()
+                    .any(|session| duplicate(&session.target))
+                || self.recent_targets.iter().any(duplicate)
+                || self
+                    .tabs
+                    .iter()
+                    .filter_map(WorkspaceTab::as_console)
+                    .filter_map(|tab| tab.execution_target.as_ref())
+                    .any(duplicate);
+            let cross_database = draft
+                .statements
+                .iter()
+                .flat_map(|statement| &statement.databases)
+                .any(|name| name != database);
+            let short = !database.is_empty()
+                && unicode_width::UnicodeWidthStr::width(database.as_str()) <= 16
+                && database
+                    .chars()
+                    .all(|ch| ch.is_alphanumeric() || matches!(ch, '_' | '-' | '.'));
+            Some(if ambiguous || cross_database || !short {
+                connection_label.clone()
+            } else {
+                database.clone()
+            })
+        } else {
+            None
+        };
+        Some(ExecutionContext {
+            kind: profile.kind,
+            environment: profile.environment,
+            read_only: profile.read_only,
+            connection_label,
+            word,
+            bound_connection: tab.execution_connection,
+        })
+    }
+
+    fn review_execution(&mut self, draft: sql::ExecutionDraft) -> Vec<Command> {
+        let Some(context) = self.execution_context(&draft) else {
+            self.notify_warning("Query", "Connection or console is no longer available");
+            return Vec::new();
+        };
+        self.overlay = Some(Overlay::ExecutionConfirm {
+            draft,
+            focus: ExecutionConfirmFocus::Cancel,
+            preview_offset: 0,
+            confirmation: Box::new(ExecutionConfirmation {
+                context,
+                input: Default::default(),
+            }),
+        });
+        Vec::new()
+    }
+
+    fn scope_matches(&self, draft: &sql::ExecutionDraft) -> bool {
+        if draft.scope == sql::ScopeKind::FullBuffer {
+            return draft.source
+                == ScopeSource::Contiguous(sql::TextRange::new(0, draft.sql.len()))
+                && self
+                    .editor_text(draft.console_id)
+                    .is_ok_and(|text| text == draft.sql);
+        }
+        self.editor
+            .current_scope(draft.console_id, draft.dialect)
+            .ok()
+            .flatten()
+            .is_some_and(|current| {
+                current.kind == draft.scope
+                    && current.source == draft.source
+                    && current.sql == draft.sql
+            })
+    }
+
     pub(super) fn confirm_execution(&mut self) -> Vec<Command> {
-        let Some(Overlay::ExecutionConfirm { draft, focus, .. }) = self.overlay.take() else {
+        let Some(Overlay::ExecutionConfirm {
+            focus,
+            confirmation,
+            ..
+        }) = &self.overlay
+        else {
+            return Vec::new();
+        };
+        if *focus != ExecutionConfirmFocus::Cancel && !confirmation.enabled() {
+            self.notify_warning("Query", "Enter the exact target shown to execute once");
+            return Vec::new();
+        }
+        let Some(Overlay::ExecutionConfirm {
+            draft,
+            focus,
+            confirmation,
+            ..
+        }) = self.overlay.take()
+        else {
             return Vec::new();
         };
         if focus == ExecutionConfirmFocus::Cancel {
@@ -481,28 +648,18 @@ impl App {
             );
             return Vec::new();
         }
-        if let Err(message) = self.validate_draft(&draft) {
+        if self
+            .active_console_opt()
+            .is_none_or(|tab| tab.id != draft.console_id)
+            || self.execution_context(&draft).as_ref() != Some(&confirmation.context)
+            || !self.scope_matches(&draft)
+        {
+            let message = "Execution draft is stale. Target, permissions or SQL selection changed. SQL was not sent";
             self.append_console_output(
                 draft.console_id,
-                OutputEntry::plain(OutputKind::Error, format!("Execution rejected: {message}")),
+                OutputEntry::plain(OutputKind::Error, message),
             );
-            self.notify_error("Query", &message);
-            self.retain_execution(draft, ExecutionResult::Cancelled);
-            return Vec::new();
-        }
-        if draft.has_transaction_control() {
-            self.append_console_output(
-                draft.console_id,
-                OutputEntry::plain(
-                    OutputKind::Error,
-                    "Execution rejected: transaction-control SQL is unavailable",
-                ),
-            );
-            self.notify_warning(
-                "Query",
-                "Transaction-control execution is unavailable until Task 16",
-            );
-            self.retain_execution(draft, ExecutionResult::Cancelled);
+            self.notify_error("Query", message);
             return Vec::new();
         }
         self.dispatch_draft(draft)
@@ -547,16 +704,30 @@ impl App {
         if self.active_editor_revision_for(draft.console_id) != draft.document_revision {
             return Err("Execution draft is stale: document changed".to_owned());
         }
-        let connection_matches = self.connection.active_identity() == Some(draft.connection)
-            || self.sessions.get(&draft.target).is_some_and(|session| {
+        let session_matches = self.sessions.get(&draft.target).map_or_else(
+            || self.connection.active_identity() == Some(draft.connection),
+            |session| {
                 session.identity == draft.connection
                     && session.status == crate::model::session::SessionStatus::Connected
-            });
-        if !connection_matches {
+            },
+        );
+        if !session_matches
+            || self.sessions.is_retired(draft.connection)
+            || self.sessions.iter().any(|session| {
+                session.target == draft.target
+                    && session.status == crate::model::session::SessionStatus::Connecting
+            })
+            || (self.connection.target.as_ref() == Some(&draft.target)
+                && self.connection.active_identity() != Some(draft.connection))
+        {
             return Err("Execution draft is stale: connection changed".to_owned());
         }
         if self.connection.active_identity() == Some(draft.connection)
-            && self.connection.target.as_ref() != Some(&draft.target)
+            && (self.connection.target.as_ref() != Some(&draft.target)
+                || matches!(
+                    self.connection.status,
+                    ConnectionStatus::Disconnected | ConnectionStatus::Failed
+                ))
         {
             return Err("Execution draft is stale: active target changed".to_owned());
         }
@@ -597,6 +768,13 @@ impl App {
             return Vec::new();
         }
         if let Err(message) = self.validate_draft(&draft) {
+            self.append_console_output(
+                draft.console_id,
+                OutputEntry::plain(
+                    OutputKind::Error,
+                    format!("Execution rejected: {message}. SQL was not sent"),
+                ),
+            );
             self.notify_error("Query", &message);
             return Vec::new();
         }
@@ -724,7 +902,7 @@ impl App {
         let Some(WorkspaceTab::Sql(tab)) = self.tabs.get(self.active_tab) else {
             return Vec::new();
         };
-        if tab.query_status == QueryStatus::Running || tab.has_multiple_results() {
+        if tab.query_status.is_running() || tab.has_multiple_results() {
             return Vec::new();
         }
         if let Some(derived) = tab.derived.as_ref() {
@@ -828,7 +1006,7 @@ impl App {
                 page,
             }];
         }
-        if last.result != ExecutionResult::Succeeded || tab.query_status == QueryStatus::Running {
+        if last.result != ExecutionResult::Succeeded || tab.query_status.is_running() {
             return Vec::new();
         }
         let page = match action {
@@ -927,6 +1105,18 @@ impl App {
         else {
             return;
         };
+        if tab.query_status == QueryStatus::CancelRequested
+            && outcome.stats.response_error.is_none()
+        {
+            append_console_output_to_editor(
+                &mut self.editor,
+                tab,
+                OutputEntry::plain(
+                    OutputKind::Info,
+                    "Query completed before cancellation was confirmed",
+                ),
+            );
+        }
         let rows = outcome.stats.row_count;
         let total_ms = outcome.stats.total().as_millis();
         let response_failed = outcome.stats.response_error.is_some();
@@ -1010,11 +1200,89 @@ impl App {
         self.reset_result_edit(tab_id);
     }
 
+    pub(super) fn finish_interruption(
+        &mut self,
+        tab_id: Uuid,
+        generation: u64,
+        connection: ConnectionIdentity,
+        resolution: crate::model::workspace::QueryInterruption,
+        message: String,
+    ) -> Vec<Command> {
+        use crate::model::workspace::QueryInterruption;
+        if !self.console_query_matches(tab_id, generation, connection) {
+            return Vec::new();
+        }
+        let tab = self
+            .tabs
+            .iter_mut()
+            .find(|t| t.id() == tab_id)
+            .and_then(WorkspaceTab::as_console_mut)
+            .unwrap();
+        if !tab.query_status.is_running() {
+            return Vec::new();
+        }
+        let (status, result, label) = match resolution {
+            QueryInterruption::NotSent => (
+                QueryStatus::Cancelled,
+                ExecutionResult::Cancelled,
+                "Cancelled before dispatch",
+            ),
+            QueryInterruption::Stopped => (
+                QueryStatus::Cancelled,
+                ExecutionResult::Cancelled,
+                "Server confirmed query stopped",
+            ),
+            QueryInterruption::Completed => (
+                QueryStatus::Idle,
+                ExecutionResult::Succeeded,
+                "Query completed; results were not collected",
+            ),
+            QueryInterruption::Failed => {
+                (QueryStatus::Failed, ExecutionResult::Failed, "Query failed")
+            }
+            QueryInterruption::OutcomeUnknown => (
+                QueryStatus::OutcomeUnknown,
+                ExecutionResult::OutcomeUnknown,
+                "Outcome unknown. Verify before retrying",
+            ),
+        };
+        tab.query_status = status;
+        tab.query.capability = unavailable_sql_filter_after_unsuccessful_execution();
+        let mut impact = None;
+        if let Some(last) = tab.last_execution.as_mut()
+            && last.draft.query_generation + 1 == generation
+        {
+            last.result = result;
+            if resolution == QueryInterruption::Completed {
+                impact = Some(last.draft.catalog_change_impact.clone());
+                tab.outcome = None;
+            }
+        }
+        let summary = format!(
+            "{label}. {}",
+            crate::security::sanitize_terminal_text(&message)
+        );
+        let kind = match status {
+            QueryStatus::Idle => OutputKind::Success,
+            QueryStatus::Cancelled => OutputKind::Cancelled,
+            _ => OutputKind::Error,
+        };
+        self.append_console_output(tab_id, OutputEntry::plain(kind, &summary));
+        self.notify_warning("Query", summary);
+        if let Some(impact) = impact {
+            return self.reconcile_catalog_change(tab_id, impact);
+        }
+        Vec::new()
+    }
+
     pub(super) fn cancel_active_query(&mut self) -> Vec<Command> {
         let Some(tab) = self.active_console_opt() else {
             return Vec::new();
         };
         let tab_id = tab.id;
+        if tab.query_status == QueryStatus::CancelRequested {
+            return Vec::new();
+        }
         if tab.query_status != QueryStatus::Running {
             let Some(derived) = tab.derived.as_ref().filter(|query| query.running) else {
                 return Vec::new();
@@ -1035,9 +1303,14 @@ impl App {
             );
             return vec![Command::CancelQuery { tab_id, generation }];
         }
-        let active_connection = self.connection.active_identity();
+        let active_connection = tab
+            .execution_connection
+            .or_else(|| self.connection.active_identity());
         if tab.transaction_mode == TransactionMode::Manual
-            && tab.transaction_state == TransactionState::Active
+            && matches!(
+                tab.transaction_state,
+                TransactionState::Starting | TransactionState::Active
+            )
         {
             let intent = transaction::CancellationIntent {
                 console_id: tab.id,
@@ -1056,11 +1329,8 @@ impl App {
         }
         let tab = self.active_console_mut();
         let generation = tab.generation;
-        tab.query_status = QueryStatus::Cancelled;
+        tab.query_status = QueryStatus::CancelRequested;
         tab.query.capability = unavailable_sql_filter_after_unsuccessful_execution();
-        if let Some(last) = tab.last_execution.as_mut() {
-            last.result = ExecutionResult::Cancelled;
-        }
         self.append_console_output(
             tab_id,
             OutputEntry::plain(OutputKind::Cancelled, "Query cancellation requested"),

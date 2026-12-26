@@ -34,7 +34,7 @@ impl App {
                     .as_ref()
                     .is_some_and(|target| target.profile_id == profile_id)
                     || tab.execution_connection.is_some_and(|identity| profile_identities.contains(&identity)))
-                    && tab.query_status == QueryStatus::Running
+                    && tab.query_status.is_running()
             }) || matches!(tab, WorkspaceTab::Relation(relation) if relation.descriptor.key.profile_id == profile_id
                 && (matches!(relation.data, RelationLoad::Loading { .. })
                     || matches!(relation.ddl, RelationLoad::Loading { .. })))
@@ -80,7 +80,7 @@ impl App {
     pub(super) fn profile_has_running_work(&self, profile_id: Uuid) -> bool {
         self.tabs.iter().any(|tab| {
             tab.as_console().is_some_and(|console| {
-                console.query_status == QueryStatus::Running
+                console.query_status.is_running()
                     && console
                         .execution_target
                         .as_ref()
@@ -101,7 +101,7 @@ impl App {
                 (true, ""),
             ];
         };
-        if tab.query_status == QueryStatus::Running {
+        if tab.query_status.is_running() {
             return [
                 (false, " (query running)"),
                 (false, " (query running)"),
@@ -163,7 +163,7 @@ impl App {
         }
         if self.tabs.iter().any(|tab| {
             tab.as_console()
-                .is_some_and(|tab| tab.query_status == QueryStatus::Running)
+                .is_some_and(|tab| tab.query_status.is_running())
                 || matches!(tab, WorkspaceTab::Relation(relation) if matches!(
                     relation.data,
                     RelationLoad::Loading { .. }
@@ -288,7 +288,7 @@ impl App {
             self.notify_warning("Transaction", "No active manual transaction");
             return Vec::new();
         }
-        if tab.query_status == QueryStatus::Running {
+        if tab.query_status.is_running() {
             self.notify_warning(
                 "Transaction",
                 "Wait for the query to finish or cancel it before resolving",
@@ -769,7 +769,7 @@ impl App {
             }
             return Vec::new();
         }
-        if tab.query_status == QueryStatus::Running {
+        if tab.query_status.is_running() {
             self.overlay = Some(Overlay::TransactionExitConfirm {
                 prompt,
                 choice: TransactionExitChoice::Rollback,
@@ -1348,6 +1348,72 @@ impl App {
                 transaction_generation,
             }]
         }
+    }
+
+    // The worker only acknowledges cancellation after cancel_and_rollback
+    // succeeds. A lost reply must not be treated as a rollback.
+    pub(super) fn finish_manual_interruption(
+        &mut self,
+        tab_id: Uuid,
+        interruption: transaction::ManualInterruption,
+    ) -> Option<Vec<Command>> {
+        let tab = self
+            .tabs
+            .iter_mut()
+            .find(|tab| tab.id() == tab_id)?
+            .as_console_mut()?;
+        let (final_event, status, result, text) = match interruption {
+            transaction::ManualInterruption::RolledBack => (
+                TransactionEvent::RolledBack,
+                QueryStatus::Cancelled,
+                ExecutionResult::Cancelled,
+                "Query cancelled. Transaction rolled back",
+            ),
+            transaction::ManualInterruption::OutcomeUnknown => (
+                TransactionEvent::OutcomeUnknown,
+                QueryStatus::OutcomeUnknown,
+                ExecutionResult::OutcomeUnknown,
+                "Transaction outcome unknown. Verify before retrying",
+            ),
+        };
+        let rolling_back =
+            transaction::transition(tab_snapshot(tab), TransactionEvent::Rollback).ok()?;
+        let next = transaction::transition(rolling_back, final_event).ok()?;
+        apply_transaction_snapshot(tab, next);
+        tab.query_status = status;
+        if let Some(last) = tab.last_execution.as_mut() {
+            last.result = result;
+        }
+        let impact = std::mem::replace(
+            &mut tab.pending_catalog_change_impact,
+            sql::CatalogChangeImpact::None,
+        );
+        self.append_console_output(
+            tab_id,
+            OutputEntry::plain(
+                if status == QueryStatus::Cancelled {
+                    OutputKind::Cancelled
+                } else {
+                    OutputKind::Error
+                },
+                text,
+            ),
+        );
+        Some(if status == QueryStatus::OutcomeUnknown {
+            self.reconcile_catalog_change(tab_id, impact)
+        } else {
+            Vec::new()
+        })
+    }
+
+    pub(super) fn aborts_on_statement_error(&self, connection: ConnectionIdentity) -> bool {
+        self.profiles.iter().any(|profile| {
+            profile.id == connection.profile_id
+                && matches!(
+                    profile.kind,
+                    DatabaseKind::Postgres | DatabaseKind::CockroachDb
+                )
+        })
     }
 
     pub(super) fn manual_matches(

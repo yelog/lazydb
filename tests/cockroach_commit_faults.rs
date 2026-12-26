@@ -683,9 +683,15 @@ async fn runtime_manual_page_cancellation_rolls_back_writes_during_count_and_sel
             query_generation: 2,
             transaction_generation: 1,
         });
-        assert!(
-            matches!(session.manual_event().await, Action::ManualQueryPageFailed { message, .. } if message == "cancelled")
-        );
+        // The CockroachDB driver detaches the socket. The client cannot
+        // confirm a rollback even though our separate observer can check it.
+        assert!(matches!(
+            session.manual_event().await,
+            Action::ManualQueryPageFailed {
+                interruption: Some(lazydb::model::transaction::ManualInterruption::OutcomeUnknown),
+                ..
+            }
+        ));
         bounded(session.runtime.shutdown()).await;
         assert!(
             fixture.rows().await.is_empty(),

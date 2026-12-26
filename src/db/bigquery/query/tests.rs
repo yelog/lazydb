@@ -518,9 +518,14 @@ async fn terminal_job_errors_do_not_fetch_rows() {
 
 #[tokio::test]
 async fn polling_failures_cancel_original_job_and_report_remote_final_state() {
-    for status in [403, 503] {
-        let stopped = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let cancelled = stopped.clone();
+    for (status, reason, expected_code) in [
+        (403, Some("stopped"), "job_stopped"),
+        (503, Some("stopped"), "job_stopped"),
+        (403, Some("invalidQuery"), "job_failed"),
+        (403, None, "job_completed"),
+    ] {
+        let cancel_requested = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let cancelled = cancel_requested.clone();
         let server = Server::new(move |request, index| {
             if index == 0 {
                 return Reply::Json(200, job(request, "RUNNING"));
@@ -531,7 +536,9 @@ async fn polling_failures_cancel_original_job_and_report_remote_final_state() {
             }
             if cancelled.load(std::sync::atomic::Ordering::SeqCst) {
                 let mut value = job(request, "DONE");
-                value["status"]["errorResult"] = json!({"reason":"stopped"});
+                if let Some(reason) = reason {
+                    value["status"]["errorResult"] = json!({"reason":reason});
+                }
                 return Reply::Json(200, value);
             }
             Reply::Json(status, json!({"error":{"message":"poll unavailable"}}))
@@ -543,13 +550,17 @@ async fn polling_failures_cancel_original_job_and_report_remote_final_state() {
             .await
             .unwrap_err();
         assert!(
-            stopped.load(std::sync::atomic::Ordering::SeqCst),
+            cancel_requested.load(std::sync::atomic::Ordering::SeqCst),
             "poll failure must cancel a potentially running job: {error:?}"
         );
-        assert!(
-            error.message.contains("remote job confirmed stopped"),
-            "{error:?}"
-        );
+        assert_eq!(error.category, ErrorCategory::Cancelled);
+        assert_eq!(error.code.as_deref(), Some(expected_code));
+        let message = match reason {
+            Some("stopped") => "remote job confirmed stopped",
+            Some(_) => "remote job finished with an error",
+            None => "remote job completed",
+        };
+        assert!(error.message.contains(message), "{error:?}");
         let requests = server.requests();
         assert_identity(&requests);
         let polling_attempts = if status == 503 { 4 } else { 1 };
@@ -628,7 +639,7 @@ async fn native_cancel_sends_zero_content_length_without_changing_gets() {
         location: Some("US".into()),
     };
     let cancellation = server.adapter().cancel_job(&job, "test cancellation").await;
-    assert_eq!(cancellation.code.as_deref(), Some("cancel_requested"));
+    assert_eq!(cancellation.code.as_deref(), Some("job_stopped"));
     assert!(
         cancellation
             .message
@@ -641,6 +652,41 @@ async fn native_cancel_sends_zero_content_length_without_changing_gets() {
             .iter()
             .all(|request| request.reference()["jobId"] == "known-cancel-job")
     );
+}
+
+#[tokio::test]
+async fn cancellation_checks_the_final_job_reference_when_present() {
+    let original = JobIdentity {
+        project: "billing-project".into(),
+        id: "known-cancel-job".into(),
+        location: Some("US".into()),
+    };
+    for mismatch in [Some("projectId"), Some("jobId"), Some("location"), None] {
+        let server = Server::new(move |request, _| {
+            if request.url.path().ends_with("/cancel") {
+                return Reply::Json(200, json!({}));
+            }
+            let mut value = job(request, "DONE");
+            if let Some(field) = mismatch {
+                value["jobReference"][field] = json!("different");
+            } else {
+                value.as_object_mut().unwrap().remove("jobReference");
+            }
+            Reply::Json(200, value)
+        })
+        .await;
+        let result = server
+            .adapter()
+            .cancel_job(&original, "test cancellation")
+            .await;
+        if mismatch.is_some() {
+            assert_eq!(result.code.as_deref(), Some("cancel_requested"));
+            assert!(result.message.contains("remote final state unknown"));
+        } else {
+            assert_eq!(result.code.as_deref(), Some("job_completed"));
+        }
+        assert_eq!(server.requests().len(), 2);
+    }
 }
 
 #[tokio::test]
@@ -755,7 +801,7 @@ async fn deadline_and_explicit_cancellation_cancel_original_remote_job() {
             .await
             .unwrap_err();
         assert_eq!(error.category, ErrorCategory::Cancelled);
-        assert_eq!(error.code.as_deref(), Some("cancel_requested"));
+        assert_eq!(error.code.as_deref(), Some("job_stopped"));
         assert!(error.message.contains("remote job confirmed stopped"));
         assert!(error.message.contains(if explicit {
             "cancelled by caller"
