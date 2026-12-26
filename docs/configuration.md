@@ -65,6 +65,7 @@ Windows continues to use the standard `%APPDATA%\\lazydb\\` directory.
 | `credential.key` | Same directory as `connections.toml` | Same directory as `connections.toml` | Same directory as `connections.toml` | Device-local key for `local_encrypted` credentials |
 | `workspace.toml` | `~/lazydb/workspace.toml` | `~/lazydb/workspace.toml` | `%APPDATA%\\lazydb\\workspace.toml` | Open profiles, consoles, and tabs |
 | `sql/<UUID>.sql` | `~/lazydb/sql/<UUID>.sql` | `~/lazydb/sql/<UUID>.sql` | `%APPDATA%\\lazydb\\sql\\<UUID>.sql` | SQL text for persisted consoles |
+| `favorites/<name>.sql` | `~/lazydb/favorites/` | `~/lazydb/favorites/` | `%APPDATA%\\lazydb\\favorites\\` | Personal SQL favorites |
 | `settings.toml` | `~/lazydb/settings.toml` | `~/lazydb/settings.toml` | `%APPDATA%\\lazydb\\settings.toml` | Application settings |
 | `install.json` | `~/lazydb/install.json` | `~/lazydb/install.json` | `%APPDATA%\\lazydb\\install.json` | Native installer ownership, channel, version, and target |
 
@@ -118,6 +119,34 @@ database profile is currently active.
 If workspace saving fails while quitting, the UI offers retry, discard-and-quit,
 or cancel-quit. Discarding applies to the current unsaved workspace snapshot;
 it does not undo files that were successfully written by an earlier save.
+
+## SQL favorites
+
+Personal favorites live in `favorites/` under the application data directory.
+To share a query, choose **Project** when saving. LazyDB writes a new file in
+`.lazydb/queries/` under the project root (the nearest Git root or the startup
+directory). Review project files before adding them to Git. SQL files contain
+plain text, including any literal values in the saved statement. LazyDB adds
+no connection settings or history metadata. History cleanup, workspace recovery
+and deleting a console leave favorite files alone.
+
+The [Omni SQL Favorites list](omni-bar.md#sql-favorites) includes those two
+locations by default. To include other read-only SQL directories, add the
+following to `settings.toml` and restart LazyDB.
+
+```toml
+[favorites]
+project_dirs = ["queries", "reports/sql"]
+```
+
+The paths apply relative to each project's root. Use plain, relative directory
+names. Absolute paths, parent traversal, hidden folders, linked paths, and
+dependency folders such as `node_modules`, `vendor` and `target` are skipped.
+Discovery visits up to 16 additional directories, eight levels deep, and
+2,000 directory entries in total. It only reads file contents on request.
+Files must be nonempty UTF-8 SQL up to 1 MiB. If a file changes after the
+directory scan, review its new preview before pressing `Enter` again.
+Use `Ctrl-r` to refresh the list after external edits.
 
 ## Command-Line Options
 

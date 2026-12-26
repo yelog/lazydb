@@ -12,6 +12,7 @@ pub mod execution_target;
 pub mod explorer;
 pub mod explorer_actions;
 pub mod explorer_add;
+pub mod favorites;
 pub mod help_panel;
 pub mod keyspace;
 pub mod mongodb_browser;

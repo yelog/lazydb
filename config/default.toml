@@ -24,6 +24,10 @@ record_view = "fields"
 [execution]
 confirmation = "risky"
 
+[favorites]
+# Additional read-only SQL folders relative to the active project root.
+project_dirs = []
+
 [connections]
 # Driver authentication/CA options (including OpenSearch) belong to saved
 # profiles in connections.toml, not to application defaults in this file.

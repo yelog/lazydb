@@ -1798,6 +1798,7 @@ pub enum Action {
         column: usize,
     },
     ToggleResultView,
+    Favorite(crate::model::favorites::FavoriteAction),
     WorkspaceRecovery(crate::model::workspace_recovery::RecoveryAction),
     WorkspaceSaveWarning(String),
     WorkspaceSaveSucceeded {
@@ -1849,6 +1850,7 @@ impl Action {
                 | Self::SqlEditorListInputRedo
                 | Self::SqlEditorListCancel
                 | Self::WorkspaceRecovery(_)
+                | Self::Favorite(_)
                 | Self::ActivateSqlEditor(_)
         )
     }
@@ -2240,6 +2242,7 @@ pub enum Command {
         query_generation: u64,
         transaction_generation: u64,
     },
+    Favorite(Box<crate::persistence::favorites::Job>),
     RecoverWorkspace {
         request: crate::persistence::workspace::recovery::Request,
         snapshot: crate::persistence::workspace::WorkspaceSnapshot,

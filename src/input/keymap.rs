@@ -189,6 +189,27 @@ impl Keymap {
                 _ => None,
             };
         }
+        if let Some(Overlay::SaveFavorite(view)) = &app.overlay {
+            use crate::model::favorites::FavoriteAction as Favorite;
+            self.pending = None;
+            if view.pending.is_some()
+                || event.kind == KeyEventKind::Repeat
+                    && (matches!(event.code, KeyCode::Tab | KeyCode::Enter)
+                        || event.code == KeyCode::Char('f')
+                            && event.modifiers == KeyModifiers::CONTROL)
+            {
+                return None;
+            }
+            return Some(Action::Favorite(match (event.modifiers, event.code) {
+                (KeyModifiers::NONE, KeyCode::Esc)
+                | (KeyModifiers::CONTROL, KeyCode::Char('c')) => Favorite::Back,
+                (KeyModifiers::NONE, KeyCode::Enter) => Favorite::Enter,
+                _ if view.review.is_some() => return None,
+                (KeyModifiers::NONE, KeyCode::Tab) => Favorite::ToggleLocation,
+                (KeyModifiers::CONTROL, KeyCode::Char('f')) => Favorite::ToggleBuffer,
+                _ => Favorite::Edit(map_single_line_text_input_edit(event)?),
+            }));
+        }
         if let Some(Overlay::WorkspaceRecovery(view)) = &app.overlay {
             use crate::model::workspace_recovery::RecoveryAction as Recovery;
             use crate::persistence::workspace::recovery::Finish;
@@ -302,6 +323,13 @@ impl Keymap {
             } else {
                 map_data_operations(event, app)
             };
+        }
+        if app.omni.is_some() {
+            self.pending = None;
+            if event.kind == KeyEventKind::Repeat && self.bindings.matches("omni", event) {
+                return None;
+            }
+            return map_omni(event, app);
         }
         if matches!(
             app.tabs.get(app.active_tab),
@@ -433,13 +461,6 @@ impl Keymap {
                 && app.overlay.is_none()
                 && app.omni.is_none())
             .then_some(Action::SmartTogglePaneMaximized);
-        }
-        if app.omni.is_some() {
-            self.pending = None;
-            if event.kind == KeyEventKind::Repeat && self.bindings.matches("omni", event) {
-                return None;
-            }
-            return map_omni(event, app);
         }
         if matches!(app.overlay, Some(Overlay::Help(_)))
             && event.modifiers == KeyModifiers::NONE
@@ -593,6 +614,14 @@ impl Keymap {
             }
             return match event.code {
                 KeyCode::Esc => Some(Action::DismissOverlay),
+                KeyCode::Char('b')
+                    if event.modifiers == KeyModifiers::CONTROL
+                        && event.kind == KeyEventKind::Press =>
+                {
+                    Some(Action::Favorite(
+                        crate::model::favorites::FavoriteAction::OpenSave,
+                    ))
+                }
                 KeyCode::Char('o') if event.modifiers == KeyModifiers::CONTROL => {
                     Some(Action::SqlHistoryOpenDraft)
                 }
@@ -4629,6 +4658,14 @@ fn configured_command_action(command: &str, app: &App) -> Option<Action> {
 }
 
 pub fn map_paste(value: String, app: &App) -> Vec<Action> {
+    if let Some(Overlay::SaveFavorite(view)) = &app.overlay {
+        return (view.pending.is_none() && view.review.is_none())
+            .then_some(Action::Favorite(
+                crate::model::favorites::FavoriteAction::Paste(value),
+            ))
+            .into_iter()
+            .collect();
+    }
     if let Some(Overlay::WorkspaceRecovery(view)) = &app.overlay {
         return view
             .export
@@ -4865,7 +4902,19 @@ pub fn map_paste(value: String, app: &App) -> Vec<Action> {
 }
 
 fn map_omni(event: KeyEvent, app: &App) -> Option<Action> {
-    app.omni.as_ref()?;
+    let omni = app.omni.as_ref()?;
+    if omni.step == crate::model::omni::OmniStep::Favorites {
+        if (event.code == KeyCode::Tab && omni.favorite_request.is_some())
+            || (event.code == KeyCode::Enter && event.kind == KeyEventKind::Repeat)
+        {
+            return None;
+        }
+        if event.code == KeyCode::Char('r') && event.modifiers == KeyModifiers::CONTROL {
+            return (event.kind == KeyEventKind::Press).then_some(Action::Favorite(
+                crate::model::favorites::FavoriteAction::Refresh,
+            ));
+        }
+    }
     if app.key_bindings.matches("omni", event) {
         return Some(Action::OmniDismiss);
     }
@@ -4877,9 +4926,9 @@ fn map_omni(event: KeyEvent, app: &App) -> Option<Action> {
         (KeyModifiers::NONE, KeyCode::BackTab) => Some(Action::OmniShowActions),
         (KeyModifiers::NONE, KeyCode::Up) => Some(Action::OmniMove(-1)),
         (KeyModifiers::NONE, KeyCode::Down) => Some(Action::OmniMove(1)),
-        (KeyModifiers::NONE, KeyCode::Char(character)) => Some(Action::OmniEdit(
-            crate::model::text_input::TextInputEdit::Insert(character),
-        )),
+        (KeyModifiers::NONE | KeyModifiers::SHIFT, KeyCode::Char(character)) => Some(
+            Action::OmniEdit(crate::model::text_input::TextInputEdit::Insert(character)),
+        ),
         (KeyModifiers::NONE, KeyCode::Backspace) => Some(Action::OmniEdit(
             crate::model::text_input::TextInputEdit::Backspace,
         )),

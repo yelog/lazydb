@@ -75,11 +75,18 @@ pub(super) fn render(
     };
     let area = frame.area();
     let visible = omni.visible_items();
-    let status = omni.status.as_deref().unwrap_or(if visible.is_empty() {
-        "No matching actions or objects"
-    } else {
-        ""
-    });
+    let favorites = omni.step == crate::model::omni::OmniStep::Favorites;
+    let status = omni
+        .visible_status()
+        .unwrap_or(if favorites && visible.is_empty() {
+            "No matching SQL files. Use Save SQL as Favorite to create one."
+        } else if favorites {
+            "Enter opens an unbound copy    Ctrl-r refresh"
+        } else if visible.is_empty() {
+            "No matching actions or objects"
+        } else {
+            ""
+        });
     let Some(layout) = layout(area, !status.is_empty()) else {
         frame.render_widget(Clear, area);
         frame.render_widget(
@@ -96,7 +103,11 @@ pub(super) fn render(
         .border_type(BorderType::Rounded)
         .border_style(Style::new().fg(theme.accent))
         .style(Style::new().fg(theme.text).bg(theme.surface_raised))
-        .title(" OMNI ")
+        .title(if favorites {
+            " SQL FAVORITES • LOCAL "
+        } else {
+            " OMNI "
+        })
         .title_top(
             Line::from(Span::styled(" Tab -> Help ", Style::new().fg(theme.muted)))
                 .alignment(Alignment::Right),
@@ -107,7 +118,7 @@ pub(super) fn render(
     render_text_input(
         frame,
         layout.input,
-        "> ",
+        if favorites { "# " } else { "> " },
         &omni.query,
         Style::new().fg(theme.text).bg(theme.surface_raised),
         state,

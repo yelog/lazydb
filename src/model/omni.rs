@@ -20,6 +20,7 @@ pub enum OmniItemId {
     Tab(Uuid),
     Catalog(CatalogId),
     SuspendedSession(Uuid),
+    Favorite(crate::persistence::favorites::Location, std::path::PathBuf),
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -37,6 +38,10 @@ pub enum OmniItemKind {
 pub enum OmniItemAction {
     Command(CommandId),
     OpenProfile(Uuid),
+    OpenFavorite {
+        entry: crate::persistence::favorites::Entry,
+        preview: Option<String>,
+    },
     CreateUnboundConsole,
     OpenConsole {
         profile_id: Option<Uuid>,
@@ -111,6 +116,7 @@ impl OmniItemKind {
         match id {
             OmniItemId::Command(_) => Self::Command,
             OmniItemId::UnboundConsole => Self::Action,
+            OmniItemId::Favorite(..) => Self::Console,
             OmniItemId::Profile(_) => Self::Connection(crate::profile::DatabaseKind::Sqlite),
             OmniItemId::Console { .. } => Self::Console,
             OmniItemId::Catalog(_) => Self::Catalog(crate::db::catalog::CatalogKind::Table),
@@ -125,6 +131,7 @@ pub enum OmniFilter {
     #[default]
     All,
     Commands,
+    Favorites,
     Profiles,
     Consoles,
     Catalog,
@@ -133,6 +140,7 @@ pub enum OmniFilter {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum OmniStep {
     Root,
+    Favorites,
     ObjectActions(OmniItemId),
     PickConnection,
     PickTarget {
@@ -170,6 +178,7 @@ pub struct OmniState {
     pub scroll: usize,
     pub viewport_rows: usize,
     pub status: Option<String>,
+    pub(crate) favorite_request: Option<Uuid>,
     history: Vec<OmniStepState>,
 }
 
@@ -193,6 +202,7 @@ impl OmniState {
             scroll: 0,
             viewport_rows: 0,
             status: None,
+            favorite_request: None,
             history: Vec::new(),
         }
     }
@@ -222,6 +232,11 @@ impl OmniState {
     pub fn query_changed(&mut self) {
         self.query_generation = self.query_generation.saturating_add(1);
         self.scroll = 0;
+        if self.step == OmniStep::Favorites {
+            self.filter = OmniFilter::Favorites;
+            self.reconcile_selection(false);
+            return;
+        }
         self.status = None;
         let (filter, scope, _) = parse_query(self.query.value());
         self.filter = filter;
@@ -232,6 +247,9 @@ impl OmniState {
     }
 
     pub fn parsed_query(&self) -> String {
+        if self.step == OmniStep::Favorites {
+            return self.query.value().to_owned();
+        }
         parse_query(self.query.value()).2
     }
 
@@ -255,10 +273,11 @@ impl OmniState {
             .iter()
             .filter(|item| self.filter.includes(item))
             .filter(|item| {
-                self.profile_scope.is_none_or(|profile_id| {
-                    item.context.profile_id == Some(profile_id)
-                        || matches!(item.id, OmniItemId::Profile(id) if id == profile_id)
-                })
+                self.filter == OmniFilter::Favorites
+                    || self.profile_scope.is_none_or(|profile_id| {
+                        item.context.profile_id == Some(profile_id)
+                            || matches!(item.id, OmniItemId::Profile(id) if id == profile_id)
+                    })
             })
             .filter_map(|item| {
                 let fields = item
@@ -390,6 +409,17 @@ impl OmniState {
             .find(|item| Some(&item.id) == self.selected.as_ref())
     }
 
+    pub(crate) fn visible_status(&self) -> Option<&str> {
+        if self.step == OmniStep::Favorites && self.status.is_none() {
+            let selected = self.selected.as_ref()?;
+            let item = self.items.iter().find(|item| &item.id == selected)?;
+            if let OmniItemAction::OpenFavorite { preview, .. } = &item.action {
+                return preview.as_deref();
+            }
+        }
+        self.status.as_deref()
+    }
+
     pub fn push_step(&mut self, step: OmniStep) {
         self.history.push(OmniStepState {
             step: self.step.clone(),
@@ -408,6 +438,9 @@ impl OmniState {
         let Some(previous) = self.history.pop() else {
             return false;
         };
+        self.favorite_request = None;
+        self.status = None;
+        self.filter = parse_query(previous.query.value()).0;
         self.step = previous.step;
         self.query = previous.query;
         self.selected = previous.selected;
@@ -421,7 +454,7 @@ impl OmniState {
         let item = self.selected_item()?;
         match &item.action {
             OmniItemAction::Command(id) => crate::commands::intent_for_command(*id, &item.context),
-            OmniItemAction::OpenProfile(_) => None,
+            OmniItemAction::OpenProfile(_) | OmniItemAction::OpenFavorite { .. } => None,
             OmniItemAction::CreateUnboundConsole => None,
             OmniItemAction::OpenConsole {
                 profile_id,
@@ -471,6 +504,7 @@ impl OmniFilter {
         match self {
             Self::All => true,
             Self::Commands => matches!(item.id, OmniItemId::Command(_)),
+            Self::Favorites => matches!(item.id, OmniItemId::Favorite(..)),
             Self::Profiles => matches!(item.id, OmniItemId::Profile(_)),
             Self::Consoles => matches!(item.id, OmniItemId::Console { .. }),
             Self::Catalog => matches!(item.id, OmniItemId::Catalog(_)),
@@ -480,6 +514,9 @@ impl OmniFilter {
 
 fn parse_query(query: &str) -> (OmniFilter, Option<Uuid>, String) {
     let trimmed = query.trim_start();
+    if let Some(rest) = trimmed.strip_prefix('#') {
+        return (OmniFilter::Favorites, None, rest.trim_start().to_owned());
+    }
     if let Some(rest) = trimmed.strip_prefix('>') {
         return (OmniFilter::Commands, None, rest.trim_start().to_owned());
     }

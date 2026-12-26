@@ -162,6 +162,8 @@ pub struct AppConfig {
     pub ui: UiConfig,
     pub execution: ExecutionConfig,
     #[serde(default)]
+    pub favorites: FavoritesConfig,
+    #[serde(default)]
     pub connections: ConnectionsConfig,
     pub dashboard: DashboardConfig,
     #[serde(default)]
@@ -171,6 +173,13 @@ pub struct AppConfig {
     #[serde(default)]
     pub updates: UpdateConfig,
     pub keybindings: KeybindingConfig,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct FavoritesConfig {
+    #[serde(default)]
+    pub project_dirs: Vec<PathBuf>,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq)]

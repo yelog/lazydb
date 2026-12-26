@@ -236,6 +236,11 @@ pub async fn run_tui(cli: Cli) -> Result<RunOutcome> {
         crate::catalog_cache::CatalogCache::open(settings.explorer.catalog_cache, &paths.state_dir);
     runtime.catalog_cache = app.catalog_cache.clone();
     runtime.set_data_operation_project_root(app.project.root.clone());
+    runtime.favorites = Some(crate::persistence::favorites::Library {
+        personal: paths.data_dir.clone(),
+        project: app.project.root.clone(),
+        project_dirs: settings.favorites.project_dirs.clone(),
+    });
     if cli.read_only {
         runtime.set_data_operation_write_policy(crate::agent::policy::WritePolicy::Deny);
     }

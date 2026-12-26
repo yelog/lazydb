@@ -159,6 +159,7 @@ fn has_lazydb_data(path: &Path) -> bool {
         "settings.toml",
         "workspace.toml",
         "sql-history.sqlite3",
+        "favorites",
         "install.json",
         "current",
         "releases",

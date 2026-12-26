@@ -183,6 +183,7 @@ pub enum Overlay {
         title: String,
         body: String,
     },
+    SaveFavorite(Box<crate::model::favorites::SaveFavorite>),
     WorkspaceRecovery(Box<crate::model::workspace_recovery::RecoveryView>),
     WorkspaceSaveFailed {
         revision: u64,

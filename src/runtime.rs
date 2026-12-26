@@ -321,6 +321,7 @@ pub struct Runtime {
     relation_transactions: HashMap<Uuid, ManualTransactionEntry>,
     relation_mutation_blocked: Arc<StdMutex<HashSet<(Uuid, ConnectionIdentity)>>>,
     clipboard: crate::config::ClipboardConfig,
+    favorites: Option<crate::persistence::favorites::Library>,
     history_recorder: Option<crate::history::HistoryRecorder>,
     history_store: Option<crate::persistence::sql_history::HistoryStore>,
     // Only present while startup history is unavailable. F7 retries share an
@@ -453,6 +454,7 @@ impl Runtime {
                 backend: crate::config::ClipboardBackend::System,
                 max_bytes: 1_000_000,
             },
+            favorites: None,
             history_recorder: None,
             history_store: None,
             history_retry: None,
@@ -1407,6 +1409,26 @@ impl Runtime {
                 self.update_startup_task = Some(tokio::spawn(async move {
                     tokio::time::sleep(Duration::from_millis(delay_ms)).await;
                     let _ = sender.send(Action::StartUpdateCheck { automatic: true });
+                }));
+            }
+            Command::Favorite(job) => {
+                use crate::model::favorites::FavoriteAction;
+                let sender = self.event_sender.clone();
+                let library = self.favorites.clone();
+                let id = job.id;
+                self.background_tasks.push(tokio::spawn(async move {
+                    let result = tokio::task::spawn_blocking(move || {
+                        library
+                            .ok_or_else(|| anyhow::anyhow!("SQL favorites are unavailable"))?
+                            .execute(job.request)
+                    })
+                    .await
+                    .map_err(|_| "Could not complete SQL file operation".to_owned())
+                    .and_then(|r| r.map_err(|error| error.to_string()));
+                    let _ = sender.send(Action::Favorite(FavoriteAction::Complete(
+                        id,
+                        Box::new(result),
+                    )));
                 }));
             }
             Command::RecoverWorkspace {

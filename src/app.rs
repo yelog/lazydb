@@ -6,6 +6,7 @@ mod console;
 mod data_ops;
 mod editor_effects;
 mod explorer;
+mod favorites;
 mod leave;
 mod persistence;
 mod query_preview;
@@ -1388,6 +1389,14 @@ impl App {
     }
 
     fn toggle_help_panel(&mut self, persist: bool) -> Vec<Command> {
+        // Mouse toggles also need to leave the active request reachable.
+        if self
+            .omni
+            .as_ref()
+            .is_some_and(|o| o.favorite_request.is_some())
+        {
+            return Vec::new();
+        }
         if let Some(help) = self.overlay.take().and_then(|overlay| match overlay {
             Overlay::Help(help) => Some(help),
             other => {
@@ -1428,7 +1437,12 @@ impl App {
             let mut session = self.help_panel_session.take().unwrap_or_default();
             session.origin_overlay = omni.origin_overlay.clone();
             session.omni = Some(omni);
-            self.overlay = session.help.take().map(Overlay::Help);
+            self.overlay = Some(Overlay::Help(
+                session
+                    .help
+                    .take()
+                    .unwrap_or_else(|| self.build_help_view()),
+            ));
             self.help_panel_session = Some(session);
             self.help_panel_view = crate::config::HelpPanelView::Help;
         }
@@ -3246,6 +3260,10 @@ impl App {
             model::omni::{OmniItem, OmniItemAction, OmniItemId, OmniStep},
         };
 
+        if omni.step == OmniStep::Favorites {
+            self.omni = Some(omni);
+            return;
+        }
         let mut items = Vec::new();
         for session_id in self.suspended_interactions.keys() {
             if let Some(interaction) = self.suspended_interactions.get(session_id) {
@@ -3479,9 +3497,14 @@ impl App {
     }
 
     fn omni_search_command(&self) -> Option<Command> {
-        let omni = self.omni.as_ref()?;
-        if omni.filter == crate::model::omni::OmniFilter::Commands
-            || omni.parsed_query().trim().is_empty()
+        self.omni_search_command_for(self.omni.as_ref()?)
+    }
+
+    fn omni_search_command_for(&self, omni: &crate::model::omni::OmniState) -> Option<Command> {
+        if matches!(
+            omni.filter,
+            crate::model::omni::OmniFilter::Commands | crate::model::omni::OmniFilter::Favorites
+        ) || omni.parsed_query().trim().is_empty()
         {
             return None;
         }
@@ -3632,7 +3655,9 @@ impl App {
 
     fn apply_omni_search_page(&mut self, page: crate::db::catalog::CatalogSearchPage) {
         let Some(omni) = self.omni.as_mut().filter(|omni| {
-            omni.session_id == page.session_id && omni.query_generation == page.generation
+            omni.step != crate::model::omni::OmniStep::Favorites
+                && omni.session_id == page.session_id
+                && omni.query_generation == page.generation
         }) else {
             return;
         };
@@ -3683,6 +3708,30 @@ impl App {
         let Some(mut omni) = self.omni.take() else {
             return Vec::new();
         };
+        if omni.step == crate::model::omni::OmniStep::Favorites {
+            return self.read_favorite(omni);
+        }
+        if omni.step == crate::model::omni::OmniStep::Root
+            && let Some((command, _)) = omni.command_intent()
+            && matches!(
+                command,
+                crate::commands::CommandId::SqlFavorites
+                    | crate::commands::CommandId::SaveSqlFavorite
+            )
+        {
+            // A command selected by an unprefixed Omni search can have a
+            // catalog request in flight, unlike the explicit '>' shortcut.
+            let previous = self.omni_search_command_for(&omni);
+            let mut commands = if command == crate::commands::CommandId::SqlFavorites {
+                self.enter_favorites(omni)
+            } else {
+                self.overlay = omni.origin_overlay.take();
+                self.help_panel_session = None;
+                self.open_save_favorite()
+            };
+            commands.extend(self.replace_omni_search(previous));
+            return commands;
+        }
         if let crate::model::omni::OmniStep::NameConsole { profile_id, target } = &omni.step {
             let bound = profile_id.is_some() || target.is_some();
             let name = omni.query().trim().to_owned();
@@ -3914,6 +3963,15 @@ impl App {
                 self.update(Action::OpenTransactionControl)
             }
             UserIntent::ReturnToPreviousLocation => self.return_to_previous_location(),
+            UserIntent::SaveSqlFavorite => self.open_save_favorite(),
+            UserIntent::SqlFavorites => {
+                if self.omni.is_none() {
+                    self.update(Action::OpenOmni);
+                }
+                self.omni
+                    .take()
+                    .map_or_else(Vec::new, |omni| self.enter_favorites(omni))
+            }
             UserIntent::OpenWorkspaceRecovery => {
                 self.update_recovery(crate::model::workspace_recovery::RecoveryAction::Open)
             }
@@ -5933,6 +5991,7 @@ impl App {
                 }
                 Vec::new()
             }
+            Action::Favorite(action) => self.update_favorite(action),
             Action::WorkspaceRecovery(action) => self.update_recovery(action),
             Action::WorkspaceSaveWarning(message) => {
                 self.notify_warning("Workspace", message);
@@ -7634,17 +7693,15 @@ impl App {
                 let old_search = self.omni_search_command();
                 if let Some(omni) = self.omni.as_mut() {
                     omni.edit(edit);
-                    self.refresh_omni_items();
                 }
-                self.replace_omni_search(old_search)
+                self.finish_omni_input(old_search)
             }
             Action::OmniPaste(value) => {
                 let old_search = self.omni_search_command();
                 if let Some(omni) = self.omni.as_mut() {
                     omni.paste(&value);
-                    self.refresh_omni_items();
                 }
-                self.replace_omni_search(old_search)
+                self.finish_omni_input(old_search)
             }
             Action::OmniMove(delta) => {
                 if let Some(omni) = self.omni.as_mut() {
@@ -14754,7 +14811,9 @@ impl App {
             } => {
                 if owner == crate::action::CatalogSearchOwner::Omni {
                     if let Some(omni) = self.omni.as_mut().filter(|omni| {
-                        omni.session_id == session_id && omni.query_generation == generation
+                        omni.step != crate::model::omni::OmniStep::Favorites
+                            && omni.session_id == session_id
+                            && omni.query_generation == generation
                     }) {
                         omni.status = Some(message);
                     }

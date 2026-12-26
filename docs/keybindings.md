@@ -258,6 +258,11 @@ the current editor intact and never runs the statement. Plain `o` still
 starts a search. MongoDB history exposes only a command summary. MongoDB
 and REST entries cannot open as SQL drafts.
 
+Press `Ctrl-b` on the history list or use `F2` → `>Save SQL as Favorite`
+in a SQL editor. `Tab` switches between personal and project files.
+Review the preview before saving. SQL literals are included in the file.
+Use `F2` → `#` to [search locally and open a disconnected copy](omni-bar.md#sql-favorites).
+
 Each count and page keeps its own duration and outcome. SQL failures
 record an error category when available. Raw driver messages stay out
 of history. If the history database cannot open, the editor and draft

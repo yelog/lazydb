@@ -6,6 +6,7 @@ mod data_ops;
 pub(crate) mod dialog;
 pub(crate) mod dialog_footer;
 pub(crate) mod execution_confirm;
+mod favorites;
 mod footer;
 pub mod icons;
 pub mod layout;
@@ -1560,6 +1561,7 @@ fn render_with_state_at(
             Overlay::NotificationHistory(_)
                 | Overlay::NotificationDetail(_)
                 | Overlay::WorkspaceRecovery(_)
+                | Overlay::SaveFavorite(_)
                 | Overlay::WorkspaceSaveFailed { .. }
                 | Overlay::ExecutionConfirm { .. }
                 | Overlay::ManualCancelConfirm { .. }
@@ -1908,9 +1910,9 @@ fn overlay_key(overlay: &Overlay) -> animation::OverlayKey {
         Overlay::ProfileGroup(_) => animation::OverlayKey::ProfileGroup,
         Overlay::ExplorerAdd(_) => animation::OverlayKey::ExplorerAdd,
         Overlay::Message { .. } => animation::OverlayKey::Message,
-        Overlay::WorkspaceRecovery(_) | Overlay::WorkspaceSaveFailed { .. } => {
-            animation::OverlayKey::WorkspaceSaveFailed
-        }
+        Overlay::SaveFavorite(_)
+        | Overlay::WorkspaceRecovery(_)
+        | Overlay::WorkspaceSaveFailed { .. } => animation::OverlayKey::WorkspaceSaveFailed,
         Overlay::SubstituteConfirm { .. } => animation::OverlayKey::SubstituteConfirm,
         Overlay::ExecutionConfirm { .. } => animation::OverlayKey::ExecutionConfirm,
         Overlay::PrincipalMutationConfirm { .. } => animation::OverlayKey::ExecutionConfirm,
@@ -5338,6 +5340,7 @@ fn render_overlay(
             options,
         } => render_profile_access(frame, area, app, *profile_id, *selected, options, theme),
         Overlay::Message { title, body } => render_message(frame, area, title, body, theme),
+        Overlay::SaveFavorite(view) => favorites::render(frame, area, view, theme, state),
         Overlay::WorkspaceRecovery(view) => {
             workspace_recovery::render(frame, area, app, view, theme)
         }

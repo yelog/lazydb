@@ -74,6 +74,7 @@ pub(crate) fn render(
             ("Enter", "details"),
             ("y", "copy"),
             ("Ctrl-o", "new draft"),
+            ("Ctrl-b", "favorite"),
             ("/", "search"),
             ("Esc", "close"),
             ("PgDn", "more"),
@@ -82,7 +83,7 @@ pub(crate) fn render(
     let footer = actions
         .iter()
         .filter(|(key, _)| {
-            *key != "Ctrl-o"
+            !matches!(*key, "Ctrl-o" | "Ctrl-b")
                 || view
                     .selected_item()
                     .and_then(ExecutionHistory::draft_sql)

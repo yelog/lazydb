@@ -224,7 +224,9 @@ fn shortcut_context_with_overlay(app: &App, include_help: bool) -> ShortcutConte
                 Overlay::ProfileAccess { .. } => ShortcutContext::ProfileAccess,
                 Overlay::ProfileGroup(_) => ShortcutContext::ProfileGroup,
                 Overlay::ExplorerAdd(_) => ShortcutContext::Explorer,
-                Overlay::WorkspaceRecovery(_) | Overlay::Message { .. } => ShortcutContext::Message,
+                Overlay::SaveFavorite(_)
+                | Overlay::WorkspaceRecovery(_)
+                | Overlay::Message { .. } => ShortcutContext::Message,
                 Overlay::WorkspaceSaveFailed { .. } => ShortcutContext::WorkspaceSaveFailure,
                 Overlay::SubstituteConfirm { .. } => ShortcutContext::SubstituteConfirmation,
                 Overlay::ExecutionConfirm { .. } => ShortcutContext::ExecutionConfirmation,
