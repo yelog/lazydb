@@ -58,6 +58,8 @@ lazydb agent schema-search users --project . --connection orders-dev
 lazydb agent query --project . --connection orders-dev --sql 'SELECT * FROM users LIMIT 20'
 lazydb agent describe users --project . --connection orders-dev
 lazydb agent describe public.users --project . --connection orders-dev --ddl
+lazydb agent relationships public.users --project . --connection orders-dev
+lazydb agent relationships public.teams --project . --connection orders-dev --direction incoming --limit 10
 ```
 
 Use `schema-search` to find candidates, then `agent describe` or MCP
@@ -65,9 +67,12 @@ Use `schema-search` to find candidates, then `agent describe` or MCP
 exact catalog spelling of `name`, `schema.name`, or `database.schema.name`.
 For drivers where the database is the schema, use `database.name`. Double
 quote individual names containing dots, as in `public."order.items"`. The
-profile's catalog scope applies. Ambiguous names return up to five qualified
-candidates. If the catalog search reaches its limit and cannot establish a
-unique match, narrow the profile's catalog scope and retry.
+profile's catalog scope applies. Pass the `describe_name` from a relation
+search hit to either inspection command. The display label `qualified_path`
+can omit repeated names. Ambiguous names return up to five qualified
+candidates. PostgreSQL and SQLite look up the exact name independently of
+fuzzy search limits. For other drivers, narrow the profile's catalog scope
+if a truncated search cannot establish a unique match.
 
 Both interfaces return `target`, `object`, `columns`, `constraints`, `indexes`
 and `truncated`. Column types use the driver's native spelling. LazyDB omits
@@ -79,7 +84,46 @@ and indexes reflect the metadata the driver provides. Pass `--ddl` or set
 `include_ddl` to `true` in MCP to also fetch the adapter's DDL. LazyDB reads
 additional metadata pages as needed. A true `truncated` means the response
 size limit prevented returning all metadata. If the DDL alone exceeds the
-budget, retry without DDL.
+budget, retry without DDL. When present, `ddl_provenance` is
+`native_catalog` or `adapter_generated`.
+
+Check `metadata_status` for `columns`, `primary_keys`, `foreign_keys` and
+`indexes`. An empty collection confirms absence within the catalog scope
+only for a `complete` field. `partial` denotes incomplete metadata, including
+a response cut short by the byte limit. `unsupported` means the adapter does
+not supply this category. DuckDB, for example, exposes primary key positions
+on columns but does not return a full constraint entry.
+
+### Direct foreign keys
+
+Use `agent relationships` or enable the read-only MCP tool
+`get_relationships` in the client's allowlist. Both inspect one hop of
+declared foreign keys using catalog metadata. They never sample business rows
+or infer links from similar column names. An example MCP request is
+
+```json
+{"name":"public.orders","connection":"orders-dev","direction":"both","limit":50}
+```
+
+Each entry in `relationships` contains the constraint name, a child table
+(`from`), a parent table (`to`) and ordered `column_pairs`. For example,
+`[["tenant_id","tenant_id"],["customer_id","id"]]` requires both comparisons
+in a join. An unresolved mapping has `column_pairs: null`. Self-references
+appear once. Two constraints between the same tables remain separate.
+
+Choose `outgoing`, `incoming` or `both` (default). PostgreSQL and SQLite
+support both directions. MySQL, MariaDB, TiDB and SQL Server supply outgoing
+keys. Check the per-direction `coverage` before interpreting an empty result.
+Both endpoints must be within the selected profile's catalog scope. The
+request timeout for metadata reads is ten seconds.
+
+The default page contains at most 50 whole keys. Set `--limit` or `limit` to
+1–100. When `truncated` is true, pass `next_cursor` as `--cursor` or `cursor`
+on the same request. Even an empty page can have a continuation because
+SQLite scans at most 128 tables per reverse lookup. A changed target, scope,
+direction or relationship revision invalidates the cursor. Restart the
+lookup without a cursor in that case. A single constraint too large to fit
+the response budget produces an error.
 
 SQL files must be below the explicitly supplied project path:
 
@@ -142,7 +186,7 @@ Create `.codex/config.toml`:
 command = "lazydb"
 args = ["mcp", "serve", "--project", ".", "--write-policy", "deny"]
 required = true
-enabled_tools = ["get_context", "list_connections", "search_schema", "describe_object", "query"]
+enabled_tools = ["get_context", "list_connections", "search_schema", "describe_object", "get_relationships", "query"]
 ```
 
 For a development-only writable session, explicitly use
@@ -171,6 +215,7 @@ Create or merge the project `opencode.json` (OpenCode V2 native format):
     { "action": "lazydb_list_connections", "resource": "*", "effect": "allow" },
     { "action": "lazydb_search_schema", "resource": "*", "effect": "allow" },
     { "action": "lazydb_describe_object", "resource": "*", "effect": "allow" },
+    { "action": "lazydb_get_relationships", "resource": "*", "effect": "allow" },
     { "action": "lazydb_query", "resource": "*", "effect": "allow" },
     { "action": "lazydb_execute_change", "resource": "*", "effect": "ask" },
     { "action": "lazydb_execute_file", "resource": "*", "effect": "ask" }
@@ -252,7 +297,7 @@ Use `.claude/settings.json` for client-side approval:
 ```json
 {
   "permissions": {
-    "allow": ["mcp__lazydb__get_context", "mcp__lazydb__list_connections", "mcp__lazydb__search_schema", "mcp__lazydb__describe_object", "mcp__lazydb__query"],
+    "allow": ["mcp__lazydb__get_context", "mcp__lazydb__list_connections", "mcp__lazydb__search_schema", "mcp__lazydb__describe_object", "mcp__lazydb__get_relationships", "mcp__lazydb__query"],
     "ask": ["mcp__lazydb__execute_change", "mcp__lazydb__execute_file"]
   }
 }

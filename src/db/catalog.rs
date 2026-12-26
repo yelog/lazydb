@@ -268,6 +268,32 @@ pub struct QualifiedName {
     pub object: String,
 }
 
+/// One complete FK. Unresolvable implicit keys are never inferred by name.
+#[derive(Debug, Serialize)]
+pub(crate) struct ForeignKeyLink {
+    pub constraint: String,
+    pub from: QualifiedName,
+    pub to: QualifiedName,
+    pub column_pairs: Option<Vec<(String, String)>>,
+}
+
+/// SQLite bounds reverse lookup by tables as well as edges. Other drivers
+/// paginate edges only and keep the table offset at zero.
+#[derive(Clone, Copy)]
+pub(crate) struct LinkRequest {
+    pub outgoing: bool,
+    pub incoming: bool,
+    pub table_offset: u32,
+    pub edge_offset: u32,
+    pub limit: usize,
+}
+
+pub(crate) struct LinkPage {
+    pub revision: String,
+    pub links: Vec<ForeignKeyLink>,
+    pub next_table: Option<u32>,
+}
+
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 pub struct ColumnMetadataCapabilities {
     pub type_family: bool,

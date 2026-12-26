@@ -52,6 +52,30 @@ pub async fn run(
             .await;
             finish(service, result).await
         }
+        AgentCommand::Relationships {
+            name,
+            target,
+            direction,
+            limit,
+            cursor,
+        } => {
+            let service = AgentService::load(target.project.as_deref(), config)?;
+            let result = async {
+                Ok(serde_json::to_string(
+                    &service
+                        .relationships(
+                            target.connection.as_deref(),
+                            &name,
+                            direction,
+                            limit,
+                            cursor.as_deref(),
+                        )
+                        .await?,
+                )?)
+            }
+            .await;
+            finish(service, result).await
+        }
         AgentCommand::MongoQuery {
             target,
             database,

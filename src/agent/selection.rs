@@ -6,6 +6,7 @@ use super::context::{AgentProfileScope, VisibleAgentProfile};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum AgentErrorCode {
+    InvalidArgument,
     ConnectionNotFound,
     ConnectionAmbiguous,
     ObjectNotFound,
@@ -20,6 +21,7 @@ pub enum AgentErrorCode {
 impl AgentErrorCode {
     pub const fn as_str(self) -> &'static str {
         match self {
+            Self::InvalidArgument => "invalid_argument",
             Self::ConnectionNotFound => "connection_not_found",
             Self::ConnectionAmbiguous => "connection_ambiguous",
             Self::ObjectNotFound => "object_not_found",

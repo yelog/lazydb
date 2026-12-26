@@ -344,6 +344,26 @@ impl AgentService {
         selector: Option<&str>,
     ) -> Result<(DatabaseConnection, &ConnectionProfile, AgentTarget), AgentError> {
         let selected = self.select(selector)?;
+        // MCP may outlive a saved grant. Recheck access and ambiguity before
+        // resolving credentials, including on each continuation. Never follow
+        // a renamed/replaced target or keep using an old catalog scope.
+        if self.query_pool.is_some()
+            && let Some(store) = &self.profile_store
+        {
+            let current = store.load().map_err(|_| AgentError {
+                code: AgentErrorCode::NoVisibleConnections,
+                message: "Cannot reload saved connections for this catalog request.".into(),
+            })?;
+            let visible = self.project.visible_profiles(&current.profiles);
+            let latest = select_profile(&visible, self.effective_selector(selector))?;
+            if latest.profile != selected.profile {
+                return Err(AgentError {
+                    code: AgentErrorCode::ConnectionNotFound,
+                    message: "The selected connection changed. Restart MCP to refresh the catalog."
+                        .into(),
+                });
+            }
+        }
         let password = self
             .credential_resolver
             .resolve_headless(selected.profile)
@@ -398,6 +418,40 @@ impl AgentService {
         .await;
         connection.close().await;
         result
+    }
+
+    /// Query direct FK metadata only. Like describe_object, the request
+    /// resolves a project-visible connection and never executes user SQL.
+    pub async fn relationships(
+        &self,
+        selector: Option<&str>,
+        name: &str,
+        direction: super::catalog::RelationshipDirection,
+        limit: usize,
+        cursor: Option<&str>,
+    ) -> Result<super::catalog::RelationshipResult, AgentError> {
+        let (connection, profile, target) = self.catalog_connection(selector).await?;
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            super::catalog::relationships(
+                &connection,
+                profile,
+                target,
+                super::catalog::Lookup {
+                    name,
+                    direction,
+                    limit,
+                    cursor,
+                },
+                self.max_result_bytes,
+            ),
+        )
+        .await;
+        connection.close().await;
+        result.map_err(|_| AgentError {
+            code: AgentErrorCode::DatabaseFailure,
+            message: "Relationship metadata lookup timed out.".into(),
+        })?
     }
 
     pub async fn execute(

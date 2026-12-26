@@ -130,6 +130,20 @@ pub struct DescribeInput {
 }
 
 #[derive(Debug, Serialize, Deserialize, JsonSchema)]
+pub struct RelationshipsInput {
+    pub connection: Option<String>,
+    /// Exact relation name or describe_name from search_schema.
+    pub name: String,
+    /// Outgoing, incoming or both (default).
+    #[serde(default)]
+    pub direction: super::catalog::RelationshipDirection,
+    /// Maximum number of whole constraints (1–100, default 50).
+    pub limit: Option<usize>,
+    /// Opaque next_cursor from the previous page for this object and direction.
+    pub cursor: Option<String>,
+}
+
+#[derive(Debug, Serialize, Deserialize, JsonSchema)]
 pub struct FileInput {
     pub connection: Option<String>,
     pub path: String,
@@ -595,6 +609,28 @@ impl AgentMcpServer {
         let result = self
             .service
             .describe_object(input.connection.as_deref(), &input.name, input.include_ddl)
+            .await
+            .map_err(|error| error.message)?;
+        serde_json::to_string(&result).map_err(|error| error.to_string())
+    }
+
+    /// List one hop of declared foreign keys without reading table data.
+    /// Column pairs are ordered from child to parent. Follow next_cursor for additional pages.
+    #[tool(name = "get_relationships", annotations(read_only_hint = true))]
+    async fn get_relationships(
+        &self,
+        input: Parameters<RelationshipsInput>,
+    ) -> Result<String, String> {
+        let input = input.0;
+        let result = self
+            .service
+            .relationships(
+                input.connection.as_deref(),
+                &input.name,
+                input.direction,
+                input.limit.unwrap_or(50),
+                input.cursor.as_deref(),
+            )
             .await
             .map_err(|error| error.message)?;
         serde_json::to_string(&result).map_err(|error| error.to_string())

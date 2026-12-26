@@ -6,6 +6,7 @@
 #![allow(clippy::redundant_closure)]
 
 mod query_edit;
+mod relationships;
 
 use std::{collections::HashMap, net::IpAddr, str::FromStr, time::Duration};
 

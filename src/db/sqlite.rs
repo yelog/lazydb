@@ -1,4 +1,5 @@
 mod preview;
+mod relationships;
 
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
@@ -2391,12 +2392,11 @@ impl SqliteAdapter {
         Ok(indexes)
     }
 
-    async fn load_foreign_key_metadata(
-        &self,
+    async fn foreign_key_groups(
         connection: &mut SqliteConnection,
         schema: &str,
         relation: &str,
-    ) -> Result<Vec<SqliteForeignKeyInfo>, DatabaseError> {
+    ) -> Result<BTreeMap<i64, SqliteForeignKeyBuilder>, DatabaseError> {
         let rows = sqlx::query(
             "SELECT id, seq, \"table\" AS target_table, \
              \"from\" AS source_column, \"to\" AS target_column \
@@ -2430,6 +2430,16 @@ impl SqliteAdapter {
             foreign_key.referenced_columns.push(target_column);
         }
 
+        Ok(grouped)
+    }
+
+    async fn load_foreign_key_metadata(
+        &self,
+        connection: &mut SqliteConnection,
+        schema: &str,
+        relation: &str,
+    ) -> Result<Vec<SqliteForeignKeyInfo>, DatabaseError> {
+        let grouped = Self::foreign_key_groups(connection, schema, relation).await?;
         let mut foreign_keys = Vec::with_capacity(grouped.len());
         for (id, foreign_key) in grouped {
             let inferred_columns = if foreign_key.referenced_columns.iter().any(Option::is_none) {

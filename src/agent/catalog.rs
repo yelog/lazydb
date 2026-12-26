@@ -1,3 +1,7 @@
+mod relationships;
+pub(super) use relationships::{Lookup, relationships};
+pub use relationships::{RelationshipDirection, RelationshipResult};
+
 use serde::Serialize;
 use serde_json::{Value, json};
 
@@ -7,8 +11,8 @@ use crate::{
         catalog::{
             CatalogEntry, CatalogKind, CatalogMetadata, CatalogRequest, CatalogRequestKey,
             CatalogSearchHit, CatalogSearchObjectScope, CatalogSearchPage, CatalogSearchRequest,
-            CatalogTarget, ConstraintMetadata, MAX_CATALOG_PAGE_SIZE, MAX_CATALOG_SEARCH_RESULTS,
-            OptionalMetadata, QualifiedName,
+            CatalogTarget, ConstraintMetadata, DdlProvenance, MAX_CATALOG_PAGE_SIZE,
+            MAX_CATALOG_SEARCH_RESULTS, OptionalMetadata, QualifiedName,
         },
     },
     identity::ConnectionIdentity,
@@ -34,6 +38,9 @@ pub struct SchemaSearchHit {
     pub kind: CatalogKind,
     pub name: String,
     pub qualified_path: String,
+    /// Round-trippable identifier, unlike the display-only qualified path.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub describe_name: Option<String>,
     pub native_kind: String,
     pub comment: Option<String>,
 }
@@ -42,6 +49,7 @@ impl From<CatalogSearchHit> for SchemaSearchHit {
     fn from(hit: CatalogSearchHit) -> Self {
         Self {
             qualified_path: hit.qualified_path(),
+            describe_name: None,
             kind: hit.entry.kind,
             name: hit.entry.qualified_name.object,
             native_kind: hit.entry.native_kind,
@@ -102,7 +110,21 @@ pub async fn search_schema(
     .await?;
     Ok(SchemaSearchResult {
         target,
-        hits: page.hits.into_iter().map(Into::into).collect(),
+        hits: page
+            .hits
+            .into_iter()
+            .map(|hit| {
+                let describe_name = hit
+                    .entry
+                    .kind
+                    .is_relation()
+                    .then(|| relation_path(&hit.entry.qualified_name, profile.kind));
+                SchemaSearchHit {
+                    describe_name,
+                    ..hit.into()
+                }
+            })
+            .collect(),
         total_count: page.total_count,
         truncated: page.truncated,
     })
@@ -115,9 +137,64 @@ pub struct ObjectDescription {
     pub columns: Vec<Value>,
     pub constraints: Vec<Value>,
     pub indexes: Vec<Value>,
+    pub metadata_status: MetadataStatus,
     pub truncated: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ddl: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ddl_provenance: Option<DdlProvenance>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Coverage {
+    Complete,
+    Partial,
+    Unsupported,
+}
+
+#[derive(Debug, Serialize)]
+pub struct MetadataStatus {
+    pub columns: Coverage,
+    pub primary_keys: Coverage,
+    pub foreign_keys: Coverage,
+    pub indexes: Coverage,
+}
+
+impl MetadataStatus {
+    fn for_driver(kind: DatabaseKind) -> Self {
+        use Coverage::*;
+        use DatabaseKind::*;
+        // Describe only promises the metadata provided by RelationChildren.
+        // DuckDB reports PK positions on columns, not constraint entries.
+        let (primary_keys, foreign_keys, indexes) = match kind {
+            Postgres | Sqlite | MySql | MariaDb | TiDb | SqlServer => {
+                (Complete, Complete, Complete)
+            }
+            CockroachDb => (Complete, Unsupported, Complete),
+            DuckDb => (Partial, Unsupported, Partial),
+            _ => (Unsupported, Unsupported, Unsupported),
+        };
+        Self {
+            columns: Complete,
+            primary_keys,
+            foreign_keys,
+            indexes,
+        }
+    }
+
+    fn mark_truncated(&mut self) {
+        for status in [
+            &mut self.columns,
+            &mut self.primary_keys,
+            &mut self.foreign_keys,
+            &mut self.indexes,
+        ] {
+            if *status == Coverage::Complete {
+                *status = Coverage::Partial;
+            }
+        }
+    }
 }
 
 fn parse_name(name: &str) -> Result<QualifiedName, AgentError> {
@@ -179,35 +256,54 @@ async fn exact_relation(
     connection: &DatabaseConnection,
     profile: &ConnectionProfile,
     name: &str,
-) -> Result<CatalogSearchHit, AgentError> {
+) -> Result<CatalogEntry, AgentError> {
     let requested = parse_name(name)?;
-    let page = search(
-        connection,
-        profile,
-        requested.object.clone(),
-        CatalogSearchObjectScope::RelationsOnly,
-        MAX_CATALOG_SEARCH_RESULTS,
-    )
-    .await?;
-    // The catalog search ranks fuzzy matches. Never infer identity from that order.
-    let mut matches = page
-        .hits
-        .into_iter()
-        .filter(|hit| {
-            let qualified = &hit.entry.qualified_name;
-            let namespace = qualified.schema.as_ref().or(qualified.database.as_ref());
-            hit.entry.kind.is_relation()
-                && qualified.object == requested.object
-                && (requested.schema.is_none() || requested.schema.as_ref() == namespace)
-                && (requested.database.is_none() || requested.database == qualified.database)
-        })
-        .take(5)
-        .collect::<Vec<_>>();
+    let (mut matches, truncated) = match connection {
+        DatabaseConnection::Sqlite(db) => (
+            db.exact_relations(&requested, &profile.catalog_scope)
+                .await
+                .map_err(database_error)?,
+            false,
+        ),
+        DatabaseConnection::Postgres(db) => (
+            db.exact_relations(&requested, &profile.catalog_scope)
+                .await
+                .map_err(database_error)?,
+            false,
+        ),
+        _ => {
+            let page = search(
+                connection,
+                profile,
+                requested.object.clone(),
+                CatalogSearchObjectScope::RelationsOnly,
+                MAX_CATALOG_SEARCH_RESULTS,
+            )
+            .await?;
+            // The catalog search ranks fuzzy matches. Never infer identity from that order.
+            let matches = page
+                .hits
+                .into_iter()
+                .filter(|hit| {
+                    let qualified = &hit.entry.qualified_name;
+                    let namespace = qualified.schema.as_ref().or(qualified.database.as_ref());
+                    hit.entry.kind.is_relation()
+                        && qualified.object == requested.object
+                        && (requested.schema.is_none() || requested.schema.as_ref() == namespace)
+                        && (requested.database.is_none()
+                            || requested.database == qualified.database)
+                })
+                .take(5)
+                .map(|hit| hit.entry)
+                .collect::<Vec<_>>();
+            (matches, page.truncated)
+        }
+    };
     if matches.len() > 1 {
         let candidates = matches
             .iter()
             .map(|hit| {
-                let path = relation_path(&hit.entry.qualified_name, profile.kind);
+                let path = relation_path(&hit.qualified_name, profile.kind);
                 crate::security::sanitize_terminal_text(&path)
                     .replace(['\n', '\t'], " ")
                     .chars()
@@ -221,7 +317,7 @@ async fn exact_relation(
             message: format!("Ambiguous object name. Use a qualified name such as {candidates}."),
         });
     }
-    if page.truncated {
+    if truncated {
         return Err(AgentError {
             code: AgentErrorCode::ResultTooLarge,
             message: "Catalog search was truncated. Narrow the profile's catalog scope to verify a unique match.".into(),
@@ -235,6 +331,38 @@ async fn exact_relation(
     })
 }
 
+fn children_request(hit: &CatalogEntry, profile: &ConnectionProfile) -> CatalogRequest {
+    CatalogRequest {
+        key: CatalogRequestKey {
+            connection: ConnectionIdentity {
+                profile_id: profile.id,
+                generation: 0,
+            },
+            catalog_epoch: 0,
+            request_id: 1,
+            target: CatalogTarget::RelationChildren {
+                relation: hit.id.clone(),
+            },
+            cursor: None,
+        },
+        scope: profile.catalog_scope.clone(),
+        page_size: MAX_CATALOG_PAGE_SIZE,
+    }
+}
+
+fn object_info(hit: &CatalogEntry, profile: &ConnectionProfile) -> Value {
+    let mut object = json!({
+        "kind": hit.kind,
+        "name": hit.qualified_name.object,
+        "qualified_path": relation_path(&hit.qualified_name, profile.kind),
+        "native_kind": hit.native_kind,
+    });
+    if let OptionalMetadata::Supported(value) = &hit.comment {
+        object["comment"] = json!(value);
+    }
+    object
+}
+
 pub(super) async fn describe_object(
     connection: &DatabaseConnection,
     profile: &ConnectionProfile,
@@ -244,51 +372,27 @@ pub(super) async fn describe_object(
     max_bytes: usize,
 ) -> Result<ObjectDescription, AgentError> {
     let hit = exact_relation(connection, profile, name).await?;
-    let mut request = CatalogRequest {
-        key: CatalogRequestKey {
-            connection: ConnectionIdentity {
-                profile_id: profile.id,
-                generation: 0,
-            },
-            catalog_epoch: 0,
-            request_id: 1,
-            target: CatalogTarget::RelationChildren {
-                relation: hit.entry.id.clone(),
-            },
-            cursor: None,
-        },
-        scope: profile.catalog_scope.clone(),
-        page_size: MAX_CATALOG_PAGE_SIZE,
-    };
-    let ddl = if include_ddl {
+    let mut request = children_request(&hit, profile);
+    let (ddl, ddl_provenance) = if include_ddl {
         let definition = connection
-            .relation_ddl_with_scope(&hit.entry.id, &profile.catalog_scope)
+            .relation_ddl_with_scope(&hit.id, &profile.catalog_scope)
             .await
             .map_err(database_error)?;
-        Some(definition.sql)
+        (Some(definition.sql), Some(definition.provenance))
     } else {
-        None
+        (None, None)
     };
-    target.schema = hit.entry.qualified_name.schema.clone();
-    // A description distinguishes unsupported metadata from an unset value.
-    // The existing search API always returns a nullable comment field.
-    let mut object = json!({
-        "kind": hit.entry.kind,
-        "name": hit.entry.qualified_name.object,
-        "qualified_path": relation_path(&hit.entry.qualified_name, profile.kind),
-        "native_kind": hit.entry.native_kind,
-    });
-    if let OptionalMetadata::Supported(value) = hit.entry.comment {
-        object["comment"] = json!(value);
-    }
+    target.schema = hit.qualified_name.schema.clone();
     let mut description = ObjectDescription {
         target,
-        object,
+        object: object_info(&hit, profile),
+        metadata_status: MetadataStatus::for_driver(profile.kind),
         columns: Vec::new(),
         constraints: Vec::new(),
         indexes: Vec::new(),
         truncated: false,
         ddl,
+        ddl_provenance,
     };
     // Count the envelope (including any DDL) once, then only the appended array items.
     let mut remaining = max_bytes
@@ -307,6 +411,7 @@ pub(super) async fn describe_object(
         for entry in children.entries {
             if !description.append(entry, &mut remaining) {
                 description.truncated = true;
+                description.metadata_status.mark_truncated();
                 return Ok(description);
             }
         }
@@ -344,12 +449,19 @@ impl ObjectDescription {
                 }
                 (&mut self.columns, details)
             }
-            CatalogMetadata::Index(index) => (
-                &mut self.indexes,
-                json!({
-                    "name": name, "columns": index.columns, "unique": index.unique,
-                }),
-            ),
+            CatalogMetadata::Index(index) => {
+                if index.columns.is_empty()
+                    || index.columns.iter().any(|c| c.starts_with("<expression:"))
+                {
+                    self.metadata_status.indexes = Coverage::Partial;
+                }
+                (
+                    &mut self.indexes,
+                    json!({
+                        "name": name, "columns": index.columns, "unique": index.unique,
+                    }),
+                )
+            }
             CatalogMetadata::Constraint(constraint) => (
                 &mut self.constraints,
                 match constraint {
@@ -421,17 +533,14 @@ mod tests {
         let archived = exact_relation(&db, &profile, "archive.users")
             .await
             .unwrap();
-        assert_eq!(
-            archived.entry.qualified_name.schema.as_deref(),
-            Some("archive")
-        );
+        assert_eq!(archived.qualified_name.schema.as_deref(), Some("archive"));
         let literal = exact_relation(&db, &profile, r#"main."archive.users""#)
             .await
             .unwrap();
-        assert_eq!(literal.entry.qualified_name.object, "archive.users");
+        assert_eq!(literal.qualified_name.object, "archive.users");
         profile.catalog_scope = main_only;
         let visible = exact_relation(&db, &profile, "users").await.unwrap();
-        assert_eq!(visible.entry.qualified_name.schema.as_deref(), Some("main"));
+        assert_eq!(visible.qualified_name.schema.as_deref(), Some("main"));
         assert_eq!(
             exact_relation(&db, &profile, "archive.users")
                 .await

@@ -354,6 +354,20 @@ pub enum AgentCommand {
         #[arg(long)]
         ddl: bool,
     },
+    /// Inspect declared, one-hop foreign keys without reading business rows.
+    Relationships {
+        name: String,
+        #[command(flatten)]
+        target: AgentTargetArgs,
+        #[arg(long, value_enum, default_value_t = crate::agent::catalog::RelationshipDirection::Both)]
+        direction: crate::agent::catalog::RelationshipDirection,
+        /// Maximum constraints per page (1–100).
+        #[arg(long, default_value_t = 50)]
+        limit: usize,
+        /// Continue the same request using next_cursor from the previous page.
+        #[arg(long)]
+        cursor: Option<String>,
+    },
     /// Execute one supported, read-only native MongoDB command as Extended JSON.
     MongoQuery {
         #[command(flatten)]
