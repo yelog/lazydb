@@ -55,4 +55,5 @@ pub mod transaction;
 pub mod transaction_review;
 pub mod update;
 pub mod workspace;
+pub mod workspace_recovery;
 pub mod workspace_save;

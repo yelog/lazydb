@@ -21,6 +21,7 @@ pub enum CommandId {
     FormatSql,
     TransactionControl,
     ReturnToPreviousLocation,
+    OpenWorkspaceRecovery,
     OpenNotificationHistory,
     OpenUpdateCenter,
     FocusExplorer,
@@ -86,6 +87,7 @@ pub enum UserIntent {
         context: CommandContext,
     },
     ReturnToPreviousLocation,
+    OpenWorkspaceRecovery,
     OpenNotificationHistory,
     OpenUpdateCenter,
     FocusExplorer,
@@ -199,6 +201,17 @@ pub const COMMANDS: &[CommandSpec] = &[
         title: "Return to Previous Location",
         aliases: &["back", "previous location"],
         category: "Navigation",
+    },
+    CommandSpec {
+        id: CommandId::OpenWorkspaceRecovery,
+        title: "Workspace Recovery",
+        aliases: &[
+            "recover drafts",
+            "retry workspace",
+            "export drafts",
+            "工作区恢复",
+        ],
+        category: "Workspace",
     },
     CommandSpec {
         id: CommandId::OpenNotificationHistory,
@@ -331,6 +344,7 @@ pub fn intent_for_command(id: CommandId, context: &CommandContext) -> Option<Use
         CommandId::TransactionControl => UserIntent::TransactionControl {
             context: context.clone(),
         },
+        CommandId::OpenWorkspaceRecovery => UserIntent::OpenWorkspaceRecovery,
         CommandId::OpenNotificationHistory => UserIntent::OpenNotificationHistory,
         CommandId::OpenUpdateCenter => UserIntent::OpenUpdateCenter,
         CommandId::FocusExplorer => UserIntent::FocusExplorer,

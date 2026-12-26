@@ -183,6 +183,7 @@ pub enum Overlay {
         title: String,
         body: String,
     },
+    WorkspaceRecovery(Box<crate::model::workspace_recovery::RecoveryView>),
     WorkspaceSaveFailed {
         revision: u64,
         message: String,

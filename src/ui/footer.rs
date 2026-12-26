@@ -75,6 +75,28 @@ pub(crate) fn render(
     _sequence: Option<&crate::input::keymap::KeySequenceState>,
     state: &mut UiState,
 ) {
+    let area = if let Some(badge) = app.workspace_badge() {
+        let width = badge.cell_width().min(area.width);
+        frame.render_widget(
+            Paragraph::new(badge).style(
+                Style::new()
+                    .fg(theme.warning)
+                    .bg(theme.surface)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Rect { width, ..area },
+        );
+        if width == area.width {
+            return;
+        }
+        Rect {
+            x: area.x + width,
+            width: area.width - width,
+            ..area
+        }
+    } else {
+        area
+    };
     let brand = " LAZYDB ";
     let version = format!(" v{}", env!("CARGO_PKG_VERSION"));
     let update = update_label(app, theme, state.activity_icons);

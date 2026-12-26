@@ -9,6 +9,19 @@ impl App {
         {
             workspace_ids.push(profile_id);
         }
+        // Binding a draft is a local operation. Its target profile may never
+        // have been activated, so it can lack a cached workspace entirely.
+        let mut bound_editor_ids = HashSet::new();
+        for record in &self.sql_editors {
+            if let Some(target) = &record.execution_target
+                && self.profiles.iter().any(|p| p.id == target.profile_id)
+            {
+                bound_editor_ids.insert(record.id);
+                if !workspace_ids.contains(&target.profile_id) {
+                    workspace_ids.push(target.profile_id);
+                }
+            }
+        }
         workspace_ids.sort_by_key(|profile_id| {
             self.profiles
                 .iter()
@@ -19,23 +32,27 @@ impl App {
         let mut profiles = Vec::with_capacity(workspace_ids.len());
         let mut sql = Vec::new();
         for profile_id in workspace_ids {
-            if active_profile == Some(profile_id) {
-                let profile_console_ids = self
-                    .sql_editors
-                    .iter()
-                    .filter(|record| {
-                        record
-                            .execution_target
-                            .as_ref()
-                            .is_some_and(|target| target.profile_id == profile_id)
-                    })
-                    .map(|record| record.id)
-                    .collect::<HashSet<_>>();
+            // A cached projection may predate a new or rebound editor.
+            let mut profile_editors = self
+                .sql_editors
+                .iter()
+                .filter(|record| {
+                    record
+                        .execution_target
+                        .as_ref()
+                        .is_some_and(|target| target.profile_id == profile_id)
+                })
+                .collect::<Vec<_>>();
+            let live_ids = profile_editors
+                .iter()
+                .map(|record| record.id)
+                .collect::<HashSet<_>>();
+            if active_profile == Some(profile_id) || !self.workspaces.contains_key(&profile_id) {
                 let profile_tabs = self
                     .tabs
                     .iter()
                     .filter(|tab| match tab {
-                        WorkspaceTab::Sql(tab) => profile_console_ids.contains(&tab.id),
+                        WorkspaceTab::Sql(tab) => live_ids.contains(&tab.id),
                         WorkspaceTab::Relation(tab) => tab.descriptor.key.profile_id == profile_id,
                         WorkspaceTab::Dashboard(tab) => tab.profile_id == Some(profile_id),
                         WorkspaceTab::RedisBrowser(tab) => tab.target.profile_id == profile_id,
@@ -48,11 +65,6 @@ impl App {
                 let active_tab_id = self.active_tab_id().filter(|active_tab_id| {
                     profile_tabs.iter().any(|tab| tab.id() == *active_tab_id)
                 });
-                let profile_editors = self
-                    .sql_editors
-                    .iter()
-                    .filter(|record| profile_console_ids.contains(&record.id))
-                    .collect::<Vec<_>>();
                 sql.extend(
                     profile_editors
                         .iter()
@@ -68,34 +80,24 @@ impl App {
                 // A legacy runtime workspace can contain a copy of the shared
                 // tab surface captured while another profile was active.  Do
                 // not serialize those foreign tabs a second time.
-                let profile_tabs = workspace
+                let mut profile_tabs = workspace
                     .tabs
                     .iter()
                     .filter(|tab| self.tab_belongs_to_profile(tab, profile_id))
                     .collect::<Vec<_>>();
-                let profile_console_ids = workspace
-                    .sql_editors
-                    .iter()
-                    .filter(|record| self.console_belongs_to_profile(record, profile_id))
-                    .map(|record| record.id)
-                    .collect::<HashSet<_>>();
                 // Cached workspaces are compatibility projections.  The
                 // shared document records and editor sessions are authoritative
                 // for names, targets, and SQL text even for inactive profiles.
-                let mut profile_editors = self
-                    .sql_editors
+                let cached_tabs = profile_tabs
                     .iter()
-                    .filter(|record| {
-                        profile_console_ids.contains(&record.id)
-                            && self.console_belongs_to_profile(record, profile_id)
-                    })
-                    .collect::<Vec<_>>();
-                let live_ids = profile_editors
-                    .iter()
-                    .map(|record| record.id)
+                    .map(|tab| tab.id())
                     .collect::<HashSet<_>>();
+                profile_tabs.extend(self.tabs.iter().filter(|tab| {
+                    matches!(tab, WorkspaceTab::Sql(tab) if live_ids.contains(&tab.id) && !cached_tabs.contains(&tab.id))
+                }));
                 profile_editors.extend(workspace.sql_editors.iter().filter(|record| {
-                    profile_console_ids.contains(&record.id) && !live_ids.contains(&record.id)
+                    self.console_belongs_to_profile(record, profile_id)
+                        && !live_ids.contains(&record.id)
                 }));
                 sql.extend(profile_editors.iter().filter_map(|record| {
                     self.editor_text(record.id)
@@ -127,24 +129,12 @@ impl App {
             && self
                 .editor_text(self.sql_editors[0].id)
                 .is_ok_and(|text| text.is_empty());
-        let profile_console_ids = self
-            .sql_editors
-            .iter()
-            .filter(|record| {
-                record.execution_target.as_ref().is_some_and(|target| {
-                    self.profiles
-                        .iter()
-                        .any(|profile| profile.id == target.profile_id)
-                })
-            })
-            .map(|record| record.id)
-            .collect::<HashSet<_>>();
         let global_editors = if has_unpersisted_default_console {
             Vec::new()
         } else {
             self.sql_editors
                 .iter()
-                .filter(|record| !profile_console_ids.contains(&record.id))
+                .filter(|record| !bound_editor_ids.contains(&record.id))
                 .collect::<Vec<_>>()
         };
         let global_tabs = if has_unpersisted_default_console {
@@ -154,7 +144,7 @@ impl App {
                 .iter()
                 .filter(|tab| {
                     tab.as_console()
-                        .is_some_and(|console| !profile_console_ids.contains(&console.id))
+                        .is_some_and(|console| !bound_editor_ids.contains(&console.id))
                 })
                 .collect::<Vec<_>>()
         };
@@ -619,7 +609,7 @@ impl App {
         }
     }
 
-    fn restore_profile_workspace(
+    pub(super) fn restore_profile_workspace(
         &self,
         profile: &PersistedProfileWorkspace,
         sql: &[(Uuid, String)],
@@ -822,5 +812,93 @@ impl App {
                 )
                 .collect(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        model::workspace_recovery::RecoveryAction,
+        persistence::workspace::{recovery::Request, validate_snapshot},
+        profile::import_connection_url,
+    };
+
+    #[test]
+    fn workspace_memory_only_guards_and_exports_a_draft_bound_before_connecting() {
+        let profile = import_connection_url(":memory:", Some("offline"))
+            .unwrap()
+            .profile;
+        let target = ExecutionTarget::from_profile(&profile);
+        let mut app = App::new(vec![profile]);
+        app.workspace_status.sql_issue = Some("unreadable manifest".into());
+        let id = app.open_detached_sql_draft("draft".into(), "SELECT 'unsaved'");
+        app.bind_console_target(id, target.clone());
+        assert_eq!(app.active_workspace_profile, None);
+
+        assert!(app.update(Action::Quit).is_empty());
+        assert!(matches!(app.overlay, Some(Overlay::WorkspaceRecovery(_))));
+        app.update(Action::WorkspaceRecovery(RecoveryAction::Export));
+        let commands = app.update(Action::WorkspaceRecovery(RecoveryAction::Enter));
+        let [
+            Command::RecoverWorkspace {
+                request: Request::Export(_),
+                snapshot,
+                ..
+            },
+        ] = commands.as_slice()
+        else {
+            panic!("expected draft export");
+        };
+        validate_snapshot(snapshot).unwrap();
+        assert_eq!(snapshot.sql, vec![(id, "SELECT 'unsaved'".to_owned())]);
+        assert_eq!(snapshot.active_console, id);
+        assert!(snapshot.consoles.is_empty());
+        assert_eq!(snapshot.profiles[0].profile_id, target.profile_id);
+        assert_eq!(
+            snapshot.profiles[0].consoles[0].target.as_ref(),
+            Some(&target)
+        );
+        assert_eq!(
+            snapshot.profiles[0].tabs,
+            vec![PersistedTab::Console { console_id: id }]
+        );
+    }
+
+    #[test]
+    fn workspace_snapshot_includes_a_rebound_draft_missing_from_the_inactive_cache() {
+        let first = import_connection_url(":memory:", Some("first"))
+            .unwrap()
+            .profile;
+        let second = import_connection_url(":memory:", Some("second"))
+            .unwrap()
+            .profile;
+        let mut app = App::new(vec![first.clone(), second.clone()]);
+        app.activate_profile_workspace(second.id);
+        app.activate_profile_workspace(first.id);
+        assert!(app.workspaces.contains_key(&second.id));
+        let id = app.create_sql_editor_with_text(
+            "draft".into(),
+            Some(ExecutionTarget::from_profile(&first)),
+            "SELECT 1",
+        );
+        app.bind_console_target(id, ExecutionTarget::from_profile(&second));
+        let snapshot = app.workspace_snapshot();
+        validate_snapshot(&snapshot).unwrap();
+        assert_eq!(snapshot.active_profile, Some(first.id));
+        assert!(snapshot.profiles[0].consoles.is_empty());
+        assert_eq!(snapshot.profiles[1].profile_id, second.id);
+        assert_eq!(
+            snapshot.profiles[1].tabs,
+            vec![PersistedTab::Console { console_id: id }]
+        );
+        assert_eq!(snapshot.sql, vec![(id, "SELECT 1".to_owned())]);
+
+        app.update(Action::CloseActiveTab);
+        let closed = app.workspace_snapshot();
+        validate_snapshot(&closed).unwrap();
+        assert_eq!(closed.sql, snapshot.sql);
+        assert!(!closed.profiles[1].consoles[0].open);
+        assert!(closed.profiles[1].tabs.is_empty());
     }
 }

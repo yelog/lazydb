@@ -14,6 +14,9 @@ impl App {
         if self.review_before_leaving(DeferredIntent::CloseTab(id)) {
             return Vec::new();
         }
+        if self.guard_memory_drafts(DeferredIntent::CloseTab(id)) {
+            return Vec::new();
+        }
         self.close_tab(id)
     }
 
@@ -23,6 +26,13 @@ impl App {
         {
             return Vec::new();
         }
+        if self.guard_memory_drafts(DeferredIntent::CloseOtherTabs(keep)) {
+            return Vec::new();
+        }
+        self.close_other_tabs(keep)
+    }
+
+    pub(super) fn close_other_tabs(&mut self, keep: Uuid) -> Vec<Command> {
         let closing = self
             .tabs
             .iter()
@@ -65,7 +75,7 @@ impl App {
             return true;
         }
         let affected = |tab: &WorkspaceTab| match intent {
-            DeferredIntent::Quit => true,
+            DeferredIntent::Quit | DeferredIntent::Restart => true,
             DeferredIntent::CloseTab(id) => tab.id() == id,
             DeferredIntent::CloseOtherTabs(keep) => tab.id() != keep,
             DeferredIntent::Disconnect { connection } => {

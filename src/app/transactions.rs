@@ -1018,19 +1018,7 @@ impl App {
                 }
             }
             DeferredIntent::Quit => self.update(Action::Quit),
-            DeferredIntent::Restart => {
-                let Some(inspection) = self.update_inspection().cloned() else {
-                    self.notify_error("Update", "The updated launcher path is unavailable");
-                    return Vec::new();
-                };
-                let Some(path) = inspection.launcher_path else {
-                    self.notify_error("Update", "The updated launcher path is unavailable");
-                    return Vec::new();
-                };
-                self.restart_path = Some(path);
-                self.should_quit = true;
-                vec![Command::Quit]
-            }
+            DeferredIntent::Restart => self.update(Action::RestartForUpdate),
             DeferredIntent::SetMode(TransactionMode::Manual) => {
                 self.set_transaction_mode(TransactionMode::Manual)
             }

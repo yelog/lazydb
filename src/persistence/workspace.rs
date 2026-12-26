@@ -1,8 +1,11 @@
 use std::{
     collections::BTreeSet,
     fs::{self, File, OpenOptions},
-    io::Write,
     path::{Path, PathBuf},
+    sync::{
+        Arc, OnceLock,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 use serde::{Deserialize, Serialize};
@@ -10,8 +13,12 @@ use sha2::{Digest, Sha256};
 use thiserror::Error;
 use uuid::Uuid;
 
+pub(crate) mod files;
 mod merge;
+pub mod recovery;
+use files::{atomic_write, check_path};
 pub(crate) use merge::WorkspaceSession;
+use recovery::WorkspaceStatus;
 
 use crate::db::catalog::{CatalogId, CatalogKind, QualifiedName};
 use crate::model::relation::RelationView;
@@ -169,12 +176,17 @@ pub struct WorkspaceStore {
     sql_dir: PathBuf,
     // A recovered session still shares the primary lock and SQL directory.
     recovery: Option<RecoveryManifest>,
+    pub(crate) status: WorkspaceStatus,
+    // Queue workers and deferred deletions use clones of the same store.
+    sql_seen: Arc<AtomicBool>,
+    mongo_seen: Arc<AtomicBool>,
+    epoch: OnceLock<Option<Uuid>>,
 }
 
 #[derive(Clone, Debug)]
 struct RecoveryManifest {
     path: PathBuf,
-    original_drafts: std::collections::HashSet<Uuid>,
+    original_digest: String,
     skipped: Vec<SkippedConsole>,
 }
 
@@ -258,8 +270,10 @@ fn workspace_lock_error(error: std::io::Error) -> WorkspaceError {
 
 fn lock_file(path: &Path) -> std::io::Result<WorkspaceLock> {
     if let Some(parent) = path.parent() {
+        check_path(parent, true)?;
         fs::create_dir_all(parent)?;
     }
+    check_path(path, false)?;
     let file = OpenOptions::new()
         .read(true)
         .write(true)
@@ -291,6 +305,10 @@ impl WorkspaceStore {
             manifest,
             sql_dir,
             recovery: None,
+            status: WorkspaceStatus::default(),
+            sql_seen: Arc::default(),
+            mongo_seen: Arc::default(),
+            epoch: OnceLock::new(),
         }
     }
 
@@ -318,53 +336,182 @@ impl WorkspaceStore {
     }
 
     pub(crate) fn load_session(&mut self) -> Result<LoadedWorkspace, WorkspaceError> {
-        let _lock = self.wait_for_lock()?;
+        // Retry uses the live store. Keep its recovery binding across lock,
+        // primary and recovery read failures until an explicit finish.
+        self.status = WorkspaceStatus::default();
+        let mut loaded = LoadedWorkspace {
+            sql: None,
+            mongo: None,
+            warning: None,
+        };
+        let _lock = match self.wait_for_lock() {
+            Ok(lock) => lock,
+            Err(error) => {
+                self.status.sql_issue = Some(error.to_string());
+                self.status.mongo_issue = Some(error.to_string());
+                loaded.warning = self.status.warning();
+                return Ok(loaded);
+            }
+        };
+        match self.load_startup_sql() {
+            Ok((sql, warning)) => {
+                loaded.sql = sql;
+                loaded.warning = warning;
+            }
+            Err(error) => self.status.sql_issue = Some(error.to_string()),
+        }
         let mongo = self.mongodb_store();
-        let _mongo_lock = mongo.lock()?;
-        let mongo = mongo.load()?;
-        self.recovery = None;
-        let (sql, warning) = self.load_startup_sql()?;
-        Ok(LoadedWorkspace {
-            sql,
-            mongo,
-            warning,
-        })
+        match mongo
+            .lock()
+            .map_err(WorkspaceError::from)
+            .and_then(|_guard| self.read_mongo())
+        {
+            Ok(snapshot) => loaded.mongo = snapshot,
+            Err(error) => self.status.mongo_issue = Some(error.to_string()),
+        }
+        if let Some(warning) = self.status.warning() {
+            loaded.warning = Some(match loaded.warning {
+                Some(other) => format!("{warning} {other}"),
+                None => warning,
+            });
+        }
+        Ok(loaded)
     }
 
-    // Recovery is only attempted at startup under the session locks. On a
-    // normal save, even an older window must fail on unexpected draft damage.
+    fn read_mongo(
+        &self,
+    ) -> Result<Option<super::mongodb_workspace::PersistedMongoWorkspace>, WorkspaceError> {
+        let snapshot = self.mongodb_store().load()?;
+        if snapshot.is_some() {
+            self.mongo_seen.store(true, Ordering::Relaxed);
+        } else if self.mongo_seen.load(Ordering::Relaxed) {
+            return Err(WorkspaceError::Invalid(
+                "MongoDB manifest disappeared. Restore it and retry.".into(),
+            ));
+        }
+        Ok(snapshot)
+    }
+
+    fn original(&self) -> Result<Option<String>, WorkspaceError> {
+        check_path(&self.sql_dir, true)?;
+        let contents = read_manifest(&self.manifest).inspect_err(|_| {
+            // A malformed or unreadable manifest still precludes first run.
+            self.sql_seen.store(true, Ordering::Relaxed);
+        })?;
+        if contents.is_some() {
+            self.sql_seen.store(true, Ordering::Relaxed);
+        } else if self.sql_seen.load(Ordering::Relaxed)
+            || self.sql_dir.try_exists()?
+                && fs::read_dir(&self.sql_dir)?.next().transpose()?.is_some()
+            || !self.recovery_paths()?.is_empty()
+        {
+            return Err(WorkspaceError::Invalid(
+                "Original manifest missing. Restore it and retry.".into(),
+            ));
+        }
+        Ok(contents)
+    }
+
+    fn recovery_paths(&self) -> Result<Vec<PathBuf>, WorkspaceError> {
+        let parent = self.manifest.parent().unwrap_or(Path::new("."));
+        let prefix = format!(
+            "{}.recovery-",
+            self.manifest
+                .file_stem()
+                .unwrap_or_default()
+                .to_string_lossy()
+        );
+        let mut paths = Vec::new();
+        if parent.try_exists()? {
+            for entry in fs::read_dir(parent)? {
+                let entry = entry?;
+                if entry
+                    .file_name()
+                    .to_str()
+                    .is_some_and(|name| name.starts_with(&prefix) && name.ends_with(".toml"))
+                {
+                    paths.push(entry.path());
+                }
+            }
+        }
+        Ok(paths)
+    }
+
+    fn recovery_path(&self, digest: &str) -> PathBuf {
+        self.manifest
+            .with_extension(format!("recovery-{digest}.toml"))
+    }
+
+    // Keep the generation across ordinary saves. In particular, returning to
+    // identical metadata must not reactivate the retained recovery file.
+    fn manifest_epoch(contents: &str) -> Option<Uuid> {
+        contents
+            .lines()
+            .next()?
+            .strip_prefix("# lazydb-recovery: ")?
+            .parse()
+            .ok()
+    }
+
+    fn checked_original(&self) -> Result<Option<String>, WorkspaceError> {
+        if let Some(issue) = &self.status.sql_issue {
+            return Err(WorkspaceError::Invalid(issue.clone()));
+        }
+        let original = self.original()?;
+        if let Some(contents) = &original {
+            let digest = format!("{:x}", Sha256::digest(contents.as_bytes()));
+            let unchanged = match &self.recovery {
+                Some(recovery) => recovery.original_digest == digest,
+                None => {
+                    *self.epoch.get_or_init(|| Self::manifest_epoch(contents))
+                        == Self::manifest_epoch(contents)
+                        && read_manifest(&self.recovery_path(&digest))?.is_none()
+                }
+            };
+            if !unchanged {
+                return Err(WorkspaceError::Invalid(
+                    "Recovery changed in another window. Retry in F2 Workspace Recovery.".into(),
+                ));
+            }
+        }
+        Ok(original)
+    }
+
+    // Only startup and an explicit retry may change the skipped list.
     fn load_startup_sql(
         &mut self,
     ) -> Result<(Option<WorkspaceSnapshot>, Option<String>), WorkspaceError> {
-        let Some(original) = read_manifest(&self.manifest)? else {
+        let Some(original) = self.original()? else {
             return Ok((None, None));
         };
-        let (mut snapshot, mut skipped) = self.parse_workspace(&original, true)?;
-        let digest = Sha256::digest(original.as_bytes());
-        let recovery = self
-            .manifest
-            .with_extension(format!("recovery-{digest:x}.toml"));
-        let display = crate::security::sanitize_terminal_text(&recovery.to_string_lossy());
-        if skipped.is_empty() {
-            let warning = recovery.try_exists()?.then(|| format!(
-                "All original SQL drafts are available. Using the original workspace. The previous recovery manifest remains at {display}."
+        let digest = format!("{:x}", Sha256::digest(original.as_bytes()));
+        if let Some(active) = &self.recovery
+            && active.original_digest != digest
+        {
+            return Err(WorkspaceError::Invalid(
+                "Original manifest changed during recovery. Export edits and reopen the workspace."
+                    .into(),
             ));
-            return Ok((Some(snapshot), warning));
+        }
+        let (mut snapshot, mut skipped) = self.parse_workspace(&original, true)?;
+        self.epoch = OnceLock::from(Self::manifest_epoch(&original));
+        let recovery = self.recovery_path(&digest);
+        let display = crate::security::sanitize_terminal_text(&recovery.to_string_lossy());
+        let saved = read_manifest(&recovery)?;
+        if self.recovery.is_some() && saved.is_none() {
+            return Err(WorkspaceError::Invalid(format!(
+                "Active recovery manifest missing. Restore {display} and retry or export edits."
+            )));
+        }
+        if skipped.is_empty() && saved.is_none() {
+            return Ok((Some(snapshot), None));
         }
 
-        // Bind subsequent reads and writes to the same recovery manifest.
-        // Never publish the filtered console list over the user's original.
-        let original_drafts = snapshot
-            .sql
-            .iter()
-            .map(|(id, _)| *id)
-            .chain(skipped.iter().map(|draft| draft.console.id))
-            .collect();
         let mut missing = skipped
             .iter()
             .map(|draft| draft.console.id)
             .collect::<BTreeSet<_>>();
-        if let Some(saved) = read_manifest(&recovery)? {
+        if let Some(saved) = saved {
             let mut file = RecoveryFile::parse(&saved)?;
             file.restore_skipped();
             (snapshot, skipped) = self.load_drafts(file.workspace, true)?;
@@ -376,9 +523,10 @@ impl WorkspaceStore {
         } else {
             self.save_manifest(&snapshot, &recovery, &skipped)?;
         }
+        self.status.recovery = Some((snapshot.sql.len(), missing.len()));
         self.recovery = Some(RecoveryManifest {
             path: recovery,
-            original_drafts,
+            original_digest: digest,
             skipped,
         });
         let files = missing
@@ -386,16 +534,27 @@ impl WorkspaceStore {
             .map(|id| format!("{id}.sql"))
             .collect::<Vec<_>>();
         let drafts = if files.len() == 1 { "draft" } else { "drafts" };
-        let warning = format!(
-            "Skipped {} SQL {drafts} (missing or invalid UTF-8). Original manifest unchanged. Saving to {display}. Check {}.",
-            files.len(),
-            files.join(", ")
-        );
+        let warning = if files.is_empty() {
+            format!(
+                "All drafts are readable. Continuing recovery at {display}. Review differences in F2 Workspace Recovery."
+            )
+        } else {
+            format!(
+                "Skipped {} SQL {drafts} (missing or invalid UTF-8). Original manifest unchanged. Saving to {display}. Check {}.",
+                files.len(),
+                files.join(", ")
+            )
+        };
         Ok((Some(snapshot), Some(warning)))
     }
 
     pub fn load(&self) -> Result<Option<WorkspaceSnapshot>, WorkspaceError> {
-        let Some(contents) = read_manifest(self.active_manifest())? else {
+        let original = self.checked_original()?;
+        let contents = match &self.recovery {
+            Some(recovery) => read_manifest(&recovery.path)?,
+            None => original,
+        };
+        let Some(contents) = contents else {
             if self.recovery.is_some() {
                 return Err(WorkspaceError::Invalid(
                     "The active recovery manifest is missing. Restore it before saving.".into(),
@@ -462,6 +621,7 @@ impl WorkspaceStore {
         file: WorkspaceFile,
         recover: bool,
     ) -> Result<(WorkspaceSnapshot, Vec<SkippedConsole>), WorkspaceError> {
+        check_path(&self.sql_dir, true)?;
         let version = file.version;
         let mut snapshot = WorkspaceSnapshot {
             active_profile: file.active_profile,
@@ -492,9 +652,14 @@ impl WorkspaceStore {
             )
         {
             let path = self.sql_dir.join(&console.sql_file);
+            check_path(&path, false)?;
             let text = match fs::read_to_string(&path) {
                 Ok(text) => text,
-                Err(_) if version <= 2 => String::new(),
+                Err(error)
+                    if version <= 2 && !recover && error.kind() == std::io::ErrorKind::NotFound =>
+                {
+                    String::new()
+                }
                 Err(error)
                     if recover
                         && matches!(
@@ -548,30 +713,47 @@ impl WorkspaceStore {
     }
 
     pub fn save(&self, snapshot: &WorkspaceSnapshot) -> Result<(), WorkspaceError> {
+        let _lock = self.wait_for_lock()?;
+        self.load()?;
+        self.save_locked(snapshot)
+    }
+
+    fn save_locked(&self, snapshot: &WorkspaceSnapshot) -> Result<(), WorkspaceError> {
         validate_snapshot(snapshot)?;
+        if let Some(active) = &self.recovery
+            && active
+                .skipped
+                .iter()
+                .any(|draft| snapshot.sql.iter().any(|(id, _)| *id == draft.console.id))
+        {
+            return Err(WorkspaceError::Invalid(
+                "An unreadable draft cannot be overwritten. Retry or export the editor copy."
+                    .into(),
+            ));
+        }
         fs::create_dir_all(&self.sql_dir)?;
         if let Some(parent) = self.manifest.parent() {
             fs::create_dir_all(parent)?;
         }
         for (id, text) in &snapshot.sql {
             let path = self.sql_dir.join(format!("{id}.sql"));
+            check_path(&path, false)?;
             match fs::read_to_string(&path) {
                 Ok(previous) if previous == *text => continue,
                 Ok(_) => {}
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
                 Err(error) => return Err(error.into()),
             }
-            let temporary = path.with_extension("sql.tmp");
-            let mut file = File::create(&temporary)?;
-            file.write_all(text.as_bytes())?;
-            file.sync_all()?;
-            fs::rename(temporary, path)?;
+            atomic_write(&path, text.as_bytes(), false)?;
         }
         let skipped = self
             .recovery
             .as_ref()
             .map_or(&[][..], |recovery| recovery.skipped.as_slice());
-        self.save_manifest(snapshot, self.active_manifest(), skipped)
+        self.save_manifest(snapshot, self.active_manifest(), skipped)?;
+        self.sql_seen.store(true, Ordering::Relaxed);
+        self.epoch.get_or_init(|| None);
+        Ok(())
     }
 
     fn save_manifest(
@@ -597,24 +779,68 @@ impl WorkspaceStore {
                 skipped: skipped.to_owned(),
             })?
         };
-        let temporary = manifest.with_extension("toml.tmp");
-        let mut manifest_file = File::create(&temporary)?;
-        manifest_file.write_all(contents.as_bytes())?;
-        manifest_file.sync_all()?;
-        fs::rename(temporary, manifest)?;
+        let contents = if let Some(Some(epoch)) = self.epoch.get()
+            && manifest == self.manifest
+        {
+            format!("# lazydb-recovery: {epoch}\n{contents}")
+        } else {
+            contents
+        };
+        atomic_write(manifest, contents.as_bytes(), false)?;
         Ok(())
     }
 
     pub fn delete_sql_file(&self, id: Uuid) -> Result<(), WorkspaceError> {
-        if self
-            .recovery
-            .as_ref()
-            .is_some_and(|recovery| recovery.original_drafts.contains(&id))
-        {
-            // Both the save queue and deferred cleanup can reach this method.
-            // The original manifest must remain usable after manual repair.
+        let _lock = self.wait_for_lock()?;
+        self.delete_locked(id)
+    }
+
+    fn delete_locked(&self, id: Uuid) -> Result<(), WorkspaceError> {
+        if self.status.sql_issue.is_some() {
             return Ok(());
         }
+        if self.sql_seen.load(Ordering::Relaxed) || self.manifest.try_exists()? {
+            let current = self.load()?;
+            if current
+                .iter()
+                .any(|snapshot| snapshot.sql.iter().any(|(found, _)| *found == id))
+            {
+                return Ok(());
+            }
+            if self.recovery.is_some()
+                && let Some(original) = self.checked_original()?
+            {
+                let (snapshot, skipped) = self.parse_workspace(&original, true)?;
+                if snapshot.sql.iter().any(|(found, _)| *found == id)
+                    || skipped.iter().any(|row| row.console.id == id)
+                {
+                    return Ok(());
+                }
+            }
+        }
+        // A retained recovery can still be the only index of a draft after a
+        // return to the original. If in doubt, leave the file in place.
+        for path in self.recovery_paths()? {
+            if let Some(contents) = read_manifest(&path)? {
+                let mut file = RecoveryFile::parse(&contents)?;
+                file.restore_skipped();
+                if file
+                    .workspace
+                    .consoles
+                    .iter()
+                    .chain(
+                        file.workspace
+                            .profiles
+                            .iter()
+                            .flat_map(|profile| &profile.consoles),
+                    )
+                    .any(|row| row.id == id)
+                {
+                    return Ok(());
+                }
+            }
+        }
+        check_path(&self.sql_dir, true)?;
         let path = self.sql_dir.join(format!("{id}.sql"));
         match fs::remove_file(path) {
             Ok(()) => Ok(()),
@@ -625,6 +851,7 @@ impl WorkspaceStore {
 }
 
 fn read_manifest(path: &Path) -> Result<Option<String>, WorkspaceError> {
+    check_path(path, false)?;
     match fs::read_to_string(path) {
         Ok(contents) => Ok(Some(contents)),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
@@ -828,7 +1055,7 @@ pub fn validate_snapshot(snapshot: &WorkspaceSnapshot) -> Result<(), WorkspaceEr
 }
 
 fn validate_sql_file_path(console: &PersistedConsole) -> Result<(), WorkspaceError> {
-    if console.sql_file.as_path() != Path::new(&format!("{}.sql", console.id)) {
+    if console.sql_file.as_os_str() != format!("{}.sql", console.id).as_str() {
         return Err(WorkspaceError::Invalid(format!(
             "invalid SQL file for console {}",
             console.id

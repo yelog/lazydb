@@ -168,6 +168,47 @@ impl Keymap {
         if matches!(event.kind, KeyEventKind::Release) {
             return None;
         }
+        if let Some(Overlay::WorkspaceRecovery(view)) = &app.overlay {
+            use crate::model::workspace_recovery::RecoveryAction as Recovery;
+            use crate::persistence::workspace::recovery::Finish;
+            self.pending = None;
+            if view.busy
+                || event.kind == KeyEventKind::Repeat
+                    && !matches!(
+                        event.code,
+                        KeyCode::Down | KeyCode::Up | KeyCode::PageDown | KeyCode::PageUp
+                    )
+            {
+                return None;
+            }
+            if view.export.is_some()
+                && let Some(edit) = map_single_line_text_input_edit(event)
+            {
+                return Some(Action::WorkspaceRecovery(Recovery::Edit(edit)));
+            }
+            return Some(Action::WorkspaceRecovery(match event.code {
+                KeyCode::Esc => Recovery::Back,
+                KeyCode::Enter => Recovery::Enter,
+                KeyCode::Down | KeyCode::Char('j') => Recovery::Move(1),
+                KeyCode::Up | KeyCode::Char('k') => Recovery::Move(-1),
+                KeyCode::PageDown => Recovery::Move(5),
+                KeyCode::PageUp => Recovery::Move(-5),
+                KeyCode::Char('c') => Recovery::Copy,
+                KeyCode::Char('r') => Recovery::Retry,
+                KeyCode::Char('e') => Recovery::Export,
+                KeyCode::Char('m') => Recovery::Preview(Finish::Merge),
+                KeyCode::Char('o') => Recovery::Preview(Finish::Original),
+                KeyCode::Char('d') if event.modifiers.is_empty() => Recovery::Discard,
+                _ => return None,
+            }));
+        }
+        if matches!(app.overlay, Some(Overlay::WorkspaceSaveFailed { .. }))
+            && event.code == KeyCode::Char('e')
+        {
+            return Some(Action::WorkspaceRecovery(
+                crate::model::workspace_recovery::RecoveryAction::Export,
+            ));
+        }
         if app.omni.is_none()
             && let Some(Overlay::TextDetail(view)) = &app.overlay
         {
@@ -4567,6 +4608,16 @@ fn configured_command_action(command: &str, app: &App) -> Option<Action> {
 }
 
 pub fn map_paste(value: String, app: &App) -> Vec<Action> {
+    if let Some(Overlay::WorkspaceRecovery(view)) = &app.overlay {
+        return view
+            .export
+            .is_some()
+            .then_some(Action::WorkspaceRecovery(
+                crate::model::workspace_recovery::RecoveryAction::Paste(value),
+            ))
+            .into_iter()
+            .collect();
+    }
     if app.omni.is_none() && app.overlay == Some(Overlay::DataOperation) {
         return vec![Action::DataOperation(
             crate::model::data_ops::DataOperationAction::Paste(value),

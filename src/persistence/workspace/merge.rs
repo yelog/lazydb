@@ -2,8 +2,8 @@ use std::{
     borrow::Cow,
     collections::{HashMap, HashSet},
     fs,
-    io::Write,
     path::{Path, PathBuf},
+    sync::atomic::Ordering,
 };
 
 use sha2::{Digest, Sha256};
@@ -20,7 +20,7 @@ use crate::persistence::mongodb_workspace::{PersistedMongoConsole, PersistedMong
 // (which this editor has never displayed) as local deletions.
 #[derive(Default)]
 pub(crate) struct WorkspaceSession {
-    sql: WorkspaceSnapshot,
+    pub(super) sql: WorkspaceSnapshot,
     mongo: PersistedMongoWorkspace,
     notices: Vec<PathBuf>,
 }
@@ -34,21 +34,87 @@ impl WorkspaceSession {
         }
     }
 
+    // Retry appends newly readable documents to the current surface. Add
+    // those same IDs to the baseline so a subsequent deletion is intentional.
+    // Never acknowledge in-memory edits by replacing the baseline wholesale.
+    pub(super) fn record_retry(
+        &mut self,
+        sql: Option<&WorkspaceSnapshot>,
+        mongo: Option<&PersistedMongoWorkspace>,
+    ) {
+        if let Some(sql) = sql {
+            self.sql = merge_workspace(
+                &WorkspaceSnapshot::default(),
+                &self.sql,
+                sql,
+                &mut Vec::new(),
+            );
+        }
+        if let Some(mongo) = mongo {
+            self.mongo = merge_mongo(
+                &PersistedMongoWorkspace::default(),
+                &self.mongo,
+                mongo,
+                &mut Vec::new(),
+            );
+        }
+    }
+
+    #[cfg(test)]
     pub(crate) fn save(
         &mut self,
         store: &WorkspaceStore,
         local: WorkspaceSnapshot,
         mongo: PersistedMongoWorkspace,
     ) -> Result<Vec<PathBuf>, WorkspaceError> {
+        self.save_active(&mut store.clone(), local, mongo)
+    }
+
+    pub(crate) fn save_active(
+        &mut self,
+        store: &mut WorkspaceStore,
+        local: WorkspaceSnapshot,
+        mongo: PersistedMongoWorkspace,
+    ) -> Result<Vec<PathBuf>, WorkspaceError> {
+        if store.status.sql_issue.is_some() && store.status.mongo_issue.is_some() {
+            return Ok(Vec::new());
+        }
         let _lock = store.wait_for_lock()?;
+        // Keep the two durability domains independent even if damage occurs
+        // after startup. Advance only the baseline that was actually written.
+        let sql_result = if store.status.sql_issue.is_none() {
+            self.save_sql(store, local)
+        } else {
+            Ok(())
+        };
+        let mongo_result = if store.status.mongo_issue.is_none() {
+            self.save_mongo(store, mongo)
+        } else {
+            Ok(())
+        };
+        if let Err(error) = &sql_result
+            && !error.is_retryable()
+        {
+            store.status.sql_issue = Some(error.to_string());
+        }
+        if let Err(error) = &mongo_result
+            && !error.is_retryable()
+        {
+            store.status.mongo_issue = Some(error.to_string());
+        }
+        sql_result?;
+        mongo_result?;
+        Ok(std::mem::take(&mut self.notices))
+    }
+
+    pub(super) fn save_sql(
+        &mut self,
+        store: &WorkspaceStore,
+        local: WorkspaceSnapshot,
+    ) -> Result<(), WorkspaceError> {
         validate_snapshot(&local)?;
         validate_snapshot(&self.sql)?;
-        mongo.validate()?;
-        self.mongo.validate()?;
         let disk = store.load()?.unwrap_or_default();
-        let mongo_store = store.mongodb_store();
-        let _mongo_lock = mongo_store.lock()?;
-        let disk_mongo = mongo_store.load()?.unwrap_or_default();
         let mut backups = Vec::new();
         let merged = if disk == self.sql {
             Cow::Borrowed(&local)
@@ -57,26 +123,9 @@ impl WorkspaceSession {
         } else {
             Cow::Owned(merge_workspace(&self.sql, &local, &disk, &mut backups))
         };
-        let merged_mongo = if disk_mongo == self.mongo {
-            Cow::Borrowed(&mongo)
-        } else if mongo == self.mongo {
-            Cow::Borrowed(&disk_mongo)
-        } else {
-            Cow::Owned(merge_mongo(&self.mongo, &mongo, &disk_mongo, &mut backups))
-        };
         validate_snapshot(&merged)?;
-
-        // Preserve the existing version before changing either body or manifest.
-        // Content-addressed names make a retry after partial success idempotent.
-        for backup in backups {
-            let path = backup.persist(store)?;
-            if !self.notices.contains(&path) {
-                self.notices.push(path);
-            }
-        }
-        store.save(&merged)?;
-        // Only clean up local deletions. Another window may have excluded
-        // an unreadable draft during recovery and left its file in place.
+        self.archive(store, backups)?;
+        store.save_locked(&merged)?;
         let kept = merged
             .sql
             .iter()
@@ -85,17 +134,47 @@ impl WorkspaceSession {
             .collect::<HashSet<_>>();
         for (id, _) in &self.sql.sql {
             if !kept.contains(id) {
-                store.delete_sql_file(*id)?;
+                store.delete_locked(*id)?;
             }
         }
         self.sql = local;
-        // SQL-only saves leave the Mongo manifest and command files untouched.
-        // A local edit still outstanding after a partial save retries cleanup.
-        if mongo != self.mongo || *merged_mongo != disk_mongo {
-            mongo_store.save_changes(&merged_mongo, Some(&disk_mongo))?;
+        Ok(())
+    }
+
+    fn save_mongo(
+        &mut self,
+        store: &WorkspaceStore,
+        mongo: PersistedMongoWorkspace,
+    ) -> Result<(), WorkspaceError> {
+        if mongo == self.mongo {
+            return Ok(());
         }
+        mongo.validate()?;
+        self.mongo.validate()?;
+        let mongo_store = store.mongodb_store();
+        let _mongo_lock = mongo_store.lock()?;
+        let disk = store.read_mongo()?.unwrap_or_default();
+        let mut backups = Vec::new();
+        let merged = merge_mongo(&self.mongo, &mongo, &disk, &mut backups);
+        self.archive(store, backups)?;
+        mongo_store.save_changes(&merged, Some(&disk))?;
+        store.mongo_seen.store(true, Ordering::Relaxed);
         self.mongo = mongo;
-        Ok(std::mem::take(&mut self.notices))
+        Ok(())
+    }
+
+    fn archive(
+        &mut self,
+        store: &WorkspaceStore,
+        backups: Vec<Backup>,
+    ) -> Result<(), WorkspaceError> {
+        for backup in backups {
+            let path = backup.persist(store)?;
+            if !self.notices.contains(&path) {
+                self.notices.push(path);
+            }
+        }
+        Ok(())
     }
 }
 
@@ -123,18 +202,15 @@ impl Backup {
             .parent()
             .unwrap_or(Path::new("."))
             .join("conflicts");
+        super::files::check_path(&directory, true)?;
         fs::create_dir_all(&directory)?;
         let digest = Sha256::digest(self.text.as_bytes());
         let path = directory.join(format!("{}-{digest:x}.{}", self.stem, self.extension));
+        super::files::check_path(&path, false)?;
         if fs::read(&path).ok().as_deref() == Some(self.text.as_bytes()) {
             return Ok(path);
         }
-        let mut temp = tempfile::NamedTempFile::new_in(&directory)?;
-        temp.write_all(self.text.as_bytes())?;
-        temp.as_file().sync_all()?;
-        temp.persist_noclobber(&path).map_err(|error| error.error)?;
-        #[cfg(unix)]
-        fs::File::open(directory)?.sync_all()?;
+        super::files::atomic_write(&path, self.text.as_bytes(), true)?;
         Ok(path)
     }
 }
@@ -578,18 +654,18 @@ mod tests {
         assert_eq!(partial.load().unwrap(), Some(snapshot));
         assert_eq!(fs::read_to_string(&store.manifest).unwrap(), original);
 
-        // Restoring all original files makes the primary usable again.
+        // Full repair still opens recovery until the user reviews the diff.
         fs::write(missing_file, "restored").unwrap();
-        let previous = fs::read(&recovery).unwrap();
         let mut repaired = old_window;
         let loaded = repaired.load_session().unwrap();
-        assert!(repaired.recovery.is_none());
+        assert!(repaired.recovery.is_some());
         assert!(loaded.warning.unwrap().contains(recovery.to_str().unwrap()));
         let sql = loaded.sql.unwrap().sql;
         assert!(sql.contains(&(missing, "restored".into())));
         assert!(sql.contains(&(invalid, "fixed".into())));
-        assert!(sql.contains(&(healthy, "SELECT 2".into())));
-        assert_eq!(fs::read(recovery).unwrap(), previous);
+        assert!(!sql.iter().any(|(id, _)| *id == healthy));
+        assert!(sql.contains(&(extra, "SELECT 3".into())));
+        assert!(recovery.exists());
         assert_eq!(
             fs::read_to_string(store.sql_dir.join(format!("{extra}.sql"))).unwrap(),
             "SELECT 3"
@@ -602,7 +678,7 @@ mod tests {
         let mut first = store(temp.path());
         let lost = Uuid::new_v4();
         first.save(&sql_doc(lost, "lost")).unwrap();
-        first.delete_sql_file(lost).unwrap();
+        fs::remove_file(first.sql_dir.join(format!("{lost}.sql"))).unwrap();
         let original = fs::read(&first.manifest).unwrap();
         first.load_session().unwrap();
         let extra = Uuid::new_v4();
@@ -652,7 +728,7 @@ mod tests {
         let mut st = store(temp.path());
         let lost = Uuid::new_v4();
         st.save(&sql_doc(lost, "missing")).unwrap();
-        st.delete_sql_file(lost).unwrap();
+        fs::remove_file(st.sql_dir.join(format!("{lost}.sql"))).unwrap();
         let original = fs::read(&st.manifest).unwrap();
         let loaded = st.load_session().unwrap().sql.unwrap();
         let mut session = WorkspaceSession::new(loaded.clone(), Default::default());
@@ -675,7 +751,7 @@ mod tests {
         let mut st = store(temp.path());
         let lost = Uuid::new_v4();
         st.save(&sql_doc(lost, "missing")).unwrap();
-        st.delete_sql_file(lost).unwrap();
+        fs::remove_file(st.sql_dir.join(format!("{lost}.sql"))).unwrap();
         let empty = st.load_session().unwrap();
         assert!(empty.sql.unwrap().consoles.is_empty());
         let first = st.active_manifest().to_path_buf();
@@ -741,14 +817,14 @@ mod tests {
         a.save(&st, a_sql.clone(), a_mongo.clone()).unwrap();
 
         // Fail after the SQL portion and conflict recovery copies have landed.
-        let temp_manifest = temp.path().join("mongodb/workspace.toml.tmp");
-        fs::create_dir(&temp_manifest).unwrap();
+        super::super::files::INTERRUPT
+            .set(Some((temp.path().join("mongodb/workspace.toml"), false)));
         let b_sql = sql_doc(id, "second editor");
         let mut b_mongo = mongo_doc(id, "second mongo");
         b_mongo.consoles[0].open = false;
         let error = b.save(&st, b_sql.clone(), b_mongo.clone()).unwrap_err();
         assert!(error.is_retryable());
-        fs::remove_dir(&temp_manifest).unwrap();
+
         let saved = b.save(&st, b_sql, b_mongo).unwrap();
         assert_eq!(saved.len(), 2);
         assert!(

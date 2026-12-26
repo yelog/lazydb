@@ -1,9 +1,5 @@
-use std::{
-    collections::HashSet,
-    fs::{self, File},
-    io::Write,
-    path::{Path, PathBuf},
-};
+use super::workspace::files::{atomic_write, check_path};
+use std::{collections::HashSet, fs, path::PathBuf};
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -71,6 +67,7 @@ impl MongoWorkspaceStore {
     }
 
     pub(crate) fn lock(&self) -> Result<super::workspace::WorkspaceLock, MongoWorkspaceError> {
+        check_path(&self.directory, true)?;
         Ok(super::workspace::wait_for_file_lock(
             &self.directory.join("workspace.lock"),
         )?)
@@ -78,7 +75,8 @@ impl MongoWorkspaceStore {
 
     pub fn save(&self, snapshot: &PersistedMongoWorkspace) -> Result<(), MongoWorkspaceError> {
         let _lock = self.lock()?;
-        self.save_changes(snapshot, None)
+        let current = self.load()?;
+        self.save_changes(snapshot, current.as_ref())
     }
 
     pub(crate) fn save_changes(
@@ -100,10 +98,12 @@ impl MongoWorkspaceStore {
             .map(|(id, text)| (*id, text))
             .collect::<std::collections::HashMap<_, _>>();
         let expected = snapshot.validate()?;
+        check_path(&self.directory, true)?;
         fs::create_dir_all(&self.directory)?;
         for console in &snapshot.consoles {
             let command = commands[&console.id];
             let path = self.directory.join(&console.command_file);
+            check_path(&path, false)?;
             let unchanged = match &previous_commands {
                 Some(previous) => previous.get(&console.id).copied() == Some(command),
                 None => fs::read_to_string(&path).ok().as_ref() == Some(command),
@@ -111,11 +111,7 @@ impl MongoWorkspaceStore {
             if unchanged {
                 continue;
             }
-            let temporary = path.with_extension("json.tmp");
-            let mut file = File::create(&temporary)?;
-            file.write_all(command.as_bytes())?;
-            file.sync_all()?;
-            fs::rename(temporary, path)?;
+            atomic_write(&path, command.as_bytes(), false)?;
         }
         #[derive(Serialize)]
         struct Manifest<'a> {
@@ -123,28 +119,21 @@ impl MongoWorkspaceStore {
         }
         if previous.is_none_or(|workspace| workspace.consoles != snapshot.consoles) {
             let manifest = self.directory.join("workspace.toml");
-            let temporary = self.directory.join("workspace.toml.tmp");
-            let mut file = File::create(&temporary)?;
-            file.write_all(
-                toml::to_string_pretty(&Manifest {
-                    consoles: &snapshot.consoles,
-                })?
-                .as_bytes(),
-            )?;
-            file.sync_all()?;
-            fs::rename(temporary, manifest)?;
+            let contents = toml::to_string_pretty(&Manifest {
+                consoles: &snapshot.consoles,
+            })?;
+            atomic_write(&manifest, contents.as_bytes(), false)?;
         }
-        for entry in fs::read_dir(&self.directory)? {
-            let entry = entry?;
-            let name = entry.file_name();
-            if let Some((id, stem)) = name
-                .to_str()
-                .and_then(|s| s.strip_suffix(".mongodb.json"))
-                .and_then(|stem| Uuid::parse_str(stem).ok().map(|id| (id, stem)))
-                && id.to_string() == stem
-                && !expected.contains(&id)
-            {
-                fs::remove_file(entry.path())?;
+        // A UUID-shaped file may be the only surviving copy of a draft. Only
+        // unlink entries explicitly removed from the validated previous index.
+        for console in previous
+            .into_iter()
+            .flat_map(|workspace| &workspace.consoles)
+        {
+            if !expected.contains(&console.id) {
+                let path = self.directory.join(&console.command_file);
+                check_path(&path, false)?;
+                fs::remove_file(path)?;
             }
         }
         Ok(())
@@ -152,13 +141,29 @@ impl MongoWorkspaceStore {
 
     pub fn load(&self) -> Result<Option<PersistedMongoWorkspace>, MongoWorkspaceError> {
         #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
         struct Manifest {
             consoles: Vec<PersistedMongoConsole>,
         }
+        check_path(&self.directory, true)?;
         let path = self.directory.join("workspace.toml");
+        check_path(&path, false)?;
         let text = match fs::read_to_string(path) {
             Ok(text) => text,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                if self.directory.try_exists()? {
+                    for entry in fs::read_dir(&self.directory)? {
+                        if entry?
+                            .file_name()
+                            .to_string_lossy()
+                            .ends_with(".mongodb.json")
+                        {
+                            return Err(MongoWorkspaceError::InvalidCommands);
+                        }
+                    }
+                }
+                return Ok(None);
+            }
             Err(error) => return Err(error.into()),
         };
         let manifest: Manifest = toml::from_str(&text)?;
@@ -168,6 +173,7 @@ impl MongoWorkspaceStore {
         };
         for console in &snapshot.consoles {
             validate_path(console)?;
+            check_path(&self.directory.join(&console.command_file), false)?;
             snapshot.commands.push((
                 console.id,
                 fs::read_to_string(self.directory.join(&console.command_file))?,
@@ -206,11 +212,12 @@ impl MongoWorkspaceStore {
             .iter()
             .position(|console| console.id == id)
         {
+            let previous = snapshot.clone();
             snapshot.consoles.remove(index);
             snapshot
                 .commands
                 .retain(|(command_id, _)| *command_id != id);
-            self.save_changes(&snapshot, None)?;
+            self.save_changes(&snapshot, Some(&previous))?;
         } else {
             // A previous attempt may have published the manifest before unlink failed.
             match fs::remove_file(self.directory.join(format!("{id}.mongodb.json"))) {
@@ -224,7 +231,7 @@ impl MongoWorkspaceStore {
 }
 
 fn validate_path(console: &PersistedMongoConsole) -> Result<(), MongoWorkspaceError> {
-    if console.command_file.as_path() != Path::new(&format!("{}.mongodb.json", console.id)) {
+    if console.command_file.as_os_str() != format!("{}.mongodb.json", console.id).as_str() {
         return Err(MongoWorkspaceError::InvalidPath(console.id));
     }
     Ok(())

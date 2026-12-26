@@ -10,6 +10,7 @@ mod leave;
 mod persistence;
 mod query_preview;
 mod query_result_edit;
+mod recovery;
 mod relation_edit;
 mod relations;
 mod transactions;
@@ -469,6 +470,8 @@ pub struct App {
     console_manager_origin_target: Option<ExecutionTarget>,
     workspaces: HashMap<Uuid, ConnectionWorkspace>,
     workspace_focus: HashMap<Uuid, Focus>,
+    pub(crate) workspace_status: crate::persistence::workspace::recovery::WorkspaceStatus,
+    pending_workspace_recovery: Option<recovery::PendingRecovery>,
     workspace_save: crate::model::workspace_save::SaveState,
     pending_sql_deletions: HashMap<u64, Vec<Uuid>>,
     closed_mongo_consoles: Vec<(
@@ -1299,6 +1302,8 @@ impl App {
             console_manager_origin_target: None,
             workspaces: HashMap::new(),
             workspace_focus: HashMap::new(),
+            workspace_status: Default::default(),
+            pending_workspace_recovery: None,
             workspace_save: Default::default(),
             pending_sql_deletions: HashMap::new(),
             closed_mongo_consoles: Vec::new(),
@@ -1727,11 +1732,14 @@ impl App {
         let Some(id) = self.placeholder_console_id.take() else {
             return;
         };
+        if !self.untouched_placeholder(id) {
+            return;
+        }
+        let active = self.active_tab_id();
         self.tabs.retain(|tab| tab.id() != id);
         self.sql_editors.retain(|record| record.id != id);
         self.editor.close_console(id);
-        self.active_tab = self
-            .active_tab_id()
+        self.active_tab = active
             .and_then(|active_id| self.tabs.iter().position(|tab| tab.id() == active_id))
             .unwrap_or(0)
             .min(self.tabs.len().saturating_sub(1));
@@ -3906,6 +3914,9 @@ impl App {
                 self.update(Action::OpenTransactionControl)
             }
             UserIntent::ReturnToPreviousLocation => self.return_to_previous_location(),
+            UserIntent::OpenWorkspaceRecovery => {
+                self.update_recovery(crate::model::workspace_recovery::RecoveryAction::Open)
+            }
             UserIntent::OpenNotificationHistory => self.update(Action::OpenNotificationHistory),
             UserIntent::OpenUpdateCenter => self.update(Action::OpenUpdateCenter),
             UserIntent::FocusExplorer => self.update(Action::Focus(Focus::Explorer)),
@@ -4143,6 +4154,12 @@ impl App {
     }
 
     pub fn update(&mut self, action: Action) -> Vec<Command> {
+        if self.pending_workspace_recovery.is_some()
+            && matches!(action, Action::Quit | Action::RestartForUpdate)
+        {
+            self.notify_warning("Workspace", "Wait for workspace recovery to finish");
+            return Vec::new();
+        }
         if matches!(action, Action::RedisPreviewTick) && self.redis_preview_schedulers.is_empty() {
             return Vec::new();
         }
@@ -4206,7 +4223,7 @@ impl App {
             self.cancel_editor_leader();
         }
         let review_session = self.review_preview_session_id();
-        let commands = match action {
+        let mut commands = match action {
             Action::DataOperation(action) => self.update_data_operation(action),
             Action::ExecuteHelpShortcut(id) => self.execute_help_shortcut(id),
             Action::OmniConfirm => self.confirm_omni_item(),
@@ -4215,6 +4232,7 @@ impl App {
             }
             action => self.update_inner(action),
         };
+        self.defer_recovery_saves(&mut commands);
         if leader_context
             != (
                 self.focus,
@@ -5915,6 +5933,7 @@ impl App {
                 }
                 Vec::new()
             }
+            Action::WorkspaceRecovery(action) => self.update_recovery(action),
             Action::WorkspaceSaveWarning(message) => {
                 self.notify_warning("Workspace", message);
                 Vec::new()
@@ -7529,11 +7548,17 @@ impl App {
                     self.notify_error("Update", "The updated launcher path is unavailable");
                     return Vec::new();
                 };
+                if self.review_before_leaving(DeferredIntent::Restart) {
+                    return Vec::new();
+                }
                 match self.workspace_exit_check() {
                     WorkspaceExitCheck::Ready => {
+                        if self.guard_memory_drafts(DeferredIntent::Restart) {
+                            return Vec::new();
+                        }
                         self.overlay = None;
                         self.restart_path = Some(path);
-                        self.should_quit = true;
+                        return self.persist_before_quit();
                     }
                     WorkspaceExitCheck::Running => self.notify_warning(
                         "Update",
@@ -8101,6 +8126,7 @@ impl App {
                 }
                 if matches!(self.overlay, Some(Overlay::WorkspaceSaveFailed { .. })) {
                     self.overlay = None;
+                    self.restart_path = None;
                     self.workspace_save_closing = false;
                     self.workspace_quit_save = crate::model::workspace_save::QuitSaveState::Idle;
                     return Vec::new();
@@ -18846,13 +18872,10 @@ impl App {
                 }
                 match self.workspace_exit_check() {
                     WorkspaceExitCheck::Ready => {
-                        let command = self.persist_workspace_command();
-                        let revision = self.workspace_save.current_revision;
-                        self.workspace_save_closing = true;
-                        self.workspace_quit_save =
-                            crate::model::workspace_save::QuitSaveState::Saving { revision };
-                        self.workspace_save.begin_closing();
-                        vec![command, Command::FlushWorkspace { revision }]
+                        if self.guard_memory_drafts(DeferredIntent::Quit) {
+                            return Vec::new();
+                        }
+                        self.persist_before_quit()
                     }
                     WorkspaceExitCheck::Running => {
                         self.notify_warning(
@@ -19375,10 +19398,15 @@ impl App {
             self.notify_warning("Console", format!("console name already exists: {name}"));
             return Vec::new();
         }
-        self.create_sql_editor_named_with_fallback(name, None, false);
+        self.open_detached_sql_draft(name, "");
+        vec![self.persist_workspace_command()]
+    }
+
+    pub(crate) fn open_detached_sql_draft(&mut self, name: String, sql: &str) -> Uuid {
+        let id = self.create_sql_editor_with_text(name, None, sql);
         self.active_tab = self.tabs.len().saturating_sub(1);
         self.focus = Focus::Editor;
-        vec![self.persist_workspace_command()]
+        id
     }
 
     fn create_and_activate_sql_editor_named(&mut self, name: String) -> Vec<Command> {
@@ -19456,22 +19484,22 @@ impl App {
     }
 
     fn create_sql_editor_named(&mut self, name: String, default_target: Option<ExecutionTarget>) {
-        self.create_sql_editor_named_with_fallback(name, default_target, true);
+        let target = default_target
+            .filter(|target| self.is_sql_editor_target(target))
+            .or_else(|| self.default_console_target());
+        self.create_sql_editor_with_text(name, target, "");
     }
 
-    fn create_sql_editor_named_with_fallback(
+    fn create_sql_editor_with_text(
         &mut self,
         name: String,
-        default_target: Option<ExecutionTarget>,
-        fallback_to_default_target: bool,
-    ) {
+        target: Option<ExecutionTarget>,
+        sql: &str,
+    ) -> Uuid {
         let mut tab = ConsoleTab::new(name);
-        tab.execution_target = default_target.filter(|target| self.is_sql_editor_target(target));
-        if fallback_to_default_target && tab.execution_target.is_none() {
-            tab.execution_target = self.default_console_target();
-        }
+        tab.execution_target = target;
         let id = tab.id;
-        self.editor.open_console(id, "");
+        self.editor.open_console(id, sql);
         self.editor.open_read_only(tab.output_editor_id, "");
         self.sql_editors.push(ConsoleRecord {
             id,
@@ -19481,6 +19509,7 @@ impl App {
             open: true,
         });
         self.tabs.push(WorkspaceTab::Sql(tab));
+        id
     }
 
     fn default_console_target(&self) -> Option<ExecutionTarget> {

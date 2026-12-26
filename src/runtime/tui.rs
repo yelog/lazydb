@@ -206,6 +206,7 @@ pub async fn run_tui(cli: Cli) -> Result<RunOutcome> {
             ),
         );
     }
+    app.workspace_status = workspace_store.status.clone();
     if let Some(sql) = workspace.sql {
         app.restore_workspace(sql, startup.selected);
     }
@@ -238,13 +239,12 @@ pub async fn run_tui(cli: Cli) -> Result<RunOutcome> {
     if cli.read_only {
         runtime.set_data_operation_write_policy(crate::agent::policy::WritePolicy::Deny);
     }
-    let history_store = crate::persistence::sql_history::HistoryStore::open(paths.history_file())
-        .await
-        .context("failed to open SQL history database")?;
-    runtime.set_history_recorder(crate::history::HistoryRecorder::default_capacity(
-        history_store.clone(),
-    ));
-    runtime.set_history_store(history_store);
+    if let Err(error) = runtime.open_tui_history(paths.history_file()).await {
+        app.notify_warning(
+            "SQL history",
+            format!("History unavailable. Queries will not be recorded. Open F7 to retry. {error}"),
+        );
+    }
     runtime.install_workspace_store(
         workspace_store,
         WorkspaceSession::new(app.workspace_snapshot(), app.mongo_workspace_snapshot()),

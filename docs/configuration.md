@@ -642,36 +642,61 @@ Closing a console keeps its draft on disk.
 
 ### Missing SQL drafts
 
-For workspace versions 3 and later, LazyDB opens the healthy drafts when a
-SQL file is missing or contains invalid UTF-8. The **Workspace recovery**
-warning lists the skipped files and the path to
-`workspace.recovery-<SHA256>.toml`. Press `F8` to review it. LazyDB leaves
-`workspace.toml` and the damaged files in place. Saves update the recovery
-manifest and the usual `sql/` files. Deleting a console during recovery keeps
-its SQL file if the original manifest still references it.
+When a SQL file is missing or contains invalid UTF-8, LazyDB opens the
+readable drafts. The footer shows how many drafts are available and missing.
+Press `F8` to see the skipped files and the path to
+`workspace.recovery-<SHA256>.toml`. The hash identifies the exact original
+manifest. Drafts created during recovery remain visible after a restart,
+including after you repair the last missing file. Deleting a draft during
+recovery keeps it out of the recovered workspace.
 
-The recovery manifest keeps the names, IDs and tab state of unreadable
-drafts under `[[skipped]]`, including drafts created during recovery.
-LazyDB checks them again on each launch. Repairing just one file brings that
-console back even if other drafts are still missing. Consoles you deleted
-stay out of the recovery workspace. A window opened before the damage or
-using an older list of skipped drafts will report a save error. Copy any
-unsaved edits out of those windows before closing them.
+**Both manifests share the same SQL files.** Editing an existing draft
+changes its saved text in both views. Returning to the original restores
+the catalog and metadata only. It cannot undo edits to the shared files or
+recover text that was never saved.
 
-The recovery filename uses the original manifest's SHA-256 digest. LazyDB
-reuses it while that exact manifest still references broken drafts. Close
-all windows and back up the workspace directory before choosing how to
-finish recovery.
+Open `F2` and search for **Workspace Recovery**.
 
-- **Restore the original workspace.** Put all missing or repaired UTF-8 files
-  back under their original names in `sql/`. The next launch uses the
-  original manifest. Queries created during recovery remain in `sql/`.
-  Find their names and IDs in the retained recovery manifest and copy their
-  text into new consoles if needed.
-- **Keep the recovered workspace.** Review the recovery manifest, rename
-  `workspace.toml` to an unused backup name, then copy the recovery manifest
-  to `workspace.toml`. Missing drafts stay excluded. Check execution history
-  (`F7`) or your own backups for missing SQL text.
+- Use `↑` / `↓` to select a draft. `Enter` shows its path and readable text.
+  SQL conflict copies appear under their original UUID. Press `c` in the
+  preview to create a new, unbound SQL draft. Nothing runs or reconnects.
+  For missing text, also check backups or a previous execution in `F7`.
+- Restore the missing UTF-8 files under their original names and press `r`
+  to retry. LazyDB also retries at startup. The recovery manifest retains
+  the names, UUIDs and tab state of unreadable drafts under `[[skipped]]`.
+- Press `e` to export. The destination defaults to your home folder.
+  To choose a different folder, press `Ctrl-u` to clear the field and enter
+  an existing writable path. LazyDB creates a new `lazydb-drafts-*` directory containing readable drafts as plain text and
+  an `index.toml` mapping their new filenames to names, original UUIDs and
+  sources. Treat the export as sensitive. Export works during partial
+  recovery and includes in-memory edits.
+- After repairing all files, press `m` to preview the merged workspace or
+  `o` to preview returning to the original. Review additions, deletions,
+  renames, tab state and target changes. Returning hides recovery-only
+  drafts. Merging keeps distinct UUIDs even when names match and creates
+  unbound copies for competing SQL text under one UUID.
+- Press `Esc` to continue recovery, or `Enter` on a preview to confirm it.
+  LazyDB checks for intervening changes under the lock, backs up both
+  manifests in `conflicts/`, syncs new copies, then atomically publishes
+  the primary manifest. A generation comment prevents a retained recovery
+  file from being selected again when metadata is identical. Original
+  recovery materials remain on disk. A stale preview requires a new review.
+
+### Memory-only drafts
+
+If a manifest is unreadable, newer than supported, contains unsafe paths,
+or unexpectedly disappears, the affected workspace switches to **MEMORY
+ONLY**. SQL and MongoDB drafts are independent. A failed shared lock
+disables both. LazyDB leaves affected drafts untouched and skips cleanup.
+A missing primary next to existing drafts or recovery files is treated
+as damage. A new workspace starts normally in an empty directory.
+
+The footer identifies the affected drafts. This changes draft persistence
+only. Database permissions and query execution still follow your connection.
+Use **Workspace Recovery** to retry or export. Closing an affected tab or
+quitting offers `Enter` / `Esc` to stay, `e` to export before continuing, and
+`d` to continue without saving the affected drafts. An export failure keeps
+the editor content available. A failed quit save also offers `e` to export.
 
 ### Concurrent windows
 
@@ -684,8 +709,9 @@ a draft that another window has edited also saves the other window's text.
 The Workspace notification gives the recovery file's path. Recovery files
 are plain text in `conflicts/` beside `workspace.toml`, with names of the form
 `<UUID>-<SHA256>.sql` or `<UUID>-<SHA256>.mongodb.json`. Open the file in a
-text editor and copy its contents into a new SQL or MongoDB console to keep
-both versions as editable drafts. The files remain available after a restart.
+text editor or preview a verified SQL copy in **Workspace Recovery**. The
+files remain available after a restart. A stale window must reload recovery
+before saving. Delayed deletions check the latest references under lock.
 
 ## Installation Updates
 

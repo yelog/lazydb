@@ -1790,6 +1790,7 @@ pub enum Action {
         column: usize,
     },
     ToggleResultView,
+    WorkspaceRecovery(crate::model::workspace_recovery::RecoveryAction),
     WorkspaceSaveWarning(String),
     WorkspaceSaveSucceeded {
         revision: u64,
@@ -1839,6 +1840,7 @@ impl Action {
                 | Self::SqlEditorListInputUndo
                 | Self::SqlEditorListInputRedo
                 | Self::SqlEditorListCancel
+                | Self::WorkspaceRecovery(_)
                 | Self::ActivateSqlEditor(_)
         )
     }
@@ -2229,6 +2231,11 @@ pub enum Command {
         tab_id: Uuid,
         query_generation: u64,
         transaction_generation: u64,
+    },
+    RecoverWorkspace {
+        request: crate::persistence::workspace::recovery::Request,
+        snapshot: crate::persistence::workspace::WorkspaceSnapshot,
+        mongo: crate::persistence::mongodb_workspace::PersistedMongoWorkspace,
     },
     PersistWorkspace {
         revision: u64,

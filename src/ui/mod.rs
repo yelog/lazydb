@@ -40,6 +40,7 @@ pub mod text_detail;
 pub mod text_selection;
 pub mod theme;
 pub(crate) mod update;
+mod workspace_recovery;
 
 use crate::profile::DatabaseKind;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -1550,9 +1551,16 @@ fn render_with_state_at(
     if let Some(sequence) = sequence {
         render_key_sequence_popup(frame, area, app, theme, sequence);
     }
+    // A toast must never hide a target, a recovery diff or the action the
+    // user is about to confirm. The notifications remain available in F8.
     if !matches!(
         app.overlay,
-        Some(Overlay::NotificationHistory(_) | Overlay::NotificationDetail(_))
+        Some(
+            Overlay::NotificationHistory(_)
+                | Overlay::NotificationDetail(_)
+                | Overlay::WorkspaceRecovery(_)
+                | Overlay::WorkspaceSaveFailed { .. }
+        )
     ) {
         notifications::render(frame, area, app, theme, state, icons);
     }
@@ -1895,7 +1903,9 @@ fn overlay_key(overlay: &Overlay) -> animation::OverlayKey {
         Overlay::ProfileGroup(_) => animation::OverlayKey::ProfileGroup,
         Overlay::ExplorerAdd(_) => animation::OverlayKey::ExplorerAdd,
         Overlay::Message { .. } => animation::OverlayKey::Message,
-        Overlay::WorkspaceSaveFailed { .. } => animation::OverlayKey::WorkspaceSaveFailed,
+        Overlay::WorkspaceRecovery(_) | Overlay::WorkspaceSaveFailed { .. } => {
+            animation::OverlayKey::WorkspaceSaveFailed
+        }
         Overlay::SubstituteConfirm { .. } => animation::OverlayKey::SubstituteConfirm,
         Overlay::ExecutionConfirm { .. } => animation::OverlayKey::ExecutionConfirm,
         Overlay::PrincipalMutationConfirm { .. } => animation::OverlayKey::ExecutionConfirm,
@@ -5261,6 +5271,9 @@ fn render_overlay(
             options,
         } => render_profile_access(frame, area, app, *profile_id, *selected, options, theme),
         Overlay::Message { title, body } => render_message(frame, area, title, body, theme),
+        Overlay::WorkspaceRecovery(view) => {
+            workspace_recovery::render(frame, area, app, view, theme)
+        }
         Overlay::WorkspaceSaveFailed {
             revision,
             message,
@@ -8164,9 +8177,9 @@ fn render_workspace_save_failed(
         });
     }
     let hint = if retryable {
-        "Tab switch   Enter activate   r retry   d quit   Esc stay"
+        "e export   r retry   d quit   Esc stay   Tab switch   Enter activate"
     } else {
-        "Tab switch   Enter activate   d quit   Esc stay"
+        "e export   d quit   Esc stay   Tab switch   Enter activate"
     };
     frame.render_widget(
         Paragraph::new(hint).style(Style::new().fg(theme.muted)),

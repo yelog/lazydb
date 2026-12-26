@@ -125,8 +125,7 @@ type WorkspaceRevision = (
 );
 
 struct WorkspaceSaveQueue {
-    session: Arc<StdMutex<WorkspaceSession>>,
-    store: WorkspaceStore,
+    session: Arc<StdMutex<(WorkspaceStore, WorkspaceSession)>>,
     pending: Option<WorkspaceRevision>,
     failed: Option<WorkspaceRevision>,
     active: Option<JoinHandle<()>>,
@@ -138,8 +137,7 @@ struct WorkspaceSaveQueue {
 impl WorkspaceSaveQueue {
     fn new(store: WorkspaceStore, session: WorkspaceSession) -> Self {
         Self {
-            session: Arc::new(StdMutex::new(session)),
-            store,
+            session: Arc::new(StdMutex::new((store, session))),
             pending: None,
             failed: None,
             active: None,
@@ -179,15 +177,23 @@ impl WorkspaceSaveQueue {
             }
             return;
         };
-        let store = self.store.clone();
         let session = Arc::clone(&self.session);
+        let status_sender = sender.clone();
         self.failed = Some((revision, snapshot.clone(), mongo_snapshot.clone()));
         self.active = Some(tokio::spawn(async move {
             let result = tokio::task::spawn_blocking(move || {
-                session
-                    .lock()
-                    .expect("workspace session mutex poisoned")
-                    .save(&store, snapshot, mongo_snapshot)
+                let mut guard = session.lock().expect("workspace session mutex poisoned");
+                let (store, session) = &mut *guard;
+                let before = store.status.clone();
+                let result = session.save_active(store, snapshot, mongo_snapshot);
+                if before != store.status {
+                    let _ = status_sender.send(Action::WorkspaceRecovery(
+                        crate::model::workspace_recovery::RecoveryAction::Status(
+                            store.status.clone(),
+                        ),
+                    ));
+                }
+                result
             })
             .await
             .unwrap_or_else(|error| {
@@ -245,12 +251,17 @@ impl WorkspaceSaveQueue {
     }
 }
 
+#[derive(Clone)]
+struct HistoryRetry {
+    path: std::path::PathBuf,
+    store: std::sync::Arc<tokio::sync::OnceCell<crate::persistence::sql_history::HistoryStore>>,
+}
+
 pub struct Runtime {
     catalog_cache: crate::catalog_cache::CatalogCache,
     data_operations: data_ops::DataOperationsRuntime,
     registry: Arc<Mutex<ProfileRegistry>>,
     profile_store: ProfileStore,
-    workspace_store: Option<WorkspaceStore>,
     mongo_workspace_store: Option<crate::persistence::mongodb_workspace::MongoWorkspaceStore>,
     settings_store: Option<crate::persistence::settings::SettingsStore>,
     workspace_save: Option<WorkspaceSaveQueue>,
@@ -311,6 +322,9 @@ pub struct Runtime {
     clipboard: crate::config::ClipboardConfig,
     history_recorder: Option<crate::history::HistoryRecorder>,
     history_store: Option<crate::persistence::sql_history::HistoryStore>,
+    // Only present while startup history is unavailable. F7 retries share an
+    // open attempt, without queuing SQL executed during the outage.
+    history_retry: Option<HistoryRetry>,
     mongo_transaction_workers: std::sync::Arc<
         StdMutex<
             HashMap<
@@ -394,7 +408,6 @@ impl Runtime {
                 startup_password,
             })),
             profile_store,
-            workspace_store: None,
             mongo_workspace_store: None,
             settings_store: None,
             workspace_save: None,
@@ -441,8 +454,36 @@ impl Runtime {
             },
             history_recorder: None,
             history_store: None,
+            history_retry: None,
             mongo_transaction_workers,
         }
+    }
+
+    async fn open_tui_history(
+        &mut self,
+        path: std::path::PathBuf,
+    ) -> Result<(), crate::persistence::sql_history::HistoryStoreError> {
+        match crate::persistence::sql_history::HistoryStore::open(&path).await {
+            Ok(store) => {
+                self.install_tui_history(store);
+                Ok(())
+            }
+            Err(error) => {
+                self.history_retry = Some(HistoryRetry {
+                    path,
+                    store: Default::default(),
+                });
+                Err(error)
+            }
+        }
+    }
+
+    fn install_tui_history(&mut self, store: crate::persistence::sql_history::HistoryStore) {
+        self.history_retry = None;
+        self.set_history_recorder(crate::history::HistoryRecorder::default_capacity(
+            store.clone(),
+        ));
+        self.set_history_store(store);
     }
 
     pub fn set_history_recorder(&mut self, recorder: crate::history::HistoryRecorder) {
@@ -471,14 +512,19 @@ impl Runtime {
                 )
             }
             Err(error) => {
-                // With no trusted baseline we can admit additions and archive
-                // conflicting content, but cannot infer deletions from absence.
+                store.status.sql_issue = Some(error.to_string());
+                store.status.mongo_issue = Some(error.to_string());
                 let _ = self.event_sender.send(Action::WorkspaceSaveWarning(format!(
-                    "Could not read the initial workspace: {error}. Existing drafts will be preserved on the next save."
+                    "Could not read the initial workspace: {error}. Drafts are in memory only."
                 )));
                 WorkspaceSession::default()
             }
         };
+        if store.status != Default::default() {
+            let _ = self.event_sender.send(Action::WorkspaceRecovery(
+                crate::model::workspace_recovery::RecoveryAction::Status(store.status.clone()),
+            ));
+        }
         self.install_workspace_store(store, session);
     }
 
@@ -490,8 +536,7 @@ impl Runtime {
     }
 
     fn install_workspace_store(&mut self, store: WorkspaceStore, session: WorkspaceSession) {
-        self.workspace_save = Some(WorkspaceSaveQueue::new(store.clone(), session));
-        self.workspace_store = Some(store);
+        self.workspace_save = Some(WorkspaceSaveQueue::new(store, session));
     }
 
     pub fn set_settings_store(&mut self, store: crate::persistence::settings::SettingsStore) {
@@ -499,6 +544,14 @@ impl Runtime {
     }
 
     pub fn dispatch(&mut self, command: Command) {
+        if let Some(store) = self
+            .history_retry
+            .as_ref()
+            .and_then(|retry| retry.store.get())
+            .cloned()
+        {
+            self.install_tui_history(store);
+        }
         self.query_tasks.retain(|_, task| !task.is_finished());
         self.query_controls.retain(|key, control| {
             control.strong_count() > 0 && self.query_tasks.contains_key(key)
@@ -1349,6 +1402,47 @@ impl Runtime {
                     let _ = sender.send(Action::StartUpdateCheck { automatic: true });
                 }));
             }
+            Command::RecoverWorkspace {
+                request,
+                snapshot,
+                mongo,
+            } => {
+                use crate::model::workspace_recovery::RecoveryAction;
+                let sender = self.event_sender.clone();
+                let Some(queue) = self.workspace_save.as_ref() else {
+                    let _ = sender.send(Action::WorkspaceRecovery(RecoveryAction::Complete(
+                        Box::new(Err("No workspace store".to_owned())),
+                    )));
+                    return;
+                };
+                use crate::persistence::workspace::recovery::Request;
+                if matches!(
+                    request,
+                    Request::Retry { .. } | Request::Preview(_) | Request::Confirm(..)
+                ) && (queue.active.is_some() || queue.pending.is_some())
+                {
+                    let _ = sender.send(Action::WorkspaceRecovery(RecoveryAction::Complete(
+                        Box::new(Err(
+                            "A workspace save is pending. Retry after it finishes.".into()
+                        )),
+                    )));
+                    return;
+                }
+                let session = queue.session.clone();
+                self.background_tasks.push(tokio::spawn(async move {
+                    let result = tokio::task::spawn_blocking(move || {
+                        let mut guard = session.lock().expect("workspace session mutex poisoned");
+                        let (store, session) = &mut *guard;
+                        session.recover(store, request, snapshot, mongo)
+                    })
+                    .await
+                    .map_err(|error| error.to_string())
+                    .and_then(|result| result.map_err(|error| error.to_string()));
+                    let _ = sender.send(Action::WorkspaceRecovery(RecoveryAction::Complete(
+                        Box::new(result),
+                    )));
+                }));
+            }
             Command::PersistWorkspace {
                 revision,
                 snapshot,
@@ -1360,20 +1454,35 @@ impl Runtime {
                 }
             }
             Command::CloseMongoConsoleDocument(id) | Command::DeleteMongoConsoleDocument(id) => {
-                if let Some(store) = self.mongo_workspace_store.clone().or_else(|| {
-                    self.workspace_store
-                        .as_ref()
-                        .map(WorkspaceStore::mongodb_store)
-                }) {
+                let explicit = self.mongo_workspace_store.clone();
+                let workspace = self.workspace_save.as_ref().map(|q| q.session.clone());
+                if explicit.is_some() || workspace.is_some() {
                     let delete = matches!(command, Command::DeleteMongoConsoleDocument(_));
                     let sender = self.event_sender.clone();
                     self.background_tasks.push(tokio::spawn(async move {
                         let result = tokio::task::spawn_blocking(move || {
+                            let guard = workspace.as_ref().map(|queue| {
+                                queue.lock().expect("workspace session mutex poisoned")
+                            });
+                            if guard
+                                .as_ref()
+                                .is_some_and(|guard| guard.0.status.mongo_issue.is_some())
+                            {
+                                return Ok(());
+                            }
+                            let _workspace_lock = guard
+                                .as_ref()
+                                .map(|guard| guard.0.wait_for_lock())
+                                .transpose()
+                                .map_err(|error| error.to_string())?;
+                            let store = explicit
+                                .unwrap_or_else(|| guard.as_ref().unwrap().0.mongodb_store());
                             if delete {
                                 store.delete_console(id)
                             } else {
                                 store.mark_closed(id)
                             }
+                            .map_err(|error| error.to_string())
                         })
                         .await;
                         if let Err(error) = result
@@ -1412,14 +1521,13 @@ impl Runtime {
                 }
             }
             Command::DeleteSqlFile(id) => {
-                if let Some(store) = self.workspace_store.clone() {
+                if let Some(session) = self.workspace_save.as_ref().map(|q| q.session.clone()) {
                     let sender = self.event_sender.clone();
                     self.background_tasks.push(tokio::spawn(async move {
                         let result = tokio::task::spawn_blocking(move || {
-                            let _lock = store.wait_for_lock()?;
-                            if store.load()?.is_some_and(|snapshot| {
-                                snapshot.sql.iter().any(|(found, _)| *found == id)
-                            }) {
+                            let guard = session.lock().expect("workspace session mutex poisoned");
+                            let store = &guard.0;
+                            if store.status.sql_issue.is_some() {
                                 return Ok(());
                             }
                             store.delete_sql_file(id)
@@ -5457,16 +5565,31 @@ impl Runtime {
         generation: u64,
         request: crate::persistence::sql_history::HistoryPageRequest,
     ) {
-        let Some(store) = self.history_store.clone() else {
-            let _ = self.event_sender.send(Action::SqlHistoryLoadFailed {
-                overlay_id,
-                generation,
-                message: "SQL history database is not available".into(),
-            });
-            return;
-        };
+        let store = self.history_store.clone();
+        let retry = self.history_retry.clone();
         let sender = self.event_sender.clone();
         self.background_tasks.push(tokio::spawn(async move {
+            let store = match (store, retry) {
+                (Some(store), _) => store,
+                (_, Some(retry)) => match retry.store.get_or_try_init(|| {
+                    crate::persistence::sql_history::HistoryStore::open(&retry.path)
+                }).await {
+                    Ok(store) => store.clone(),
+                    Err(error) => {
+                        let _ = sender.send(Action::SqlHistoryLoadFailed {
+                            overlay_id, generation,
+                            message: format!("History unavailable. Not recording. Reopen F7 to retry. {error}"),
+                        });
+                        return;
+                    }
+                },
+                _ => {
+                    let _ = sender.send(Action::SqlHistoryLoadFailed {
+                        overlay_id, generation, message: "SQL history database is not available".into(),
+                    });
+                    return;
+                }
+            };
             match store.page(request).await {
                 Ok(page) => {
                     let _ = sender.send(Action::SqlHistoryLoaded {
@@ -8845,6 +8968,52 @@ mod tests {
         super::run_tui(cli)
             .await
             .expect("fixture TUI exits cleanly");
+    }
+
+    #[tokio::test]
+    async fn history_failure_is_isolated_and_f7_retries_without_overwriting_damage() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("history.sqlite3");
+        let (sender, mut events) = mpsc::unbounded_channel();
+        let mut runtime = Runtime::new(
+            vec![],
+            HashSet::new(),
+            HashMap::new(),
+            None,
+            ProfileStore::new(temp.path().join("connections.toml")),
+            Arc::new(NativeSecretStore),
+            sender,
+        );
+        std::fs::write(&path, b"not a sqlite database").unwrap();
+        assert!(runtime.open_tui_history(path.clone()).await.is_err());
+        assert!(runtime.history_recorder.is_none());
+        let overlay_id = Uuid::new_v4();
+        let load = |generation| Command::LoadSqlHistory {
+            overlay_id,
+            generation,
+            request: crate::persistence::sql_history::HistoryPageRequest {
+                limit: 10,
+                cursor: None,
+                search: None,
+                status: None,
+                transaction_outcome: None,
+                database: None,
+            },
+        };
+        runtime.dispatch(load(1));
+        assert!(
+            matches!(events.recv().await, Some(Action::SqlHistoryLoadFailed { message, .. }) if message.contains("Not recording"))
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), b"not a sqlite database");
+        std::fs::rename(&path, temp.path().join("saved-corrupt.db")).unwrap();
+        runtime.dispatch(load(2));
+        assert!(
+            matches!(events.recv().await, Some(Action::SqlHistoryLoaded { generation: 2, page, .. }) if page.items.is_empty())
+        );
+        runtime.dispatch(load(3));
+        assert!(runtime.history_recorder.is_some());
+        assert!(runtime.history_retry.is_none());
+        runtime.shutdown().await;
     }
 
     #[tokio::test]
