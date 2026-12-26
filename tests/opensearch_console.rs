@@ -581,6 +581,7 @@ fn opensearch_rest_history_copies_the_complete_native_request() {
             transaction_id: None,
             sql: request.into(),
             source_sql: None,
+            error_category: None,
             status: HistoryExecutionStatus::Succeeded,
             certainty: HistoryResultCertainty::Confirmed,
             transaction_outcome: HistoryTransactionOutcome::NotApplicable,

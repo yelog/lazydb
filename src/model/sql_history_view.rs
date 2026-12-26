@@ -75,6 +75,10 @@ impl SqlHistoryState {
     }
 
     pub fn selected_item(&self) -> Option<&ExecutionHistory> {
+        // A failed next page retains the earlier rows, but only the error is visible.
+        if self.error.is_some() {
+            return None;
+        }
         let id = self.selected_execution?;
         self.items.iter().find(|item| item.execution_id == id)
     }
@@ -92,7 +96,6 @@ impl SqlHistoryState {
         if changed {
             self.sql_offset = 0;
             self.loaded_execution_id = None;
-            self.mongo_detail_text = None;
             self.mongo_detail_text = None;
         }
         true
@@ -128,6 +131,7 @@ impl SqlHistoryState {
         self.list_offset = 0;
         self.sql_offset = 0;
         self.loaded_execution_id = None;
+        self.mongo_detail_text = None;
     }
 
     pub fn begin_query(&mut self) -> u64 {
@@ -141,6 +145,7 @@ impl SqlHistoryState {
         self.list_offset = 0;
         self.sql_offset = 0;
         self.loaded_execution_id = None;
+        self.mongo_detail_text = None;
         self.query_generation
     }
 
@@ -220,6 +225,7 @@ mod tests {
             transaction_id: None,
             sql: sql.into(),
             source_sql: None,
+            error_category: None,
             status: HistoryExecutionStatus::Succeeded,
             certainty: HistoryResultCertainty::Confirmed,
             transaction_outcome: HistoryTransactionOutcome::AutoCommitted,

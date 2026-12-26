@@ -495,6 +495,15 @@ fn sql_history_overlay_routes_navigation_by_mode() {
         Some(Action::SqlHistoryOpenDetail)
     );
     app.update(Action::SqlHistoryOpenDetail);
+    // No row has loaded yet. Enter must not strand the user in an empty editor.
+    assert_eq!(
+        keymap.map(key(KeyCode::Char('j')), &app),
+        Some(Action::SqlHistoryMove(1))
+    );
+    let Some(Overlay::SqlHistory(view)) = &mut app.overlay else {
+        panic!()
+    };
+    view.mode = lazydb::model::sql_history_view::SqlHistoryMode::Sql;
     assert!(matches!(
         keymap.map(key(KeyCode::Char('j')), &app),
         Some(Action::ReadOnlyEditorKey { .. })

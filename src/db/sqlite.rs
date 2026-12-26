@@ -83,6 +83,7 @@ struct SqliteColumnInfo {
     default_expression: Option<String>,
     primary_key_position: u32,
     hidden: bool,
+    generated: bool,
 }
 
 struct SqliteIndexInfo {
@@ -2227,6 +2228,7 @@ impl SqliteAdapter {
             );
             metadata.default_expression = OptionalMetadata::Supported(column.default_expression);
             metadata.hidden = OptionalMetadata::Supported(Some(column.hidden));
+            metadata.generated_always = Some(column.generated);
             metadata.constraint_memberships = memberships.remove(&column.name).unwrap_or_default();
             metadata.constraint_memberships.sort_by(|left, right| {
                 catalog_kind_rank(left.constraint_id.kind)
@@ -2309,6 +2311,7 @@ impl SqliteAdapter {
                     default_expression: row.try_get("dflt_value").map_err(decode_error)?,
                     primary_key_position,
                     hidden: hidden == 1,
+                    generated: matches!(hidden, 2 | 3),
                 })
             })
             .collect::<Result<Vec<_>, DatabaseError>>()?;
@@ -4262,6 +4265,91 @@ mod tests {
             vec![vec![CellValue::Integer(2)]]
         );
         drop(backend);
+        adapter.close().await;
+    }
+
+    #[tokio::test]
+    async fn pasted_draft_rows_keep_default_null_and_empty_text_through_sqlite_commit() {
+        use crate::db::mutation::{metadata_fingerprint, relation_column_mapping};
+        use crate::db::relation_plan::{generated_columns, plan_insert};
+        use crate::model::relation_edit::RelationEditSession;
+
+        let adapter = memory_adapter().await;
+        adapter
+            .execute(
+                "CREATE TABLE items (id INTEGER PRIMARY KEY, note TEXT DEFAULT 'pending',
+             computed TEXT GENERATED ALWAYS AS (upper(note)) STORED)",
+            )
+            .await
+            .unwrap();
+        let relation = CatalogId::new(
+            adapter.connection_id,
+            CatalogKind::Table,
+            [":memory:", "main", "items"],
+        );
+        let ddl = adapter.relation_ddl(&relation).await.unwrap();
+        let metadata = metadata_fingerprint(&ddl);
+        // Use a different projection order to verify the mapping in the write plan.
+        let columns = vec!["computed".into(), "note".into(), "id".into()];
+        let mapping = relation_column_mapping(&metadata, &columns).unwrap();
+        let generated = generated_columns(&ddl, DatabaseKind::Sqlite, &columns);
+        assert_eq!(generated, [0].into_iter().collect());
+        let mut edit = RelationEditSession::default();
+        for index in 0..3 {
+            edit.insert_row(index, vec![CellValue::Null; 3]);
+        }
+        edit.update_cell(1, 1, CellValue::Null);
+        edit.update_cell(2, 1, CellValue::Text(String::new()));
+        assert!(edit.yank_rows(0..=2));
+        let original = edit.rows.clone();
+        assert!(edit.paste_rows(3, columns.len(), &generated));
+        let pasted = edit.rows.clone();
+        assert!(edit.undo());
+        assert_eq!(edit.rows, original);
+        assert!(edit.redo());
+        assert_eq!(edit.rows, pasted);
+
+        let mut backend = adapter.transaction_backend().await.unwrap();
+        backend.begin().await.unwrap();
+        for (row, expected) in edit.rows[3..].iter().zip([
+            None,
+            Some(InputValue::Null),
+            Some(InputValue::Value(CellValue::Text(String::new()))),
+        ]) {
+            let planned = plan_insert(row, &metadata, &mapping).unwrap();
+            assert_eq!(
+                planned.columns,
+                if expected.is_none() { vec![] } else { vec![1] }
+            );
+            assert_eq!(planned.values, expected.into_iter().collect::<Vec<_>>());
+            let mut request = mutation_request(RelationMutation::InsertRow(InsertRowMutation {
+                columns: planned.columns,
+                values: planned.values,
+            }));
+            request.row_id = row.id;
+            request.metadata = metadata.clone();
+            backend.relation_mutation(request).await.unwrap();
+        }
+        backend.commit().await.unwrap();
+        drop(backend);
+        let result = adapter
+            .execute("SELECT note, computed FROM items ORDER BY id")
+            .await
+            .unwrap();
+        assert_eq!(
+            result.result_sets[0].rows,
+            vec![
+                vec![
+                    CellValue::Text("pending".into()),
+                    CellValue::Text("PENDING".into())
+                ],
+                vec![CellValue::Null, CellValue::Null],
+                vec![
+                    CellValue::Text(String::new()),
+                    CellValue::Text(String::new())
+                ],
+            ]
+        );
         adapter.close().await;
     }
 

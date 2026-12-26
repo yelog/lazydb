@@ -6191,6 +6191,9 @@ impl App {
                 commands
             }
             Action::OpenSqlHistory => {
+                // Clear stale startup cards so the history status and retry
+                // prompt are readable. Copy feedback can still appear here.
+                self.notifications.dismiss_all_live();
                 let mut view = crate::model::sql_history_view::SqlHistoryState::new();
                 let overlay_id = view.overlay_id;
                 let generation = view.begin_query();
@@ -6211,7 +6214,8 @@ impl App {
                 }]
             }
             Action::SqlHistoryOpenDetail => {
-                if matches!(self.overlay, Some(Overlay::SqlHistory(_))) {
+                if matches!(&self.overlay, Some(Overlay::SqlHistory(view)) if view.selected_item().is_some())
+                {
                     self.sync_sql_history_editor();
                     if let Some(Overlay::SqlHistory(view)) = self.overlay.as_mut() {
                         view.mode = crate::model::sql_history_view::SqlHistoryMode::Sql;
@@ -6231,13 +6235,7 @@ impl App {
                     && let Some(item) = view.selected_item()
                 {
                     return vec![Command::WriteClipboard(ClipboardPayload {
-                        description: if item.language
-                            == crate::model::sql_history::HistoryLanguage::Mongo
-                        {
-                            "Mongo history: safe summary".into()
-                        } else {
-                            "SQL History: complete SQL".into()
-                        },
+                        description: item.source_label().into(),
                         text: if item.language == crate::model::sql_history::HistoryLanguage::Mongo
                         {
                             format!(
@@ -6252,6 +6250,31 @@ impl App {
                     })];
                 }
                 Vec::new()
+            }
+            Action::SqlHistoryOpenDraft => {
+                let Some(Overlay::SqlHistory(view)) = self.overlay.as_ref() else {
+                    return Vec::new();
+                };
+                let Some(item) = view.selected_item() else {
+                    return Vec::new();
+                };
+                let Some(sql) = item.draft_sql() else {
+                    self.notify_warning(
+                        "History",
+                        "Only a saved SQL statement can open as a draft",
+                    );
+                    return Vec::new();
+                };
+                let sql = sql.to_owned();
+                let source = item.source_label();
+                self.editor.close_console(view.editor_session_id);
+                self.overlay = None;
+                self.open_detached_sql_draft(self.next_console_name(), &sql);
+                self.notify_info(
+                    "History",
+                    format!("{source} opened in a disconnected draft"),
+                );
+                vec![self.persist_workspace_command()]
             }
             Action::SqlHistorySelect(index) => {
                 if let Some(Overlay::SqlHistory(view)) = self.overlay.as_mut() {
@@ -28278,7 +28301,7 @@ mod tests {
         assert!(matches!(
             &app.tabs[app.active_tab],
             WorkspaceTab::Relation(tab)
-                if tab.edit.as_ref().is_some_and(|edit| edit.save_after_metadata_load)
+                if tab.edit.as_ref().is_some_and(|edit| edit.save_after_metadata_load.is_some())
         ));
 
         let commands = app.update(Action::RelationSucceeded {
@@ -28293,6 +28316,71 @@ mod tests {
             [Command::RelationMutation { request }]
                 if matches!(&request.operation, RelationMutation::DeleteRows(rows) if rows.len() == 3)
         ));
+    }
+
+    #[test]
+    fn relation_save_rechecks_reviewed_edits_and_target_after_loading_metadata() {
+        use crate::model::transaction::TransactionExitChoice;
+
+        for change in ["delete", "direct edit", "permission", "transaction"] {
+            let (mut app, relation_id) = relation_with_three_deleted_rows();
+            app.focus = Focus::Results;
+            let WorkspaceTab::Relation(tab) = &mut app.tabs[app.active_tab] else {
+                unreachable!()
+            };
+            let edit = tab.edit.as_mut().unwrap();
+            assert!(edit.undo());
+            assert!(edit.update_cell(0, 1, CellValue::Text("reviewed".into())));
+            tab.grid.selected_row = 1;
+            let tab_id = tab.id;
+            app.update(if change == "permission" {
+                Action::CloseTab(tab_id)
+            } else {
+                Action::OpenTransactionControl
+            });
+            let commands = app.update(Action::ConfirmTransactionExitChoice(
+                TransactionExitChoice::Commit,
+            ));
+            let [Command::LoadRelationDdl(request)] = commands.as_slice() else {
+                panic!("expected metadata request, got {commands:?}")
+            };
+            let WorkspaceTab::Relation(tab) = &mut app.tabs[app.active_tab] else {
+                unreachable!()
+            };
+            match change {
+                "delete" => {
+                    app.update(Action::RelationDeleteCurrent);
+                }
+                "direct edit" => {
+                    assert!(
+                        tab.edit.as_mut().unwrap().rows[0]
+                            .update_cell(1, CellValue::Text("unreviewed".into()))
+                    );
+                }
+                "permission" => app.profiles[0].read_only = true,
+                _ => tab.transaction_generation += 1,
+            }
+            let commands = app.update(Action::RelationSucceeded {
+                request: request.clone(),
+                snapshot: Box::new(RelationSnapshot::Ddl(Box::new(test_relation_ddl(
+                    request.clone(),
+                    relation_id,
+                )))),
+            });
+            assert!(commands.is_empty(), "{change}: {commands:?}");
+            assert!(app.resolving_deferred.is_none());
+            let WorkspaceTab::Relation(tab) = &app.tabs[app.active_tab] else {
+                unreachable!()
+            };
+            assert_eq!(tab.transaction_state, TransactionState::Idle);
+            assert!(matches!(tab.ddl, RelationLoad::Ready(_)));
+            let edit = tab.edit.as_ref().unwrap();
+            assert!(edit.has_dirty_rows());
+            assert!(!edit.has_pending_work());
+            if change == "delete" {
+                assert_eq!(edit.rows[1].state, EditableRowState::Deleted);
+            }
+        }
     }
 
     #[test]

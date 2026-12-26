@@ -314,6 +314,25 @@ impl QueryResultEditSession {
             .collect()
     }
 
+    pub(crate) fn review_summary(&self) -> Result<Vec<String>, String> {
+        // Count the physical updates after coalescing aliases and JOIN rows.
+        let changes = self.changes()?;
+        let mut tables = std::collections::BTreeMap::new();
+        for change in &changes {
+            let [_, schema, name, _] = change.table.relation.native_path.as_slice() else {
+                return Err(INVALID_RESULT.into());
+            };
+            let key = change.table.metadata.primary_key.join(", ");
+            *tables
+                .entry(format!("{schema}.{name} (key: {key})"))
+                .or_insert(0usize) += 1;
+        }
+        Ok(tables
+            .into_iter()
+            .map(|(table, count)| format!("{count} updates · {table}"))
+            .collect())
+    }
+
     pub fn review_sql(&self) -> Result<String, String> {
         let kind = Some(DatabaseKind::Postgres);
         let mut statements = Vec::new();

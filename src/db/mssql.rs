@@ -1539,6 +1539,12 @@ impl MsSqlAdapter {
                 .unwrap_or(false);
             metadata.identity = OptionalMetadata::Supported(Some(identity));
             metadata.auto_increment = OptionalMetadata::Supported(Some(identity));
+            metadata.generated_always = Some(
+                identity
+                    || computed
+                    || metadata.native_type.eq_ignore_ascii_case("rowversion")
+                    || metadata.native_type.eq_ignore_ascii_case("timestamp"),
+            );
             metadata.default_expression = OptionalMetadata::Supported(if computed {
                 None
             } else {

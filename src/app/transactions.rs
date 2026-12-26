@@ -390,6 +390,8 @@ impl App {
             tab.transaction_review_sql.clone().unwrap_or_default()
         };
         let review = crate::model::transaction_review::TransactionReviewState {
+            target: self.review_target(tab_id),
+            summary: self.relation_review_summary(tab),
             tab_id,
             prompt: (_intent != DeferredIntent::Stay).then_some(DeferredTransactionPrompt {
                 target: DeferredTransactionTarget::Relation(tab_id),
@@ -493,6 +495,120 @@ impl App {
         )
     }
 
+    pub(super) fn review_target(
+        &self,
+        id: Uuid,
+    ) -> Option<Box<crate::model::transaction_review::ReviewTarget>> {
+        let owner = self.tabs.iter().find(|tab| tab.id() == id)?;
+        let (target, connection, generation, relation, metadata) = match owner {
+            WorkspaceTab::Sql(tab) => (
+                tab.execution_target.clone()?,
+                tab.execution_connection,
+                tab.generation,
+                None,
+                None,
+            ),
+            WorkspaceTab::Relation(tab) => {
+                let profile = self
+                    .profiles
+                    .iter()
+                    .find(|p| p.id == tab.descriptor.key.profile_id)?;
+                let connection = crate::model::relation::relation_snapshot(&tab.data)
+                    .map(|s| s.attribution.connection);
+                let target = relation_execution_target(tab, profile)
+                    .unwrap_or_else(|| ExecutionTarget::from_profile(profile));
+                let metadata = match &tab.ddl {
+                    RelationLoad::Ready(ddl) => {
+                        let fingerprint = crate::db::mutation::metadata_fingerprint(&ddl.value);
+                        let columns = fingerprint
+                            .columns
+                            .iter()
+                            .map(|c| c.0.clone())
+                            .collect::<Vec<_>>();
+                        let generated = crate::db::relation_plan::generated_columns(
+                            &ddl.value,
+                            profile.kind,
+                            &columns,
+                        );
+                        Some((fingerprint, generated))
+                    }
+                    _ => None,
+                };
+                (
+                    target,
+                    connection,
+                    tab.generation,
+                    Some(tab.descriptor.key.clone()),
+                    metadata,
+                )
+            }
+            _ => return None,
+        };
+        let profile = self.profiles.iter().find(|p| p.id == target.profile_id)?;
+        Some(Box::new(crate::model::transaction_review::ReviewTarget {
+            target,
+            connection,
+            generation,
+            relation,
+            metadata,
+            environment: profile.environment,
+            read_only: profile.read_only,
+            kind: profile.kind,
+        }))
+    }
+
+    fn relation_review_summary(&self, tab: &RelationTab) -> Vec<String> {
+        use crate::model::relation_edit::EditableRowState;
+        let Some(edit) = tab.edit.as_ref() else {
+            return vec![];
+        };
+        let (mut inserts, mut updates, mut deletes, mut conflicts) = (0, 0, 0, 0);
+        for row in &edit.rows {
+            match row.state {
+                EditableRowState::Updated { .. } => updates += 1,
+                EditableRowState::InsertDraft | EditableRowState::Inserted => inserts += 1,
+                EditableRowState::Deleted => deletes += 1,
+                EditableRowState::Conflict { .. } => conflicts += 1,
+                EditableRowState::Clean => {}
+            }
+        }
+        let mut plan = format!("Plan  +{inserts}  ~{updates}  -{deletes}");
+        if conflicts > 0 {
+            plan.push_str(&format!("  {conflicts} conflicts"));
+        }
+        let mut warnings = vec![];
+        if let RelationLoad::Ready(ddl) = &tab.ddl {
+            let keys = crate::db::mutation::metadata_fingerprint(&ddl.value).primary_key;
+            if !keys.is_empty() {
+                plan.push_str(&format!(" · Key: {}", keys.join(", ")));
+            }
+            if let Some(set) = crate::model::relation::relation_snapshot(&tab.data)
+                .and_then(|s| s.value.result.result_sets.last())
+                && let Some(profile) = self
+                    .profiles
+                    .iter()
+                    .find(|p| p.id == tab.descriptor.key.profile_id)
+            {
+                let names = set
+                    .columns
+                    .iter()
+                    .map(|c| c.name.clone())
+                    .collect::<Vec<_>>();
+                warnings = crate::model::relation_review::insert_warnings(
+                    edit,
+                    &ddl.value,
+                    profile.kind,
+                    &names,
+                );
+            }
+        } else if updates + deletes > 0 {
+            plan.push_str(" · Key not loaded");
+        }
+        let mut summary = vec![plan];
+        summary.extend(warnings);
+        summary
+    }
+
     pub(super) fn resolve_relation_review(
         &mut self,
         choice: TransactionExitChoice,
@@ -501,6 +617,19 @@ impl App {
             return Vec::new();
         };
         self.editor.close_console(review.editor_session_id);
+        if choice == TransactionExitChoice::Commit
+            && (review.target != self.review_target(review.tab_id)
+                || review
+                    .target
+                    .as_ref()
+                    .is_some_and(|target| target.read_only))
+        {
+            if let Some(prompt) = review.prompt {
+                self.cancel_deferred(prompt.intent);
+            }
+            self.notify_warning("Transaction review", "Write blocked. The target, schema or permissions changed, or the connection is read-only. Review again.");
+            return Vec::new();
+        }
         if self
             .tabs
             .iter()
@@ -928,7 +1057,7 @@ impl App {
                 return self.continue_deferred(prompt.intent);
             }
             let awaiting_metadata = self.tabs.iter().any(|tab| matches!(tab, WorkspaceTab::Relation(r)
-                if prompt.target == DeferredTransactionTarget::Relation(r.id) && r.edit.as_ref().is_some_and(|e| e.save_after_metadata_load)));
+                if prompt.target == DeferredTransactionTarget::Relation(r.id) && r.edit.as_ref().is_some_and(|e| e.save_after_metadata_load.is_some())));
             self.resolving_deferred = awaiting_metadata.then_some(prompt);
         } else {
             self.resolving_deferred = Some(prompt);

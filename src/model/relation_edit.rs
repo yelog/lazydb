@@ -741,6 +741,43 @@ pub struct EditableRow {
     pub version: Option<RowVersion>,
 }
 
+/// A table-local copy contains input values, never a locator, version or row ID.
+#[derive(Clone, Debug, PartialEq)]
+pub struct YankedRow {
+    pub values: RowValues,
+    pub supplied_columns: BTreeSet<usize>,
+}
+
+impl From<Vec<CellValue>> for YankedRow {
+    fn from(values: Vec<CellValue>) -> Self {
+        Self {
+            supplied_columns: (0..values.len()).collect(),
+            values: values.into(),
+        }
+    }
+}
+
+impl PartialEq<Vec<CellValue>> for YankedRow {
+    fn eq(&self, other: &Vec<CellValue>) -> bool {
+        self.values == *other
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct YankLayout {
+    pub relation: super::relation::RelationKey,
+    pub columns: Vec<crate::db::query::ColumnMeta>,
+    pub metadata: Option<(crate::db::mutation::MetadataFingerprint, BTreeSet<usize>)>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct PendingMetadataSave {
+    pub request_id: u64,
+    pub transaction_generation: u64,
+    pub target: Box<super::transaction_review::ReviewTarget>,
+    pub edit_snapshot: String,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct RelationMutationHistory {
     pub forward: RelationMutationRequest,
@@ -935,7 +972,10 @@ pub struct RelationEditSession {
     pub mode: RelationGridMode,
     pub rows: Vec<EditableRow>,
     /// The relation-local register shares immutable values, never row identities.
-    pub yank: Vec<RowValues>,
+    pub yank: Vec<YankedRow>,
+    pub(crate) yank_layout: Option<YankLayout>,
+    /// Only the requested DDL can resume a paste at the same cursor and edit revision.
+    pub(crate) paste_after_metadata_load: Option<(u64, usize, u64)>,
     pub undo_depth: usize,
     pub redo_depth: usize,
     next_row_id: u64,
@@ -947,7 +987,7 @@ pub struct RelationEditSession {
     pub pending_save: VecDeque<RelationMutationRequest>,
     /// Correlates a relation document deletion with the edit session it freezes.
     pub pending_mongodb_delete: Option<Uuid>,
-    pub save_after_metadata_load: bool,
+    pub(crate) save_after_metadata_load: Option<PendingMetadataSave>,
     pub(crate) display_revision: u64,
 }
 
@@ -1029,7 +1069,22 @@ impl RelationEditSession {
         let Some(rows) = self.rows.get(range) else {
             return false;
         };
-        self.yank = rows.iter().map(|row| row.current.clone()).collect();
+        if rows.is_empty() {
+            return false;
+        }
+        self.yank = rows
+            .iter()
+            .map(|row| YankedRow {
+                values: row.current.clone(),
+                supplied_columns: if row.state == EditableRowState::InsertDraft {
+                    row.supplied_columns.clone()
+                } else {
+                    (0..row.current.len()).collect()
+                },
+            })
+            .collect();
+        self.yank_layout = None;
+        self.paste_after_metadata_load = None;
         true
     }
 
@@ -1104,19 +1159,56 @@ impl RelationEditSession {
     }
 
     pub fn paste_row(&mut self, position: usize) -> bool {
-        if self.yank.is_empty() {
+        let Some(first) = self.yank.first() else {
+            return false;
+        };
+        self.paste_rows(position, first.values.len(), &BTreeSet::new())
+    }
+
+    pub(crate) fn paste_rows(
+        &mut self,
+        position: usize,
+        width: usize,
+        generated: &BTreeSet<usize>,
+    ) -> bool {
+        if self.yank.is_empty()
+            || width == 0
+            || self.yank.iter().any(|row| {
+                row.values.len() != width
+                    || row.supplied_columns.iter().any(|column| {
+                        !generated.contains(column)
+                            && matches!(
+                                row.values.get(*column),
+                                None | Some(
+                                    CellValue::Unsupported { .. } | CellValue::MySqlGeometry { .. }
+                                )
+                            )
+                    })
+            })
+        {
             return false;
         }
         let position = position.min(self.rows.len());
         let mut changes = Vec::with_capacity(self.yank.len());
+        let mut drafts = Vec::with_capacity(self.yank.len());
         for offset in 0..self.yank.len() {
             let id = self.allocate_id();
-            let mut row = EditableRow::from_values(id, self.yank[offset].clone());
+            let source = &self.yank[offset];
+            let mut values = source.values.clone();
+            for &column in generated {
+                values.edit(column, Arc::new(CellValue::Null));
+            }
+            let mut row = EditableRow::from_values(id, values);
             row.state = EditableRowState::InsertDraft;
-            row.supplied_columns = (0..row.current.len()).collect();
-            self.rows.insert(position + offset, row);
+            row.supplied_columns = source
+                .supplied_columns
+                .difference(generated)
+                .copied()
+                .collect();
+            drafts.push(row);
             changes.push((position + offset, RowEdit::Draft(None)));
         }
+        self.rows.splice(position..position, drafts);
         self.record_change(LocalEdit::Rows(changes));
         true
     }
@@ -1207,7 +1299,7 @@ impl RelationEditSession {
         matches!(self.mode, RelationGridMode::Busy)
             || self.pending_mongodb_delete.is_some()
             || !self.pending_save.is_empty()
-            || self.save_after_metadata_load
+            || self.save_after_metadata_load.is_some()
             || self.pending_mutation_history.is_some()
     }
 
@@ -1278,7 +1370,8 @@ impl RelationEditSession {
         self.pending_mutation_history = None;
         self.pending_save.clear();
         self.pending_mongodb_delete = None;
-        self.save_after_metadata_load = false;
+        self.save_after_metadata_load = None;
+        self.paste_after_metadata_load = None;
         self.sync_history_depth();
     }
 }

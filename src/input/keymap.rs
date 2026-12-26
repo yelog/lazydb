@@ -542,11 +542,17 @@ impl Keymap {
         {
             return Some(Action::ReadOnlyEditorKey { session_id, event });
         }
-        if matches!(app.overlay, Some(Overlay::SqlHistory(_))) {
+        if let Some(Overlay::SqlHistory(view)) = &app.overlay {
+            use crate::model::sql_history_view::SqlHistoryMode;
             self.pending = None;
-            if let Some(crate::model::workspace::Overlay::SqlHistory(view)) = app.overlay.as_ref()
-                && view.mode == crate::model::sql_history_view::SqlHistoryMode::Sql
-            {
+            if view.error.is_some() && view.mode == SqlHistoryMode::Browse {
+                return match event.code {
+                    KeyCode::Esc => Some(Action::DismissOverlay),
+                    KeyCode::Char('r') => Some(Action::SqlHistoryRefresh),
+                    _ => None,
+                };
+            }
+            if view.mode == SqlHistoryMode::Sql {
                 return match event.code {
                     KeyCode::Esc => Some(Action::SqlHistoryBackToBrowse),
                     KeyCode::Tab => Some(Action::SqlHistoryBackToBrowse),
@@ -556,9 +562,7 @@ impl Keymap {
                     }),
                 };
             }
-            if let Some(crate::model::workspace::Overlay::SqlHistory(view)) = app.overlay.as_ref()
-                && view.mode == crate::model::sql_history_view::SqlHistoryMode::Search
-            {
+            if view.mode == SqlHistoryMode::Search {
                 return match event.code {
                     KeyCode::Esc => Some(Action::SqlHistorySearchCancel),
                     KeyCode::Enter => Some(Action::SqlHistorySearchConfirm),
@@ -568,6 +572,9 @@ impl Keymap {
             }
             return match event.code {
                 KeyCode::Esc => Some(Action::DismissOverlay),
+                KeyCode::Char('o') if event.modifiers == KeyModifiers::CONTROL => {
+                    Some(Action::SqlHistoryOpenDraft)
+                }
                 KeyCode::Char('y') => Some(Action::SqlHistoryCopy),
                 KeyCode::Enter => Some(Action::SqlHistoryOpenDetail),
                 KeyCode::Char('f') => Some(Action::SqlHistoryCycleStatus),

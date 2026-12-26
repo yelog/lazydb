@@ -687,6 +687,19 @@ impl App {
         if !self.relation_result_is_current(&request, current) {
             return Vec::new();
         }
+        // Compare the target before installing the requested DDL. A first
+        // metadata load is expected to change the target's metadata field.
+        let save_target_matches = current
+            .edit
+            .as_ref()
+            .and_then(|edit| edit.save_after_metadata_load.as_ref())
+            .is_some_and(|save| {
+                save.request_id == request.request_id
+                    && save.transaction_generation == current.transaction_generation
+                    && current.transaction_state == TransactionState::Idle
+                    && save.target.connection == Some(request.connection)
+                    && self.review_target(request.tab_id).as_ref() == Some(&save.target)
+            });
         let needs_edit_session = self.profiles.iter().any(|profile| {
             profile.id == request.connection.profile_id
                 && (profile.kind == DatabaseKind::MongoDb
@@ -698,6 +711,7 @@ impl App {
             return Vec::new();
         };
         let mut continue_save = false;
+        let mut continue_paste = false;
         let mut metadata_error = None;
         match (request.kind, result) {
             (RelationRequestKind::Preview, Ok(RelationSnapshot::Preview(mut snapshot))) => {
@@ -745,8 +759,21 @@ impl App {
                         .editor
                         .set_read_only_text(tab.ddl_editor_id, &ddl_text, false);
                     if let Some(edit) = tab.edit.as_mut() {
-                        continue_save = edit.save_after_metadata_load;
-                        edit.save_after_metadata_load = false;
+                        if let Some(save) = edit.save_after_metadata_load.take() {
+                            continue_save =
+                                save_target_matches && save.edit_snapshot == edit.review_snapshot();
+                            if !continue_save {
+                                metadata_error = Some(
+                                    "Edits or target changed while loading table columns. Review the changes again before saving".to_owned(),
+                                );
+                            }
+                        }
+                        continue_paste = edit.paste_after_metadata_load.take()
+                            == Some((
+                                request.request_id,
+                                tab.grid.selected_row,
+                                edit.display_revision,
+                            ));
                     }
                 }
             }
@@ -770,13 +797,10 @@ impl App {
                 } = &mut tab.ddl
                     && pending == &request
                 {
-                    let save_after_metadata_load = tab
-                        .edit
-                        .as_ref()
-                        .is_some_and(|edit| edit.save_after_metadata_load);
-                    if let Some(edit) = tab.edit.as_mut() {
-                        edit.save_after_metadata_load = false;
-                    }
+                    let save_after_metadata_load = tab.edit.as_mut().is_some_and(|edit| {
+                        edit.paste_after_metadata_load = None;
+                        edit.save_after_metadata_load.take().is_some()
+                    });
                     metadata_error = Some(if save_after_metadata_load {
                         format!("Could not load relation metadata for saving: {message}")
                     } else {
@@ -790,21 +814,29 @@ impl App {
             }
             _ => {}
         }
-        let reviewing = self.resolving_deferred.is_some_and(|prompt| {
-            prompt.target == DeferredTransactionTarget::Relation(request.tab_id)
-        });
+        let review = self
+            .resolving_deferred
+            .filter(|prompt| prompt.target == DeferredTransactionTarget::Relation(request.tab_id));
         if let Some(message) = metadata_error {
-            if reviewing {
-                self.resolving_deferred = None;
+            if let Some(prompt) = review {
+                self.cancel_deferred(prompt.intent);
             }
             self.notify_error("Relation", message);
+            return Vec::new();
         }
-        if continue_save && (tab_index == self.active_tab || reviewing) {
+        if continue_save && (tab_index == self.active_tab || review.is_some()) {
             let commands = self.relation_commit_for_tab(true, Some(request.tab_id));
-            if reviewing && commands.is_empty() {
+            if review.is_some() && commands.is_empty() {
                 self.resolving_deferred = None;
             }
             return commands;
+        }
+        if continue_paste
+            && tab_index == self.active_tab
+            && self.overlay.is_none()
+            && self.focus == Focus::Results
+        {
+            return self.relation_paste();
         }
         Vec::new()
     }

@@ -14,6 +14,7 @@ fn history(id: Uuid, sql: &str) -> ExecutionHistory {
         transaction_id: None,
         sql: sql.into(),
         source_sql: None,
+        error_category: None,
         status: HistoryExecutionStatus::Running,
         certainty: HistoryResultCertainty::Confirmed,
         transaction_outcome: HistoryTransactionOutcome::NotApplicable,
@@ -196,6 +197,39 @@ async fn page_uses_a_stable_cursor_when_timestamps_are_equal() {
 }
 
 #[tokio::test]
+async fn invalid_cursor_column_returns_an_error_and_keeps_the_row_for_repair() {
+    let temp = TempDir::new().unwrap();
+    let path = temp.path().join("history.sqlite3");
+    let store = HistoryStore::open(&path).await.unwrap();
+    let id = Uuid::new_v4();
+    store.insert(history(id, "SELECT 1")).await.unwrap();
+    let pool = sqlx::sqlite::SqlitePoolOptions::new()
+        .connect_with(sqlx::sqlite::SqliteConnectOptions::new().filename(&path))
+        .await
+        .unwrap();
+    let page = HistoryPageRequest {
+        limit: 10,
+        cursor: None,
+        search: None,
+        status: None,
+        transaction_outcome: None,
+        database: None,
+    };
+    sqlx::query("UPDATE history_executions SET requested_at = 'invalid'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert!(store.page(page.clone()).await.is_err());
+    sqlx::query("UPDATE history_executions SET requested_at = 42")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let restored = store.page(page).await.unwrap();
+    assert_eq!(restored.next_cursor.unwrap().execution_id, id);
+    assert_eq!(restored.items[0].sql, "SELECT 1");
+}
+
+#[tokio::test]
 async fn opening_an_older_history_schema_adds_new_summary_columns() {
     let temp = TempDir::new().unwrap();
     let path = temp.path().join("history.sqlite3");
@@ -219,6 +253,10 @@ async fn opening_an_older_history_schema_adds_new_summary_columns() {
         .execute(&pool)
         .await
         .unwrap();
+    sqlx::query("ALTER TABLE history_executions DROP COLUMN error_category")
+        .execute(&pool)
+        .await
+        .unwrap();
     let old_id = Uuid::new_v4();
     let old_sql = "SELECT * FROM (SELECT 1) AS __lazydb_page LIMIT 11 OFFSET 0";
     sqlx::query(
@@ -238,10 +276,13 @@ async fn opening_an_older_history_schema_adds_new_summary_columns() {
         tokio::try_join!(HistoryStore::open(&path), HistoryStore::open(&path)).unwrap();
     let old = reader.detail(old_id).await.unwrap().unwrap();
     assert_eq!(old.source_sql, None);
+    assert_eq!(old.error_category, None);
     assert_eq!(old.display_sql(), old_sql);
     let id = Uuid::new_v4();
     let mut new = history(id, old_sql);
     new.source_sql = Some("SELECT 1;".into());
+    new.status = HistoryExecutionStatus::Failed;
+    new.error_category = Some(lazydb::db::ErrorCategory::Permission);
     store.insert(new.clone()).await.unwrap();
     let detail = reader.detail(id).await.unwrap().unwrap();
     assert_eq!(detail, new);

@@ -276,6 +276,8 @@ impl App {
             return Vec::new();
         }
         let review = TransactionReviewState {
+            target: self.review_target(id),
+            summary: session.review_summary().unwrap_or_default(),
             tab_id: id,
             prompt: (intent != DeferredIntent::Stay).then_some(DeferredTransactionPrompt {
                 target: DeferredTransactionTarget::Relation(id),

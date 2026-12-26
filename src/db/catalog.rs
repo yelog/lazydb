@@ -329,6 +329,10 @@ pub struct ColumnMetadata {
     pub identity: OptionalMetadata<bool>,
     pub auto_increment: OptionalMetadata<bool>,
     pub generated_expression: OptionalMetadata<String>,
+    /// Whether the server owns the value even on INSERT. An ordinary default
+    /// or a BY DEFAULT identity can still accept an explicit value.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub generated_always: Option<bool>,
     pub hidden: OptionalMetadata<bool>,
     pub numeric_precision: OptionalMetadata<u32>,
     pub numeric_scale: OptionalMetadata<u32>,
@@ -351,6 +355,7 @@ impl ColumnMetadata {
             identity: OptionalMetadata::Unsupported,
             auto_increment: OptionalMetadata::Unsupported,
             generated_expression: OptionalMetadata::Unsupported,
+            generated_always: None,
             hidden: OptionalMetadata::Unsupported,
             numeric_precision: OptionalMetadata::Unsupported,
             numeric_scale: OptionalMetadata::Unsupported,

@@ -5807,6 +5807,7 @@ LIMIT 2001
                     None
                 });
             metadata.identity = OptionalMetadata::Supported(Some(!identity_kind.is_empty()));
+            metadata.generated_always = Some(!generated_kind.is_empty() || identity_kind == "a");
             metadata.auto_increment = OptionalMetadata::Unsupported;
             metadata.generated_expression =
                 OptionalMetadata::Supported(if generated_kind.is_empty() {

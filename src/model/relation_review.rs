@@ -1,6 +1,6 @@
-use crate::db::catalog::QualifiedName;
+use crate::db::catalog::{QualifiedName, RelationDdl};
 use crate::db::value::CellValue;
-use crate::model::relation_edit::{EditableRowState, RelationEditSession, RowValues};
+use crate::model::relation_edit::{EditableRow, EditableRowState, RelationEditSession, RowValues};
 use crate::profile::DatabaseKind;
 
 /// Builds a safe, read-only review representation from the local edit session.
@@ -159,6 +159,59 @@ pub fn summary(session: &RelationEditSession) -> (usize, usize, usize, usize) {
         }
     }
     (updated, inserted, deleted, statements)
+}
+
+pub(crate) fn insert_warnings(
+    session: &RelationEditSession,
+    ddl: &RelationDdl,
+    kind: DatabaseKind,
+    columns: &[String],
+) -> Vec<String> {
+    insert_warnings_for_rows(&session.rows, ddl, kind, columns)
+}
+
+pub(crate) fn insert_warnings_for_rows(
+    rows: &[EditableRow],
+    ddl: &RelationDdl,
+    kind: DatabaseKind,
+    columns: &[String],
+) -> Vec<String> {
+    let mut warnings = Vec::new();
+    let drafts = rows
+        .iter()
+        .filter(|row| row.state == EditableRowState::InsertDraft);
+    if drafts.clone().next().is_none() {
+        return warnings;
+    }
+    let metadata = crate::db::mutation::metadata_fingerprint(ddl);
+    let keys = columns
+        .iter()
+        .enumerate()
+        .filter(|(_, name)| metadata.primary_key.contains(name))
+        .filter(|(column, _)| {
+            drafts
+                .clone()
+                .any(|row| row.supplied_columns.contains(column))
+        })
+        .map(|(_, name)| crate::security::sanitize_terminal_text(name))
+        .collect::<Vec<_>>();
+    if !keys.is_empty() {
+        warnings.push(format!(
+            "Possible primary key conflict ({})",
+            keys.join(", ")
+        ));
+    }
+    let generated = crate::db::relation_plan::generated_columns(ddl, kind, columns)
+        .into_iter()
+        .map(|index| crate::security::sanitize_terminal_text(&columns[index]))
+        .collect::<Vec<_>>();
+    if !generated.is_empty() {
+        warnings.push(format!(
+            "Database-generated columns: {}",
+            generated.join(", ")
+        ));
+    }
+    warnings
 }
 
 #[cfg(test)]

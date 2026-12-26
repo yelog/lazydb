@@ -1,8 +1,14 @@
 use super::*;
 use crate::db::catalog::{CatalogEntry, ColumnMetadata};
 use crate::model::cell_editor::{CellEditorBuffer, CellEditorPresence};
+use crate::model::relation_edit::{PendingMetadataSave, YankLayout};
 
 const NOT_NULL_ERROR: &str = "This column is NOT NULL";
+
+enum MetadataPurpose {
+    Save,
+    Paste,
+}
 
 impl App {
     fn active_relation_is_tidb(&self) -> bool {
@@ -1381,7 +1387,7 @@ impl App {
         if !self.tabs.get(self.active_tab).is_some_and(
             |tab| matches!(tab, WorkspaceTab::Relation(tab) if matches!(tab.ddl, RelationLoad::Ready(_))),
         ) {
-            return self.load_relation_metadata_for_save(connection);
+            return self.load_relation_metadata(connection, MetadataPurpose::Save);
         }
         let database_kind = self
             .profiles
@@ -1443,7 +1449,7 @@ impl App {
                 ))
             })
         else {
-            return self.load_relation_metadata_for_save(connection);
+            return self.load_relation_metadata(connection, MetadataPurpose::Save);
         };
         if keyless && has_existing_mutation {
             self.notify_warning(
@@ -1648,7 +1654,25 @@ impl App {
         vec![Command::RelationMutation { request: first }]
     }
 
-    fn load_relation_metadata_for_save(&mut self, connection: ConnectionIdentity) -> Vec<Command> {
+    fn load_relation_metadata(
+        &mut self,
+        connection: ConnectionIdentity,
+        purpose: MetadataPurpose,
+    ) -> Vec<Command> {
+        let save_target = match purpose {
+            MetadataPurpose::Save => {
+                let Some(target) = self.active_tab_id().and_then(|id| self.review_target(id))
+                else {
+                    return Vec::new();
+                };
+                if target.read_only || target.connection != Some(connection) {
+                    self.notify_warning("Relation", "The table connection is no longer writable");
+                    return Vec::new();
+                }
+                Some(target)
+            }
+            MetadataPurpose::Paste => None,
+        };
         let console_id = self
             .active_console_opt()
             .map_or(Uuid::nil(), |console| console.id);
@@ -1673,9 +1697,29 @@ impl App {
         let Some(edit) = tab.edit.as_mut() else {
             return Vec::new();
         };
-        edit.save_after_metadata_load = true;
+        let request_id = match &tab.ddl {
+            RelationLoad::Loading { request, .. } => request.request_id,
+            _ => tab.next_request_id,
+        };
+        let message = if let Some(target) = save_target {
+            // Capture the reviewed rows without any earlier pending save flag.
+            // The DDL callback also takes the pending save before checking the snapshot.
+            edit.save_after_metadata_load = None;
+            edit.paste_after_metadata_load = None;
+            edit.save_after_metadata_load = Some(PendingMetadataSave {
+                request_id,
+                transaction_generation: tab.transaction_generation,
+                target,
+                edit_snapshot: edit.review_snapshot(),
+            });
+            RELATION_METADATA_SAVE_MESSAGE
+        } else {
+            edit.paste_after_metadata_load =
+                Some((request_id, tab.grid.selected_row, edit.display_revision));
+            "Checking table columns before pasting drafts"
+        };
         if matches!(tab.ddl, RelationLoad::Loading { .. }) {
-            self.notify_info("Relation", RELATION_METADATA_SAVE_MESSAGE);
+            self.notify_info("Relation", message);
             return Vec::new();
         }
         let request = RelationRequest {
@@ -1705,7 +1749,7 @@ impl App {
             request: request.clone(),
             previous,
         };
-        self.notify_info("Relation", RELATION_METADATA_SAVE_MESSAGE);
+        self.notify_info("Relation", message);
         vec![Command::LoadRelationDdl(request)]
     }
 
@@ -2153,46 +2197,183 @@ impl App {
         request.connection = connection;
         Some(())
     }
+
+    fn relation_yank_layout(&self, tab: &RelationTab, kind: DatabaseKind) -> Option<YankLayout> {
+        let columns = self.relation_result()?.columns.clone();
+        let metadata = match &tab.ddl {
+            RelationLoad::Ready(ddl) => {
+                let names = columns
+                    .iter()
+                    .map(|col| col.name.clone())
+                    .collect::<Vec<_>>();
+                Some((
+                    crate::db::mutation::metadata_fingerprint(&ddl.value),
+                    crate::db::relation_plan::generated_columns(&ddl.value, kind, &names),
+                ))
+            }
+            _ => None,
+        };
+        Some(YankLayout {
+            relation: tab.descriptor.key.clone(),
+            columns,
+            metadata,
+        })
+    }
+
     pub(super) fn relation_yank(&mut self, selected: bool) {
-        if self.active_console_opt().is_some() {
+        let Some(WorkspaceTab::Relation(tab)) = self.tabs.get(self.active_tab) else {
+            return;
+        };
+        let Some(profile) = self.relation_profile(tab) else {
+            return;
+        };
+        if !crate::db::capabilities::supports_grid_mutations(profile.kind) {
             return;
         }
-        let row = self.active_grid_row();
-        if let Some(edit) = self.relation_session_mut() {
-            if selected {
-                if let Some((start, end)) = edit.visual_range(row) {
-                    edit.yank_rows(start..=end);
-                }
+        let Some(layout) = self.relation_yank_layout(tab, profile.kind) else {
+            return;
+        };
+        let row = tab.grid.selected_row;
+        let Some(edit) = self.relation_session_mut() else {
+            return;
+        };
+        let range = if selected {
+            edit.visual_range(row)
+        } else {
+            Some((row, row))
+        };
+        let Some((start, end)) = range else {
+            return;
+        };
+        if edit.yank_rows(start..=end) {
+            edit.yank_layout = Some(layout);
+            let count = edit.yank.len();
+            let rows = if count == 1 { "row" } else { "rows" };
+            let hint = if selected {
+                " · V to exit selection"
             } else {
-                edit.yank_row(row);
-            }
+                ""
+            };
+            self.notify_success(
+                "Relation",
+                format!("Copied {count} {rows} to this table{hint}"),
+            );
         }
     }
+
     pub(super) fn relation_paste(&mut self) -> Vec<Command> {
-        if self.active_console_opt().is_some() {
+        const STALE: &str = "Table structure changed. Refresh and copy the rows again";
+        let Some(WorkspaceTab::Relation(tab)) = self.tabs.get(self.active_tab) else {
+            return Vec::new();
+        };
+        let Some(profile) = self.relation_profile(tab) else {
+            self.notify_warning("Relation", "Table connection is unavailable");
+            return Vec::new();
+        };
+        let kind = profile.kind;
+        if profile.read_only {
+            self.notify_warning("Relation", "This profile is read-only");
             return Vec::new();
         }
-        if self.active_relation_is_tidb() {
-            return Vec::new();
-        }
-        if self
-            .relation_capabilities()
-            .as_ref()
-            .is_some_and(|capabilities| !Self::relation_operation_available(&capabilities.insert))
+        if tab.descriptor.kind != CatalogKind::Table
+            || !crate::db::capabilities::supports_grid_mutations(kind)
         {
+            self.notify_warning("Relation", "Grid inserts are unavailable for this table");
+            return Vec::new();
+        }
+        let Some(edit) = tab.edit.as_ref() else {
+            return Vec::new();
+        };
+        if tab.view != RelationView::Data
+            || tab.transaction_state != TransactionState::Idle
+            || !matches!(edit.mode, RelationGridMode::Browse)
+            || edit.has_pending_work()
+            || tab.query.focus.is_some()
+            || self.overlay.is_some()
+        {
+            return Vec::new();
+        }
+        if edit.yank.is_empty() {
+            self.notify_info("Relation", "No copied rows in this table");
+            return Vec::new();
+        }
+        let Some((connection, _)) = self.relation_write_session() else {
+            self.notify_warning("Relation", "Reconnect the table before pasting rows");
+            return Vec::new();
+        };
+        let Some(layout) = self.relation_yank_layout(tab, kind) else {
+            return Vec::new();
+        };
+        if tab.stale_native_identity
+            || !matches!(tab.data, RelationLoad::Ready(_))
+            || !relation_is_in_scope(tab, &profile.catalog_scope)
+            || edit.yank_layout.as_ref().is_none_or(|previous| {
+                previous.relation != layout.relation
+                    || previous.columns != layout.columns
+                    || (previous.metadata.is_some() && previous.metadata != layout.metadata)
+            })
+        {
+            self.notify_warning("Relation", STALE);
+            return Vec::new();
+        }
+        let (RelationLoad::Ready(ddl), Some((metadata, generated))) = (&tab.ddl, &layout.metadata)
+        else {
+            return self.load_relation_metadata(connection, MetadataPurpose::Paste);
+        };
+        let columns = layout
+            .columns
+            .iter()
+            .map(|column| column.name.clone())
+            .collect::<Vec<_>>();
+        if ddl.attribution.connection != connection
+            || ddl.value.relation.id != layout.relation.object_id
+            || crate::db::mutation::relation_column_mapping(metadata, &columns).is_none()
+        {
+            self.notify_warning("Relation", STALE);
+            return Vec::new();
+        }
+        if !Self::relation_operation_available(
+            &crate::db::mutation::relation_mutation_capabilities(kind, metadata).insert,
+        ) {
             self.notify_warning(
-                "Relation edit",
-                "This database driver cannot return inserted grid rows reliably",
+                "Relation",
+                "This driver cannot return inserted rows reliably",
             );
             return Vec::new();
         }
-        let row = self.active_grid_row();
+        let ddl = std::sync::Arc::clone(&ddl.value);
+        let position = tab.grid.selected_row.saturating_add(1).min(edit.rows.len());
+        let count = edit.yank.len();
         let Some(edit) = self.relation_session_mut() else {
             return Vec::new();
         };
-        let position = row.saturating_add(1);
-        if !edit.paste_row(position) {
+        if !edit.paste_rows(position, columns.len(), generated) {
+            self.notify_warning(
+                "Relation",
+                "Copied rows have incompatible columns or unsupported values",
+            );
             return Vec::new();
+        }
+        edit.yank_layout = Some(layout);
+        let end = position + count;
+        let warnings = crate::model::relation_review::insert_warnings_for_rows(
+            &edit.rows[position..end],
+            &ddl,
+            kind,
+            &columns,
+        );
+        let message = if count == 1 {
+            format!("Added draft row {end} · no database changes")
+        } else {
+            format!(
+                "Added {count} draft rows ({}–{end}) · no database changes",
+                position + 1
+            )
+        };
+        if warnings.is_empty() {
+            self.notify_success("Relation", message);
+        } else {
+            self.notify_warning("Relation", format!("{message} · {}", warnings.join(" · ")));
         }
         Vec::new()
     }

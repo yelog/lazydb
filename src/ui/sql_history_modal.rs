@@ -12,6 +12,10 @@ use crate::{
     app::App,
     model::{
         editor::EditorViewport,
+        sql_history::{
+            ExecutionHistory, HistoryExecutionStatus, HistoryLanguage, HistoryResultCertainty,
+            error_category_name,
+        },
         sql_history_view::{SqlHistoryMode, SqlHistoryState},
     },
     sql::SqlStatementKind,
@@ -62,18 +66,37 @@ pub(crate) fn render(
     .split(inner);
     render_header(frame, content[0], view, theme, state);
     render_content(frame, content[1], app, view, theme, state);
+    let actions: &[(&str, &str)] = match view.mode {
+        SqlHistoryMode::Sql => &[("Esc", "back"), ("↑↓", "scroll")],
+        SqlHistoryMode::Search => &[("Enter", "browse"), ("Esc", "back")],
+        SqlHistoryMode::Browse if view.error.is_some() => &[("r", "retry"), ("Esc", "close")],
+        SqlHistoryMode::Browse => &[
+            ("Enter", "details"),
+            ("y", "copy"),
+            ("Ctrl-o", "new draft"),
+            ("/", "search"),
+            ("Esc", "close"),
+            ("PgDn", "more"),
+        ],
+    };
+    let footer = actions
+        .iter()
+        .filter(|(key, _)| {
+            *key != "Ctrl-o"
+                || view
+                    .selected_item()
+                    .and_then(ExecutionHistory::draft_sql)
+                    .is_some()
+        })
+        .flat_map(|(key, label)| {
+            [
+                Span::styled(format!(" {key} "), Style::new().fg(theme.action)),
+                Span::raw(format!("{label} ")),
+            ]
+        })
+        .collect::<Vec<_>>();
     frame.render_widget(
-        Paragraph::new(Line::from(vec![
-            Span::styled(" ↑↓ ", Style::new().fg(theme.action)),
-            Span::raw("select  "),
-            Span::styled("Enter ", Style::new().fg(theme.action)),
-            Span::raw("SQL  "),
-            Span::styled("y ", Style::new().fg(theme.action)),
-            Span::raw("copy  "),
-            Span::styled("Esc ", Style::new().fg(theme.action)),
-            Span::raw("close"),
-        ]))
-        .style(Style::new().fg(theme.muted)),
+        Paragraph::new(Line::from(footer)).style(Style::new().fg(theme.muted)),
         content[2],
     );
 }
@@ -111,7 +134,10 @@ fn render_header(
         let query = if view.search.value().is_empty() {
             "Search: all SQL".to_owned()
         } else {
-            format!("Search: {}", view.search.value())
+            format!(
+                "Search: {}",
+                crate::security::project_editor_line(view.search.value()).text
+            )
         };
         frame.render_widget(
             Paragraph::new(Span::styled(
@@ -138,11 +164,24 @@ fn render_content(
     theme: Theme,
     state: &mut super::UiState,
 ) {
-    let split = if area.width >= 92 {
-        Layout::horizontal([Constraint::Percentage(60), Constraint::Percentage(40)]).split(area)
-    } else {
-        Layout::vertical([Constraint::Percentage(48), Constraint::Percentage(52)]).split(area)
-    };
+    if let Some(error) = &view.error {
+        frame.render_widget(
+            Paragraph::new(crate::security::sanitize_terminal_text(error))
+                .style(Style::new().fg(theme.warning))
+                .wrap(ratatui::widgets::Wrap { trim: true }),
+            area,
+        );
+        return;
+    }
+    if area.width < 92 {
+        return if view.mode == SqlHistoryMode::Sql {
+            render_detail(frame, area, app, view, theme, state)
+        } else {
+            render_list(frame, area, app, view, theme, state)
+        };
+    }
+    let split =
+        Layout::horizontal([Constraint::Percentage(60), Constraint::Percentage(40)]).split(area);
     render_list(frame, split[0], app, view, theme, state);
     render_detail(frame, split[1], app, view, theme, state);
 }
@@ -171,7 +210,17 @@ fn render_list(
         .saturating_sub(if has_type_column { TYPE_WIDTH } else { 0 });
     let mut visible_ids = HashSet::new();
     let mut y = inner.y;
-    for (index, item) in view.items.iter().enumerate().skip(view.list_offset) {
+    // Reserve room for the selected execution even with three-line previews.
+    let selected = view
+        .items
+        .iter()
+        .position(|item| Some(item.execution_id) == view.selected_execution)
+        .unwrap_or_default();
+    let offset = view
+        .list_offset
+        .min(selected)
+        .max(selected.saturating_sub(inner.height.saturating_sub(2) as usize / 4));
+    for (index, item) in view.items.iter().enumerate().skip(offset) {
         if y >= inner.bottom() {
             break;
         }
@@ -217,10 +266,12 @@ fn render_list(
             .collect::<Vec<_>>();
         let metadata = Line::from(Span::styled(
             format!(
-                "{} · {} · {}",
+                "{}{} · {} · {} · {}",
+                if selected { "> " } else { "  " },
+                item.source_label(),
+                execution_status(item),
                 format_timestamp(item.requested_at),
-                item.database.as_deref().unwrap_or("—"),
-                format_status(item.status)
+                item.database.as_deref().unwrap_or("—")
             ),
             Style::new().fg(theme.muted),
         ));
@@ -331,10 +382,34 @@ fn render_detail(
         frame.render_widget(Paragraph::new(" Select an execution record"), inner);
         return;
     };
-    let info_height = inner.height.min(7);
+    let info_height = inner.height.saturating_sub(3).min(8);
     let sections =
         Layout::vertical([Constraint::Length(info_height), Constraint::Min(1)]).split(inner);
+    let mut status = Line::from(format!("Status     {}", execution_status(item)));
+    if item.language == HistoryLanguage::Sql
+        && item.status == HistoryExecutionStatus::Failed
+        && let Some(category) = item.error_category
+    {
+        let label = match category {
+            crate::db::ErrorCategory::Cancelled => "cancellation",
+            _ => error_category_name(category),
+        };
+        status.push_span(Span::styled(
+            format!(" · {label}"),
+            Style::new().fg(theme.warning),
+        ));
+    }
     let info = vec![
+        status,
+        Line::from(format!(
+            "Txn        {}",
+            format_transaction(item.transaction_outcome)
+        )),
+        Line::from(format!(
+            "Elapsed    {}",
+            item.elapsed_millis
+                .map_or("—".into(), |v| format!("{v} ms"))
+        )),
         Line::from(format!(
             "Time       {}",
             format_timestamp(item.requested_at)
@@ -346,12 +421,6 @@ fn render_detail(
         Line::from(format!(
             "Schema     {}",
             item.schema.as_deref().unwrap_or("—")
-        )),
-        Line::from(format!("Status     {}", format_status(item.status))),
-        Line::from(format!(
-            "Elapsed    {}",
-            item.elapsed_millis
-                .map_or("—".into(), |v| format!("{v} ms"))
         )),
         Line::from(format!(
             "Rows       {}",
@@ -366,7 +435,7 @@ fn render_detail(
         Paragraph::new(info).style(Style::new().fg(theme.text)),
         sections[0],
     );
-    if view.selected_item().is_some() {
+    if view.loaded_execution_id == Some(item.execution_id) {
         let code_area = sections[1];
         let viewport = EditorViewport {
             // The read-only renderer reserves a five-cell gutter for the
@@ -375,21 +444,22 @@ fn render_detail(
             height: code_area.height.saturating_sub(1) as usize,
         };
         if let Ok(snapshot) = app.sql_history_editor_snapshot(viewport) {
-            let mongo = view.selected_item().is_some_and(|item| {
-                item.language == crate::model::sql_history::HistoryLanguage::Mongo
-            });
             super::read_only_sql::ReadOnlySqlEditor {
                 session_id: view.editor_session_id,
                 snapshot: &snapshot,
                 block: Block::default()
                     .borders(Borders::TOP)
                     .border_style(Style::new().fg(theme.border))
-                    .title(if mongo {
-                        " MONGO SUMMARY "
-                    } else if item.source_sql.is_some() {
-                        " EXECUTED SQL "
-                    } else {
-                        " SQL "
+                    .title(match item.language {
+                        HistoryLanguage::Mongo => " MONGO SUMMARY ",
+                        HistoryLanguage::Rest => " REST REQUEST ",
+                        HistoryLanguage::Sql
+                            if item.status == HistoryExecutionStatus::NotExecuted =>
+                        {
+                            " NOT SENT "
+                        }
+                        HistoryLanguage::Sql if item.source_sql.is_some() => " EXECUTED SQL ",
+                        HistoryLanguage::Sql => " ARCHIVED SQL ",
                     }),
                 focused: view.mode == SqlHistoryMode::Sql,
                 show_line_numbers: true,
@@ -421,6 +491,16 @@ fn format_timestamp(millis: i64) -> String {
                 .to_string()
         })
         .unwrap_or_else(|| "unknown time".into())
+}
+
+fn execution_status(item: &ExecutionHistory) -> &'static str {
+    if item.certainty == HistoryResultCertainty::Unknown {
+        "outcome unknown"
+    } else if item.status == HistoryExecutionStatus::Cancelled {
+        "stopped"
+    } else {
+        format_status(item.status)
+    }
 }
 
 fn format_status(status: crate::model::sql_history::HistoryExecutionStatus) -> &'static str {

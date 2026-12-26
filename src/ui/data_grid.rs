@@ -11,6 +11,7 @@ use uuid::Uuid;
 use crate::{
     db::catalog::CatalogKind,
     db::{query::ResultSet, value::CellValue},
+    model::relation_edit::{EditableRow, EditableRowState},
     security::sanitize_terminal_text,
 };
 
@@ -272,19 +273,13 @@ pub(crate) fn render(
             }
             crate::model::relation_edit::EditableRowState::Clean => None,
         });
-        let changed_columns = editable.and_then(|row| match &row.state {
-            crate::model::relation_edit::EditableRowState::Updated { changed_columns } => {
-                Some(changed_columns)
-            }
-            _ => None,
-        });
         Row::new(body_cells(
             &visible,
             row_index,
             number_width,
             |column| grid_cell(result, edit, row_index, column),
             row_style,
-            changed_columns,
+            editable,
             plan.map(|plan| (plan, icons)),
             theme,
         ))
@@ -344,7 +339,7 @@ pub(crate) fn render(
             x = x.saturating_add(column.rendered_width).saturating_add(1);
         }
     }
-    if result.rows.is_empty() && table_area.height >= 2 {
+    if row_count == 0 && table_area.height >= 2 {
         frame.render_widget(
             Paragraph::new("No rows")
                 .style(Style::new().fg(theme.muted).bg(theme.surface))
@@ -399,6 +394,27 @@ fn grid_cell<'a>(
     }
 }
 
+fn cell_preview(
+    value: &CellValue,
+    editable: Option<&EditableRow>,
+    column: usize,
+    width: usize,
+) -> String {
+    if let Some(row) = editable
+        && row.state == EditableRowState::InsertDraft
+    {
+        if !row.supplied_columns.contains(&column) {
+            return "DEFAULT".to_owned();
+        }
+        match value {
+            CellValue::Null => return "NULL".to_owned(),
+            CellValue::Text(text) if text.is_empty() => return "''".to_owned(),
+            _ => {}
+        }
+    }
+    value.display_text(width)
+}
+
 fn automatic_widths(
     result: &ResultSet,
     edit: Option<&crate::model::relation_edit::RelationEditSession>,
@@ -416,7 +432,12 @@ fn automatic_widths(
             let mut content = 0;
             for row in 0..row_count {
                 if let Some(value) = grid_cell(result, edit, row, column_index) {
-                    let text = value.display_text(40);
+                    let text = cell_preview(
+                        value,
+                        edit.and_then(|session| session.rows.get(row)),
+                        column_index,
+                        40,
+                    );
                     content = content.max(UnicodeWidthStr::width(text.as_str()));
                     // Two cells are reserved for padding, and the total is capped at 40.
                     if content >= 38 {
@@ -604,10 +625,14 @@ fn body_cells<'a>(
     number_width: u16,
     value_at: impl Fn(usize) -> Option<&'a CellValue>,
     row_style: Option<Style>,
-    changed_columns: Option<&std::collections::BTreeSet<usize>>,
+    editable: Option<&EditableRow>,
     plan: Option<(&super::query_plan::Plan, IconSet)>,
     theme: Theme,
 ) -> Vec<Cell<'static>> {
+    let changed_columns = editable.and_then(|row| match &row.state {
+        EditableRowState::Updated { changed_columns } => Some(changed_columns),
+        _ => None,
+    });
     let separator_style = Style::new().fg(theme.grid_border).bg(theme.surface);
     let row_number_style = row_number_style(row_style, changed_columns.is_some(), theme);
     let mut cells = Vec::with_capacity(visible.len().saturating_mul(2).saturating_add(2));
@@ -626,7 +651,12 @@ fn body_cells<'a>(
         }
         let value = value_at(column.index).unwrap_or(&CellValue::Null);
         let width = column.rendered_width.saturating_sub(2);
-        let preview = sanitize_terminal_text(&value.display_text(usize::from(width)));
+        let preview = sanitize_terminal_text(&cell_preview(
+            value,
+            editable,
+            column.index,
+            usize::from(width),
+        ));
         if let Some((plan, icons)) = plan
             && !matches!(value, CellValue::Null)
             && let Some(line) = plan.cell(row_index, column.index, &preview, width, icons, theme)
@@ -1115,6 +1145,52 @@ mod tests {
         assert_eq!(buffer[(10, 1)].bg, theme.surface);
         assert_eq!(buffer[(17, 1)].symbol(), "│");
         assert_eq!(buffer[(17, 1)].bg, theme.surface);
+    }
+
+    #[test]
+    fn empty_table_renders_default_null_and_empty_string_in_distinct_new_rows() {
+        let result = ResultSet {
+            columns: vec![ColumnMeta {
+                name: "note".into(),
+                type_name: "TEXT".into(),
+            }],
+            ..Default::default()
+        };
+        let mut edit = RelationEditSession::default();
+        for row in 0..3 {
+            edit.insert_row(row, vec![CellValue::Null]);
+        }
+        edit.update_cell(1, 0, CellValue::Null);
+        edit.update_cell(2, 0, CellValue::Text(String::new()));
+        let mut terminal = Terminal::new(TestBackend::new(30, 6)).unwrap();
+        terminal
+            .draw(|frame| {
+                super::render(
+                    frame,
+                    Rect::new(0, 0, 30, 6),
+                    uuid::Uuid::nil(),
+                    &result,
+                    0,
+                    Default::default(),
+                    &[],
+                    Theme::deep_space(),
+                    Block::default(),
+                    &mut crate::ui::UiState::new(),
+                    Some(&edit),
+                    IconSet::new(IconMode::Ascii),
+                    super::Header::Plain,
+                );
+            })
+            .unwrap();
+        for (row, expected) in ["DEFAULT", "NULL", "''"].into_iter().enumerate() {
+            let line = (0..30)
+                .map(|x| terminal.backend().buffer()[(x, row as u16 + 1)].symbol())
+                .collect::<String>();
+            assert!(
+                line.contains(expected) && !line.contains("No rows"),
+                "{line}"
+            );
+        }
     }
 
     #[test]

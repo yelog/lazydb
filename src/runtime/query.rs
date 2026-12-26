@@ -28,7 +28,7 @@ use crate::{
         pagination::{PageRequest, ResultPagination},
         sql_history::{
             ExecutionHistory, HistoryExecutionStatus as Status, HistoryLanguage,
-            HistoryResultCertainty as Certainty, HistoryTransactionOutcome,
+            HistoryResultCertainty as Certainty,
         },
         workspace::ConnectionIdentity,
     },
@@ -177,28 +177,16 @@ impl QueryControl {
         language: HistoryLanguage,
     ) -> Option<(&'a HistoryRecorder, Uuid)> {
         let recorder = recorder?;
-        let execution_id = Uuid::new_v4();
-        let _ = recorder
-            .start(ExecutionHistory {
-                execution_id,
-                operation_id: self.operation_id,
-                transaction_id: None,
-                sql: sql.to_owned(),
-                source_sql: source_sql.map(str::to_owned),
-                status: Status::Running,
-                certainty: Certainty::Confirmed,
-                transaction_outcome: HistoryTransactionOutcome::NotApplicable,
-                affected_rows: None,
-                returned_rows: None,
-                requested_at: chrono::Utc::now().timestamp_millis(),
-                elapsed_millis: None,
-                profile_id: Some(target.profile_id),
-                database: Some(target.database.clone()),
-                schema: target.schema.clone(),
-                language,
-                mongo_command: None,
-            })
-            .await;
+        let history = ExecutionHistory::running(
+            self.operation_id,
+            None,
+            target,
+            sql.to_owned(),
+            source_sql.map(str::to_owned),
+            language,
+        );
+        let execution_id = history.execution_id;
+        let _ = recorder.start(history).await;
         Some((recorder, execution_id))
     }
 

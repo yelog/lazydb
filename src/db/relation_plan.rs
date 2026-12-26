@@ -1,10 +1,47 @@
+use std::collections::BTreeSet;
+
 use crate::{
     db::{
+        catalog::{CatalogMetadata, OptionalMetadata, RelationDdl},
         mutation::{InputValue, MetadataFingerprint, RelationColumnMapping},
         value::CellValue,
     },
     model::relation_edit::{EditableRow, EditableRowState},
+    profile::DatabaseKind,
 };
+
+/// The result order can differ from catalog order. A name, key membership or
+/// default expression alone says nothing about whether INSERT accepts a value.
+pub(crate) fn generated_columns(
+    ddl: &RelationDdl,
+    kind: DatabaseKind,
+    columns: &[String],
+) -> BTreeSet<usize> {
+    ddl.children
+        .entries
+        .iter()
+        .filter_map(|entry| {
+            let CatalogMetadata::Column(column) = &entry.metadata else {
+                return None;
+            };
+            let generated = column.generated_always.unwrap_or_else(|| {
+                matches!(
+                    column.generated_expression,
+                    OptionalMetadata::Supported(Some(_))
+                ) || (kind == DatabaseKind::SqlServer
+                    && (column.identity == OptionalMetadata::Supported(Some(true))
+                        || column.native_type.eq_ignore_ascii_case("rowversion")
+                        || column.native_type.eq_ignore_ascii_case("timestamp")))
+            });
+            if !generated {
+                return None;
+            }
+            columns
+                .iter()
+                .position(|name| *name == entry.qualified_name.object)
+        })
+        .collect()
+}
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct PlannedInsert {

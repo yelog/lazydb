@@ -17,6 +17,7 @@ pub enum TransactionRequest {
         reply: tokio::sync::oneshot::Sender<Result<QueryOutcome, TransactionError>>,
     },
     Page {
+        history: Option<Box<crate::history::ManualPageHistory>>,
         source_sql: String,
         dialect: crate::sql::SqlDialect,
         count_sql: String,

@@ -189,6 +189,7 @@ where
                     }
                 }
                 TransactionRequest::Page {
+                    history,
                     source_sql,
                     dialect,
                     count_sql,
@@ -198,26 +199,26 @@ where
                 } => {
                     let mut cancel = Some(cancel);
                     let total = if page.resolve_total {
-                        let Some(result) =
-                            execute_or_cancel(guard.backend_mut(), &count_sql, &mut cancel).await
-                        else {
-                            let disposition = cancel_and_rollback(&mut guard).await;
-                            if disposition == WorkerDisposition::CancelledAndRolledBack {
-                                let _ = reply.send(Err(TransactionError("cancelled".into())));
-                            }
-                            return disposition;
-                        };
-                        match result {
-                            Ok(outcome) => match count_from_outcome(&outcome) {
-                                Ok(total) => Some(total),
-                                Err(error) => {
-                                    let _ = reply.send(Err(error));
-                                    return WorkerDisposition::Quarantine;
-                                }
-                            },
-                            Err(error) => {
+                        match page_step(
+                            &mut guard,
+                            &count_sql,
+                            &mut cancel,
+                            history.as_deref(),
+                            &source_sql,
+                            |outcome| count_from_outcome(&outcome),
+                        )
+                        .await
+                        {
+                            Ok(count) => Some(count),
+                            Err(PageError::Statement(error)) => {
                                 let _ = reply.send(Err(error));
                                 return WorkerDisposition::Quarantine;
+                            }
+                            Err(PageError::Cancelled(disposition)) => {
+                                if disposition == WorkerDisposition::CancelledAndRolledBack {
+                                    let _ = reply.send(Err(TransactionError("cancelled".into())));
+                                }
+                                return disposition;
                             }
                         }
                     } else {
@@ -236,16 +237,22 @@ where
                                 return WorkerDisposition::Quarantine;
                             }
                         };
-                    let Some(result) =
-                        execute_or_cancel(guard.backend_mut(), &page_sql, &mut cancel).await
-                    else {
-                        let disposition = cancel_and_rollback(&mut guard).await;
-                        if disposition == WorkerDisposition::CancelledAndRolledBack {
-                            let _ = reply.send(Err(TransactionError("cancelled".into())));
+                    match page_step(
+                        &mut guard,
+                        &page_sql,
+                        &mut cancel,
+                        history.as_deref(),
+                        &source_sql,
+                        Ok,
+                    )
+                    .await
+                    {
+                        Err(PageError::Cancelled(disposition)) => {
+                            if disposition == WorkerDisposition::CancelledAndRolledBack {
+                                let _ = reply.send(Err(TransactionError("cancelled".into())));
+                            }
+                            return disposition;
                         }
-                        return disposition;
-                    };
-                    match result {
                         Ok(mut outcome) => {
                             let pagination = crate::model::pagination::ResultPagination::from_query(
                                 page,
@@ -254,7 +261,7 @@ where
                             );
                             let _ = reply.send(Ok((outcome, pagination)));
                         }
-                        Err(error) => {
+                        Err(PageError::Statement(error)) => {
                             let _ = reply.send(Err(error));
                         }
                     }
@@ -346,6 +353,89 @@ async fn cancel_and_rollback<B: TransactionBackend>(
     }
     guard.disarm();
     WorkerDisposition::CancelledAndRolledBack
+}
+
+enum PageError {
+    Cancelled(WorkerDisposition),
+    Statement(TransactionError),
+}
+
+async fn page_step<B: TransactionBackend, T>(
+    guard: &mut ArmedGuard<B>,
+    sql: &str,
+    cancel: &mut Option<tokio::sync::oneshot::Receiver<()>>,
+    history: Option<&crate::history::ManualPageHistory>,
+    source: &str,
+    decode: impl FnOnce(QueryOutcome) -> Result<T, TransactionError>,
+) -> Result<T, PageError> {
+    use crate::model::sql_history::{
+        ExecutionHistory, HistoryExecutionStatus as Status, HistoryLanguage,
+        HistoryResultCertainty as Certainty,
+    };
+    let recording = if let Some(history) = history {
+        let row = ExecutionHistory::running(
+            history.operation_id,
+            Some(history.transaction_id),
+            &history.target,
+            sql.to_owned(),
+            Some(source.to_owned()),
+            HistoryLanguage::Sql,
+        );
+        let id = row.execution_id;
+        let _ = history.recorder.start(row).await;
+        Some((&history.recorder, id))
+    } else {
+        None
+    };
+    let started = std::time::Instant::now();
+    let response = execute_or_cancel(guard.backend_mut(), sql, cancel).await;
+    let elapsed = Some(started.elapsed().as_millis());
+    let rows = response
+        .as_ref()
+        .and_then(|r| r.as_ref().ok())
+        .map(|outcome| outcome.stats.fetched_row_count);
+    let result = match response {
+        Some(result) => result.and_then(decode).map_err(PageError::Statement),
+        None => Err(PageError::Cancelled(cancel_and_rollback(guard).await)),
+    };
+    if let Some((recorder, id)) = recording {
+        let _ = match &result {
+            Ok(_) => {
+                recorder
+                    .finish_with_certainty(
+                        id,
+                        Status::Succeeded,
+                        Certainty::Confirmed,
+                        None,
+                        rows,
+                        elapsed,
+                    )
+                    .await
+            }
+            Err(PageError::Statement(error)) => {
+                recorder
+                    .finish_error(
+                        id,
+                        Status::Failed,
+                        Certainty::Confirmed,
+                        elapsed,
+                        error.history_snapshot().category,
+                    )
+                    .await
+            }
+            Err(PageError::Cancelled(disposition)) => {
+                let certainty = if *disposition == WorkerDisposition::CancelledAndRolledBack {
+                    Certainty::Confirmed
+                } else {
+                    Certainty::Unknown
+                };
+                recorder
+                    .finish_with_certainty(id, Status::Cancelled, certainty, None, None, elapsed)
+                    .await
+            }
+        };
+    }
+    result
 }
 
 async fn execute_or_cancel<B: TransactionBackend>(
@@ -890,6 +980,7 @@ mod tests {
                 worker
                     .requests
                     .send(TransactionRequest::Page {
+                        history: None,
                         source_sql: "SELECT * FROM slow_items".into(),
                         dialect: crate::sql::SqlDialect::Sqlite,
                         count_sql: if during_count { "slow" } else { "count" }.into(),
@@ -974,6 +1065,7 @@ mod tests {
             worker
                 .requests
                 .send(TransactionRequest::Page {
+                    history: None,
                     source_sql: format!("SELECT pg_sleep(30) FROM {table}"),
                     dialect: crate::sql::SqlDialect::Postgres,
                     count_sql: format!("SELECT count(*) FROM {table} WHERE pg_sleep(30) IS NULL"),
@@ -1033,6 +1125,19 @@ mod tests {
 
     #[tokio::test]
     async fn resolved_last_page_rebuilds_page_sql_after_count() {
+        use crate::model::sql_history::HistoryExecutionStatus;
+        use crate::persistence::sql_history::{HistoryPageRequest, HistoryStore};
+        use uuid::Uuid;
+        let dir = tempfile::tempdir().unwrap();
+        let store = HistoryStore::open(dir.path().join("history.sqlite3"))
+            .await
+            .unwrap();
+        let recorder = crate::history::HistoryRecorder::default_capacity(store.clone());
+        let operation_id = Uuid::new_v4();
+        let transaction_id = Uuid::new_v4();
+        let profile = crate::profile::import_connection_url("sqlite::memory:", None)
+            .unwrap()
+            .profile;
         let fake = Fake::default();
         let log = fake.log.clone();
         let worker = spawn_transaction_worker(fake);
@@ -1041,6 +1146,12 @@ mod tests {
         worker
             .requests
             .send(TransactionRequest::Page {
+                history: Some(Box::new(crate::history::ManualPageHistory {
+                    recorder: recorder.clone(),
+                    operation_id,
+                    transaction_id,
+                    target: crate::model::execution_target::ExecutionTarget::from_profile(&profile),
+                })),
                 source_sql: "SELECT * FROM items".into(),
                 dialect: crate::sql::SqlDialect::Sqlite,
                 count_sql: "count".into(),
@@ -1052,8 +1163,32 @@ mod tests {
                 reply,
             })
             .unwrap();
-        let _ = result.await.unwrap();
+        result.await.unwrap().unwrap();
+        recorder.flush().await.unwrap();
+        let rows = store
+            .page(HistoryPageRequest {
+                limit: 10,
+                search: None,
+                cursor: None,
+                status: None,
+                transaction_outcome: None,
+                database: None,
+            })
+            .await
+            .unwrap()
+            .items;
+        assert_eq!(rows.len(), 2);
+        assert_ne!(rows[0].execution_id, rows[1].execution_id);
+        for row in &rows {
+            assert_eq!(row.status, HistoryExecutionStatus::Succeeded);
+            assert_eq!(row.operation_id, operation_id);
+            assert_eq!(row.transaction_id, Some(transaction_id));
+            assert_eq!(row.display_sql(), "SELECT * FROM items");
+            assert!(row.elapsed_millis.is_some());
+        }
         let log = log.lock().unwrap();
+        assert!(rows.iter().any(|row| row.sql == log[2]));
+        assert!(rows.iter().any(|row| row.sql == "count"));
         assert_eq!(log.len(), 3);
         assert_eq!(log[1], "count");
         assert!(log[2].ends_with("LIMIT 501 OFFSET 1000"));

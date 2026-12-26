@@ -42,8 +42,26 @@ impl TransactionReviewFocus {
     }
 }
 
+/// The write context that produced a review, rechecked just before commit.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct ReviewTarget {
+    pub target: crate::model::execution_target::ExecutionTarget,
+    pub connection: Option<crate::identity::ConnectionIdentity>,
+    pub environment: crate::profile::Environment,
+    pub read_only: bool,
+    pub kind: crate::profile::DatabaseKind,
+    pub relation: Option<crate::model::relation::RelationKey>,
+    pub metadata: Option<(
+        crate::db::mutation::MetadataFingerprint,
+        std::collections::BTreeSet<usize>,
+    )>,
+    pub generation: u64,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct TransactionReviewState {
+    pub(crate) target: Option<Box<ReviewTarget>>,
+    pub(crate) summary: Vec<String>,
     pub tab_id: Uuid,
     pub prompt: Option<DeferredTransactionPrompt>,
     pub focus: TransactionReviewFocus,

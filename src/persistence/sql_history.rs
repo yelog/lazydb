@@ -6,8 +6,10 @@ use sqlx::{
 use thiserror::Error;
 use uuid::Uuid;
 
+use crate::db::ErrorCategory;
 use crate::model::sql_history::{
-    ExecutionHistory, HistoryExecutionStatus, HistoryResultCertainty, HistoryTransactionOutcome,
+    ExecutionHistory, HistoryExecutionStatus, HistoryLanguage, HistoryResultCertainty,
+    HistoryTransactionOutcome, error_category_name,
 };
 
 const SCHEMA: &str = include_str!("sql_history/schema_v1.sql");
@@ -44,6 +46,16 @@ pub struct HistoryPage {
     pub next_cursor: Option<HistoryCursor>,
 }
 
+pub(crate) struct HistoryCompletion {
+    pub execution_id: Uuid,
+    pub status: HistoryExecutionStatus,
+    pub certainty: HistoryResultCertainty,
+    pub affected_rows: Option<u64>,
+    pub returned_rows: Option<usize>,
+    pub elapsed_millis: Option<u128>,
+    pub error_category: Option<ErrorCategory>,
+}
+
 #[derive(Clone)]
 pub struct HistoryStore {
     pool: SqlitePool,
@@ -76,8 +88,8 @@ impl HistoryStore {
             "INSERT INTO history_executions
              (execution_id, operation_id, transaction_id, requested_at, sql, source_sql, status,
               certainty, transaction_outcome, affected_rows, returned_rows, elapsed_millis,
-               profile_id, database_name, schema_name, language, mongo_command)
-              VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)",
+               profile_id, database_name, schema_name, language, mongo_command, error_category)
+              VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?)",
         )
         .bind(history.execution_id.to_string())
         .bind(history.operation_id.to_string())
@@ -95,6 +107,12 @@ impl HistoryStore {
         .bind(history.database)
         .bind(history.schema)
         .bind(language_name(history.language))
+        .bind(
+            history
+                .error_category
+                .filter(|_| history.language == HistoryLanguage::Sql)
+                .map(error_category_name),
+        )
         .execute(&self.pool)
         .await?;
         Ok(())
@@ -128,25 +146,39 @@ impl HistoryStore {
         returned_rows: Option<usize>,
         elapsed_millis: Option<u128>,
     ) -> Result<(), HistoryStoreError> {
-        let current = self.detail(execution_id).await?;
-        if let Some(current) = current
-            && current.certainty == HistoryResultCertainty::Confirmed
-            && is_terminal(current.status)
-            && certainty == HistoryResultCertainty::Unknown
-        {
-            return Ok(());
-        }
+        self.finish_execution(HistoryCompletion {
+            execution_id,
+            status,
+            certainty,
+            affected_rows,
+            returned_rows,
+            elapsed_millis,
+            error_category: None,
+        })
+        .await
+    }
+
+    pub(crate) async fn finish_execution(
+        &self,
+        completion: HistoryCompletion,
+    ) -> Result<(), HistoryStoreError> {
+        // Make the certainty check part of the same write so a late, uncertain
+        // failure cannot replace a confirmed completion or add a stale error.
         sqlx::query(
             "UPDATE history_executions
-             SET status = ?, certainty = ?, affected_rows = ?, returned_rows = ?, elapsed_millis = ?
-             WHERE execution_id = ?",
+             SET status = ?, certainty = ?, affected_rows = ?, returned_rows = ?, elapsed_millis = ?,
+                 error_category = CASE WHEN language = 'sql' THEN ? END
+             WHERE execution_id = ?
+               AND (? OR certainty <> 'confirmed' OR status IN ('queued', 'running'))",
         )
-        .bind(status_name(status))
-        .bind(certainty_name(certainty))
-        .bind(affected_rows.map(|value| value as i64))
-        .bind(returned_rows.map(|value| value as i64))
-        .bind(elapsed_millis.map(|value| value as i64))
-        .bind(execution_id.to_string())
+        .bind(status_name(completion.status))
+        .bind(certainty_name(completion.certainty))
+        .bind(completion.affected_rows.map(|value| value as i64))
+        .bind(completion.returned_rows.map(|value| value as i64))
+        .bind(completion.elapsed_millis.map(|value| value as i64))
+        .bind(completion.error_category.map(error_category_name))
+        .bind(completion.execution_id.to_string())
+        .bind(completion.certainty == HistoryResultCertainty::Confirmed)
         .execute(&self.pool)
         .await?;
         Ok(())
@@ -188,7 +220,7 @@ impl HistoryStore {
         let row = sqlx::query(
             "SELECT execution_id, operation_id, transaction_id, sql, source_sql, status, certainty,
                     transaction_outcome, affected_rows, returned_rows, requested_at, elapsed_millis,
-                    profile_id, database_name, schema_name, language, mongo_command
+                    profile_id, database_name, schema_name, language, mongo_command, error_category
              FROM history_executions WHERE execution_id = ?",
         )
         .bind(execution_id.to_string())
@@ -206,7 +238,7 @@ impl HistoryStore {
         let mut query = QueryBuilder::<Sqlite>::new(
             "SELECT execution_id, operation_id, transaction_id, sql, source_sql, status, certainty,
              transaction_outcome, affected_rows, returned_rows, requested_at, elapsed_millis,
-             profile_id, database_name, schema_name, language, mongo_command FROM history_executions WHERE 1 = 1",
+             profile_id, database_name, schema_name, language, mongo_command, error_category FROM history_executions WHERE 1 = 1",
         );
         if let Some(search) = request.search {
             let literal = search
@@ -246,19 +278,14 @@ impl HistoryStore {
             .build()
             .fetch_all(&self.pool)
             .await?;
-        let next_cursor = rows
-            .last()
-            .map(|row| {
-                Ok::<HistoryCursor, HistoryStoreError>(HistoryCursor {
-                    requested_at: row.get("requested_at"),
-                    execution_id: parse_id(row.get::<String, _>("execution_id"))?,
-                })
-            })
-            .transpose()?;
         let items = rows
             .into_iter()
             .map(row_to_history)
-            .collect::<Result<_, _>>()?;
+            .collect::<Result<Vec<_>, _>>()?;
+        let next_cursor = items.last().map(|row| HistoryCursor {
+            requested_at: row.requested_at,
+            execution_id: row.execution_id,
+        });
         Ok(HistoryPage { items, next_cursor })
     }
 }
@@ -321,6 +348,10 @@ async fn initialize_schema(pool: &SqlitePool) -> Result<(), HistoryStoreError> {
             "source_sql",
             "ALTER TABLE history_executions ADD COLUMN source_sql TEXT",
         ),
+        (
+            "error_category",
+            "ALTER TABLE history_executions ADD COLUMN error_category TEXT",
+        ),
     ] {
         if !columns.contains(column) {
             sqlx::query(query).execute(&mut *tx).await?;
@@ -332,26 +363,29 @@ async fn initialize_schema(pool: &SqlitePool) -> Result<(), HistoryStoreError> {
 
 fn row_to_history(row: sqlx::sqlite::SqliteRow) -> Result<ExecutionHistory, HistoryStoreError> {
     Ok(ExecutionHistory {
-        execution_id: parse_id(row.get("execution_id"))?,
-        operation_id: parse_id(row.get("operation_id"))?,
+        execution_id: parse_id(row.try_get("execution_id")?)?,
+        operation_id: parse_id(row.try_get("operation_id")?)?,
         transaction_id: row
             .try_get::<Option<String>, _>("transaction_id")?
             .map(parse_id)
             .transpose()?,
-        sql: row.get("sql"),
+        sql: row.try_get("sql")?,
         source_sql: row.try_get("source_sql")?,
-        status: parse_status(row.get("status"))?,
-        certainty: parse_certainty(row.get("certainty"))?,
-        transaction_outcome: parse_transaction_outcome(row.get("transaction_outcome"))?,
+        error_category: row
+            .try_get::<Option<&str>, _>("error_category")?
+            .and_then(parse_error_category),
+        status: parse_status(row.try_get("status")?)?,
+        certainty: parse_certainty(row.try_get("certainty")?)?,
+        transaction_outcome: parse_transaction_outcome(row.try_get("transaction_outcome")?)?,
         affected_rows: row
-            .get::<Option<i64>, _>("affected_rows")
+            .try_get::<Option<i64>, _>("affected_rows")?
             .map(|value| value as u64),
         returned_rows: row
-            .get::<Option<i64>, _>("returned_rows")
+            .try_get::<Option<i64>, _>("returned_rows")?
             .map(|value| value as usize),
-        requested_at: row.get("requested_at"),
+        requested_at: row.try_get("requested_at")?,
         elapsed_millis: row
-            .get::<Option<i64>, _>("elapsed_millis")
+            .try_get::<Option<i64>, _>("elapsed_millis")?
             .map(|value| value as u128),
         profile_id: row
             .try_get::<Option<String>, _>("profile_id")?
@@ -456,14 +490,18 @@ fn parse_transaction_outcome(
     }
 }
 
-fn is_terminal(status: HistoryExecutionStatus) -> bool {
-    matches!(
-        status,
-        HistoryExecutionStatus::Succeeded
-            | HistoryExecutionStatus::Failed
-            | HistoryExecutionStatus::TimedOut
-            | HistoryExecutionStatus::Cancelled
-            | HistoryExecutionStatus::Interrupted
-            | HistoryExecutionStatus::NotExecuted
-    )
+fn parse_error_category(value: &str) -> Option<ErrorCategory> {
+    Some(match value {
+        "configuration" => ErrorCategory::Configuration,
+        "authentication" => ErrorCategory::Authentication,
+        "network" => ErrorCategory::Network,
+        "permission" => ErrorCategory::Permission,
+        "sql" => ErrorCategory::Sql,
+        "constraint" => ErrorCategory::Constraint,
+        "unsupported" => ErrorCategory::Unsupported,
+        "cancelled" => ErrorCategory::Cancelled,
+        "internal" => ErrorCategory::Internal,
+        // Unknown or malformed categories must never become display text.
+        _ => return None,
+    })
 }

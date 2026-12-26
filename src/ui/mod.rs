@@ -1560,6 +1560,7 @@ fn render_with_state_at(
                 | Overlay::NotificationDetail(_)
                 | Overlay::WorkspaceRecovery(_)
                 | Overlay::WorkspaceSaveFailed { .. }
+                | Overlay::RelationTransactionConfirm(_)
         )
     ) {
         notifications::render(frame, area, app, theme, state, icons);
@@ -5444,26 +5445,47 @@ fn render_overlay(
                 u16::from(inner.height >= 12),
             ));
             let action_height = if inner.width < 42 { 3 } else { 1 };
+            let muted = Style::new().fg(theme.muted);
+            let mut header = Vec::new();
+            if let Some(target) = &review.target
+                && let Some(profile) = app
+                    .profiles
+                    .iter()
+                    .find(|p| p.id == target.target.profile_id)
+            {
+                let id = target.target.connection_label(&app.profiles);
+                let database = sanitize_terminal_text(&target.target.database);
+                let alias = sanitize_terminal_text(&profile.name);
+                header.push(Line::from(vec![
+                    environment_badge(profile, theme),
+                    Span::raw(format!("#{id} {alias} / {database}")),
+                ]));
+            }
+            header.push(Line::from(vec![
+                Span::styled(label, muted),
+                Span::styled(
+                    sanitize_terminal_text(&title),
+                    Style::new().fg(theme.text).add_modifier(Modifier::BOLD),
+                ),
+            ]));
+            header.push(Line::from(Span::styled(
+                status,
+                Style::new().fg(status_color),
+            )));
+            for (i, line) in review.summary.iter().enumerate() {
+                header.push(Line::from(Span::styled(
+                    sanitize_terminal_text(line),
+                    Style::new().fg(if i > 0 { theme.warning } else { theme.text }),
+                )));
+            }
+            let max_header = inner.height.saturating_sub(action_height + 6).max(2);
             let sections = Layout::vertical([
-                Constraint::Length(2),
+                Constraint::Length((header.len() as u16).min(max_header)),
                 Constraint::Min(0),
                 Constraint::Length(action_height + 4),
             ])
             .split(inner);
-            let muted = Style::new().fg(theme.muted);
-            frame.render_widget(
-                Paragraph::new(vec![
-                    Line::from(vec![
-                        Span::styled(label, muted),
-                        Span::styled(
-                            sanitize_terminal_text(&title),
-                            Style::new().fg(theme.text).add_modifier(Modifier::BOLD),
-                        ),
-                    ]),
-                    Line::from(Span::styled(status, Style::new().fg(status_color))),
-                ]),
-                sections[0],
-            );
+            frame.render_widget(Paragraph::new(header), sections[0]);
             let preview_block = Block::default()
                 .borders(Borders::TOP)
                 .border_style(Style::new().fg(theme.border))
@@ -6705,6 +6727,20 @@ fn render_transaction_exit_overlay(
             footer_area,
         );
     }
+}
+
+fn environment_badge(profile: &crate::profile::ConnectionProfile, theme: Theme) -> Span<'static> {
+    use crate::profile::Environment;
+    let (label, color) = match profile.environment {
+        Environment::Production => ("PROD", theme.error),
+        Environment::Staging => ("STG", theme.warning),
+        Environment::Development => ("DEV", theme.muted),
+    };
+    let access = if profile.read_only { "RO" } else { "RW" };
+    Span::styled(
+        format!(" [{label}] {access} "),
+        Style::new().fg(color).add_modifier(Modifier::BOLD),
+    )
 }
 
 fn render_transaction_summary_row(

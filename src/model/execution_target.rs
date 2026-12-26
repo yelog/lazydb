@@ -199,6 +199,25 @@ pub struct ExecutionTarget {
 }
 
 impl ExecutionTarget {
+    /// A short, credential-free identifier, disambiguated even when profiles
+    /// share both their display name and the first part of their UUID.
+    pub fn connection_label(&self, profiles: &[ConnectionProfile]) -> String {
+        let prefix = self.profile_id.as_fields().0;
+        let mut label = format!("{prefix:08x}");
+        let mut position = 1;
+        let mut collision = false;
+        for profile in profiles {
+            if profile.id != self.profile_id && profile.id.as_fields().0 == prefix {
+                collision = true;
+                position += usize::from(profile.id < self.profile_id);
+            }
+        }
+        if collision {
+            label.push_str(&format!("-{position}"));
+        }
+        label
+    }
+
     pub fn from_profile(profile: &ConnectionProfile) -> Self {
         let database = profile
             .database

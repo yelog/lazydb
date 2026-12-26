@@ -5,6 +5,7 @@ CREATE TABLE IF NOT EXISTS history_executions (
     requested_at INTEGER NOT NULL,
     sql TEXT NOT NULL,
     source_sql TEXT,
+    error_category TEXT,
     status TEXT NOT NULL,
     certainty TEXT NOT NULL,
     transaction_outcome TEXT NOT NULL,

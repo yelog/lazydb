@@ -2607,6 +2607,7 @@ impl MySqlAdapter {
             } else {
                 None
             });
+            metadata.generated_always = Some(generated);
             metadata.hidden = OptionalMetadata::Unsupported;
             metadata.numeric_precision = OptionalMetadata::Supported(
                 row.try_get::<Option<u64>, _>(8)

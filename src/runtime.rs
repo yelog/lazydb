@@ -6123,7 +6123,6 @@ impl Runtime {
         self.reap_finished_manual_worker(tab_id);
         let (reply, result) = tokio::sync::oneshot::channel();
         let (cancel, cancel_receiver) = tokio::sync::oneshot::channel();
-        let history_sql = sql.clone();
         let history_target = target.clone();
         self.ensure_manual_worker(
             connection,
@@ -6134,30 +6133,23 @@ impl Runtime {
             transaction_generation,
             None,
         );
-        if let Some(entry) = self.manual_transactions.get_mut(&tab_id) {
-            let execution_id = Uuid::new_v4();
-            let operation_id = Uuid::new_v4();
+        if let Some(entry) = self.manual_transactions.get_mut(&tab_id)
+            && entry.connection == connection
+            && entry.target == history_target
+            && entry.console_id == console_id
+            && entry.transaction_generation == transaction_generation
+        {
             let transaction_id = entry.transaction_id;
             let recorder = self.history_recorder.clone();
-            let history = crate::model::sql_history::ExecutionHistory {
-                execution_id,
-                operation_id,
-                transaction_id: Some(transaction_id),
-                sql: history_sql,
+            let history = crate::model::sql_history::ExecutionHistory::running(
+                Uuid::new_v4(),
+                Some(transaction_id),
+                &history_target,
+                sql.clone(),
                 source_sql,
-                status: crate::model::sql_history::HistoryExecutionStatus::Running,
-                certainty: crate::model::sql_history::HistoryResultCertainty::Confirmed,
-                transaction_outcome: crate::model::sql_history::HistoryTransactionOutcome::Pending,
-                affected_rows: None,
-                returned_rows: None,
-                requested_at: chrono::Utc::now().timestamp_millis(),
-                elapsed_millis: None,
-                profile_id: Some(history_target.profile_id),
-                database: Some(history_target.database.clone()),
-                schema: history_target.schema.clone(),
-                language: crate::model::sql_history::HistoryLanguage::Sql,
-                mongo_command: None,
-            };
+                crate::model::sql_history::HistoryLanguage::Sql,
+            );
+            let execution_id = history.execution_id;
             if let Some(recorder) = &recorder {
                 let recorder = recorder.clone();
                 let request_sender = entry.request_sender.clone();
@@ -6533,6 +6525,14 @@ impl Runtime {
         if entry
             .request_sender
             .send(TransactionRequest::Page {
+                history: self.history_recorder.clone().map(|recorder| {
+                    Box::new(crate::history::ManualPageHistory {
+                        recorder,
+                        transaction_id: entry.transaction_id,
+                        operation_id: Uuid::new_v4(),
+                        target,
+                    })
+                }),
                 source_sql,
                 dialect,
                 count_sql,

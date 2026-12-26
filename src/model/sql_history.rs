@@ -1,3 +1,4 @@
+use crate::db::ErrorCategory;
 use uuid::Uuid;
 
 /// The state of one SQL execution as observed by LazyDB.
@@ -42,6 +43,8 @@ pub struct ExecutionHistory {
     pub sql: String,
     /// Original SQL when LazyDB generated the page or count statement.
     pub source_sql: Option<String>,
+    /// Store only a fixed category. Driver messages can contain values or credentials.
+    pub error_category: Option<ErrorCategory>,
     pub status: HistoryExecutionStatus,
     pub certainty: HistoryResultCertainty,
     pub transaction_outcome: HistoryTransactionOutcome,
@@ -58,8 +61,70 @@ pub struct ExecutionHistory {
 }
 
 impl ExecutionHistory {
+    pub(crate) fn running(
+        operation_id: Uuid,
+        transaction_id: Option<Uuid>,
+        target: &crate::model::execution_target::ExecutionTarget,
+        sql: String,
+        source_sql: Option<String>,
+        language: HistoryLanguage,
+    ) -> Self {
+        Self {
+            execution_id: Uuid::new_v4(),
+            operation_id,
+            transaction_id,
+            sql,
+            source_sql,
+            status: HistoryExecutionStatus::Running,
+            certainty: HistoryResultCertainty::Confirmed,
+            transaction_outcome: if transaction_id.is_some() {
+                HistoryTransactionOutcome::Pending
+            } else {
+                HistoryTransactionOutcome::NotApplicable
+            },
+            affected_rows: None,
+            returned_rows: None,
+            requested_at: chrono::Utc::now().timestamp_millis(),
+            elapsed_millis: None,
+            error_category: None,
+            profile_id: Some(target.profile_id),
+            database: Some(target.database.clone()),
+            schema: target.schema.clone(),
+            language,
+            mongo_command: None,
+        }
+    }
+
     pub fn display_sql(&self) -> &str {
         self.source_sql.as_deref().unwrap_or(&self.sql)
+    }
+
+    pub(crate) fn source_label(&self) -> &'static str {
+        match self.language {
+            HistoryLanguage::Sql if self.source_sql.is_some() => "Original SQL",
+            HistoryLanguage::Sql => "Archived SQL",
+            HistoryLanguage::Rest => "REST request",
+            HistoryLanguage::Mongo => "MongoDB summary",
+        }
+    }
+
+    pub(crate) fn draft_sql(&self) -> Option<&str> {
+        (self.language == HistoryLanguage::Sql && !self.display_sql().trim().is_empty())
+            .then(|| self.display_sql())
+    }
+}
+
+pub(crate) fn error_category_name(category: ErrorCategory) -> &'static str {
+    match category {
+        ErrorCategory::Configuration => "configuration",
+        ErrorCategory::Authentication => "authentication",
+        ErrorCategory::Network => "network",
+        ErrorCategory::Permission => "permission",
+        ErrorCategory::Sql => "sql",
+        ErrorCategory::Constraint => "constraint",
+        ErrorCategory::Unsupported => "unsupported",
+        ErrorCategory::Cancelled => "cancelled",
+        ErrorCategory::Internal => "internal",
     }
 }
 
@@ -131,6 +196,7 @@ impl HistoryEventReducer {
                     || certainty == HistoryResultCertainty::Confirmed
                 {
                     self.execution.status = status;
+                    self.execution.error_category = None;
                     self.execution.certainty = certainty;
                     self.execution.affected_rows = affected_rows;
                     self.execution.returned_rows = returned_rows;
@@ -171,6 +237,7 @@ mod tests {
             transaction_id: None,
             sql: "select 1".into(),
             source_sql: None,
+            error_category: None,
             status: HistoryExecutionStatus::Succeeded,
             certainty: HistoryResultCertainty::Confirmed,
             transaction_outcome: HistoryTransactionOutcome::NotApplicable,

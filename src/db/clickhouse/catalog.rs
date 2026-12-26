@@ -369,6 +369,7 @@ impl ClickHouseAdapter {
                                 identity: OptionalMetadata::Supported(None),
                                 auto_increment: OptionalMetadata::Supported(None),
                                 generated_expression: OptionalMetadata::Supported(None),
+                                generated_always: None,
                                 hidden: OptionalMetadata::Supported(None),
                                 numeric_precision: OptionalMetadata::Unsupported,
                                 numeric_scale: OptionalMetadata::Unsupported,

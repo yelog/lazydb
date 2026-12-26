@@ -7,7 +7,7 @@ use crate::{
     model::sql_history::{
         ExecutionHistory, HistoryExecutionStatus, HistoryResultCertainty, HistoryTransactionOutcome,
     },
-    persistence::sql_history::{HistoryStore, HistoryStoreError},
+    persistence::sql_history::{HistoryCompletion, HistoryStore, HistoryStoreError},
 };
 
 const DEFAULT_QUEUE_CAPACITY: usize = 128;
@@ -23,14 +23,7 @@ pub enum HistoryRecorderError {
 enum HistoryCommand {
     Start(ExecutionHistory),
     StartMongo(crate::model::sql_history::MongoCommandHistory),
-    Finish {
-        execution_id: Uuid,
-        status: HistoryExecutionStatus,
-        certainty: HistoryResultCertainty,
-        affected_rows: Option<u64>,
-        returned_rows: Option<usize>,
-        elapsed_millis: Option<u128>,
-    },
+    Finish(HistoryCompletion),
     FinishMongo {
         execution_id: Uuid,
         status: HistoryExecutionStatus,
@@ -46,7 +39,17 @@ enum HistoryCommand {
     Shutdown(oneshot::Sender<Result<(), HistoryRecorderError>>),
 }
 
-#[derive(Clone)]
+/// One manual pagination request may issue both COUNT and SELECT. The
+/// worker knows the final offset only after the count returns.
+#[derive(Debug)]
+pub struct ManualPageHistory {
+    pub(crate) recorder: HistoryRecorder,
+    pub(crate) operation_id: Uuid,
+    pub(crate) transaction_id: Uuid,
+    pub(crate) target: crate::model::execution_target::ExecutionTarget,
+}
+
+#[derive(Clone, Debug)]
 pub struct HistoryRecorder {
     sender: Arc<Mutex<Option<mpsc::Sender<HistoryCommand>>>>,
     idle: Arc<Notify>,
@@ -72,25 +75,8 @@ impl HistoryRecorder {
                             record_failure(&worker_failure, error).await;
                         }
                     }
-                    HistoryCommand::Finish {
-                        execution_id,
-                        status,
-                        certainty,
-                        affected_rows,
-                        returned_rows,
-                        elapsed_millis,
-                    } => {
-                        if let Err(error) = store
-                            .finish(
-                                execution_id,
-                                status,
-                                certainty,
-                                affected_rows,
-                                returned_rows,
-                                elapsed_millis,
-                            )
-                            .await
-                        {
+                    HistoryCommand::Finish(completion) => {
+                        if let Err(error) = store.finish_execution(completion).await {
                             record_failure(&worker_failure, error).await;
                         }
                     }
@@ -214,14 +200,37 @@ impl HistoryRecorder {
         returned_rows: Option<usize>,
         elapsed_millis: Option<u128>,
     ) -> Result<(), HistoryRecorderError> {
-        self.send(HistoryCommand::Finish {
+        self.send(HistoryCommand::Finish(HistoryCompletion {
             execution_id,
             status,
             certainty,
             affected_rows,
             returned_rows,
             elapsed_millis,
-        })
+            error_category: None,
+        }))
+        .await
+    }
+
+    /// Record only the driver's predefined category. Server error messages can
+    /// contain credentials, bind parameters and other sensitive values.
+    pub async fn finish_error(
+        &self,
+        execution_id: Uuid,
+        status: HistoryExecutionStatus,
+        certainty: HistoryResultCertainty,
+        elapsed_millis: Option<u128>,
+        category: crate::db::ErrorCategory,
+    ) -> Result<(), HistoryRecorderError> {
+        self.send(HistoryCommand::Finish(HistoryCompletion {
+            execution_id,
+            status,
+            certainty,
+            affected_rows: None,
+            returned_rows: None,
+            elapsed_millis,
+            error_category: Some(category),
+        }))
         .await
     }
 

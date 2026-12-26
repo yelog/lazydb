@@ -1605,6 +1605,46 @@ fn relation_cell_edit_confirm_changes_only_the_local_draft() {
 }
 
 #[test]
+fn table_review_is_invalidated_by_target_or_permission_changes() {
+    use lazydb::model::{
+        relation_edit::RelationEditSession, transaction::TransactionExitChoice, workspace::Overlay,
+    };
+    for change in ["profile", "environment", "permission", "generation"] {
+        let mut app = app_with_relation_columns(&["value"]);
+        let mut profile = lazydb::profile::import_connection_url(":memory:", None)
+            .unwrap()
+            .profile;
+        profile.id = relation_tab(&app).descriptor.key.profile_id;
+        app.profiles.push(profile);
+        let WorkspaceTab::Relation(tab) = &mut app.tabs[1] else {
+            unreachable!()
+        };
+        let mut edit = RelationEditSession::from_rows(vec![vec![CellValue::Text("old".into())]]);
+        assert!(edit.update_cell(0, 0, CellValue::Text("new".into())));
+        tab.edit = Some(edit);
+        app.update(Action::OpenTransactionControl);
+        assert!(matches!(
+            app.overlay,
+            Some(Overlay::RelationTransactionConfirm(_))
+        ));
+        let WorkspaceTab::Relation(tab) = &mut app.tabs[1] else {
+            unreachable!()
+        };
+        match change {
+            "profile" => tab.descriptor.key.profile_id = Uuid::new_v4(),
+            "environment" => app.profiles[0].environment = lazydb::profile::Environment::Production,
+            "permission" => app.profiles[0].read_only = true,
+            _ => tab.generation += 1,
+        }
+        let commands = app.update(Action::ConfirmTransactionExitChoice(
+            TransactionExitChoice::Commit,
+        ));
+        assert!(commands.is_empty(), "{change}: {commands:?}");
+        assert!(relation_tab(&app).edit.as_ref().unwrap().has_dirty_rows());
+    }
+}
+
+#[test]
 fn closing_a_relation_reviews_its_draft_before_removing_any_tabs() {
     use lazydb::model::{
         relation_edit::RelationEditSession, transaction::TransactionExitChoice, workspace::Overlay,
@@ -1671,8 +1711,73 @@ fn unknown_relation_transaction_requires_an_explicit_local_abandon() {
     )));
 }
 
-#[test]
-fn visual_line_paste_inserts_all_rows_in_grid_order_as_one_undoable_edit() {
+async fn app_with_copy_table(sql: &str) -> lazydb::app::App {
+    use lazydb::model::pagination::{PageRequest, PageSize};
+    use lazydb::model::{
+        execution_target::ExecutionTarget,
+        relation::{OwnedSnapshot, RelationLoad},
+        workspace::{ConnectionStatus, Focus},
+    };
+
+    let profile = lazydb::profile::import_connection_url("sqlite::memory:", Some("copy"))
+        .unwrap()
+        .profile;
+    let database = lazydb::db::DatabaseConnection::connect(&profile, None)
+        .await
+        .unwrap();
+    database.execute(sql).await.unwrap();
+    let connection = lazydb::identity::ConnectionIdentity {
+        profile_id: profile.id,
+        generation: 1,
+    };
+    let id = CatalogId::new(
+        profile.id,
+        CatalogKind::Table,
+        [":memory:", "main", "users"],
+    );
+    let ddl = database.relation_ddl(&id).await.unwrap();
+    let data = database
+        .preview_relation(&id, &Default::default(), PageRequest::first(PageSize::Ten))
+        .await
+        .unwrap();
+    database.close().await;
+
+    let mut app = app_with_relation(RelationView::Data);
+    app.focus = Focus::Results;
+    app.connection.profile_id = Some(profile.id);
+    app.connection.status = ConnectionStatus::Connected;
+    app.connection.generation = connection.generation;
+    app.connection.target = Some(ExecutionTarget::from_profile(&profile));
+    let WorkspaceTab::Relation(tab) = &mut app.tabs[1] else {
+        unreachable!()
+    };
+    tab.descriptor.key = RelationKey {
+        profile_id: profile.id,
+        object_id: id,
+    };
+    tab.descriptor.qualified_name = ddl.relation.qualified_name.clone();
+    tab.edit = Some(
+        lazydb::model::relation_edit::RelationEditSession::from_rows(
+            data.result.result_sets[0].rows.clone(),
+        ),
+    );
+    tab.data = RelationLoad::Ready(OwnedSnapshot::new(
+        data,
+        connection,
+        profile.catalog_scope.clone(),
+    ));
+    tab.ddl = RelationLoad::Ready(OwnedSnapshot::new(
+        ddl,
+        connection,
+        profile.catalog_scope.clone(),
+    ));
+    tab.ddl_refresh_needed = false;
+    app.profiles.push(profile);
+    app
+}
+
+#[tokio::test]
+async fn visual_line_paste_inserts_all_rows_in_grid_order_as_one_undoable_edit() {
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
     use lazydb::db::mutation::RowVersion;
     use lazydb::input::keymap::Keymap;
@@ -1680,7 +1785,8 @@ fn visual_line_paste_inserts_all_rows_in_grid_order_as_one_undoable_edit() {
     use lazydb::model::workspace::Focus;
 
     for (anchor, keys, insertion) in [(0, "VjyVp", 2), (1, "VkyVp", 1)] {
-        let mut app = app_with_relation_columns(&["id", "name"]);
+        let mut app =
+            app_with_copy_table("CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT)").await;
         app.focus = Focus::Results;
         let WorkspaceTab::Relation(tab) = &mut app.tabs[1] else {
             unreachable!()
@@ -1717,11 +1823,165 @@ fn visual_line_paste_inserts_all_rows_in_grid_order_as_one_undoable_edit() {
             assert_eq!(row.supplied_columns, [0, 1].into_iter().collect());
         }
         let after = edit.rows.clone();
+        assert!(
+            app.notifications
+                .history()
+                .any(|message| message.body.contains("Copied 2"))
+        );
+        assert!(
+            app.notifications
+                .history()
+                .any(|message| message.body.contains("primary key conflict (id)"))
+        );
         assert!(app.update(Action::RelationUndo).is_empty());
         assert_eq!(relation_tab(&app).edit.as_ref().unwrap().rows, before);
         assert!(app.update(Action::RelationRedo).is_empty());
         assert_eq!(relation_tab(&app).edit.as_ref().unwrap().rows, after);
     }
+}
+
+#[tokio::test]
+async fn row_paste_fetches_missing_metadata_and_never_submits_a_mutation() {
+    use lazydb::model::relation::{RelationLoad, RelationSnapshot};
+    let mut app = app_with_copy_table(
+        "CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT, derived TEXT AS (upper(name)));
+         INSERT INTO users(id, name) VALUES (7, 'test')",
+    )
+    .await;
+    let WorkspaceTab::Relation(tab) = &mut app.tabs[1] else {
+        unreachable!()
+    };
+    let RelationLoad::Ready(ddl) = std::mem::replace(&mut tab.ddl, RelationLoad::Empty) else {
+        unreachable!()
+    };
+    assert!(app.update(Action::RelationYank).is_empty());
+    let commands = app.update(Action::RelationPaste);
+    let [Command::LoadRelationDdl(request)] = commands.as_slice() else {
+        panic!("expected one metadata request")
+    };
+    let request = request.clone();
+    assert_eq!(relation_tab(&app).edit.as_ref().unwrap().rows.len(), 1);
+    assert!(
+        app.update(Action::RelationSucceeded {
+            request,
+            snapshot: Box::new(RelationSnapshot::Ddl(Box::new((*ddl.value).clone()))),
+        })
+        .is_empty()
+    );
+    let edit = relation_tab(&app).edit.as_ref().unwrap();
+    assert_eq!(edit.rows.len(), 2);
+    assert_eq!(edit.rows[1].supplied_columns, [0, 1].into_iter().collect());
+    assert_eq!(edit.rows[1].current[0], CellValue::Integer(7));
+    assert_eq!(edit.rows[1].current[2], CellValue::Null);
+    assert!(app.notifications.history().any(|message| {
+        message.body.contains("primary key conflict (id)") && message.body.contains("derived")
+    }));
+    assert!(app.update(Action::OpenTransactionControl).is_empty());
+    let Some(Overlay::RelationTransactionConfirm(review)) = &app.overlay else {
+        panic!("expected the usual review")
+    };
+    assert!(review.sql.contains("INSERT INTO"));
+    assert!(!review.sql.contains("\"derived\""));
+    app.notifications.clear_all();
+    let mut screen = ratatui::Terminal::new(ratatui::backend::TestBackend::new(142, 36)).unwrap();
+    screen
+        .draw(|frame| lazydb::ui::render(frame, &app))
+        .unwrap();
+    let text = screen
+        .backend()
+        .buffer()
+        .content
+        .iter()
+        .map(|cell| cell.symbol())
+        .collect::<String>();
+    assert!(text.contains("primary key conflict (id)"), "{text}");
+    assert!(
+        text.contains("Database-generated columns: derived"),
+        "{text}"
+    );
+}
+
+#[tokio::test]
+async fn delayed_column_check_cannot_paste_after_an_intervening_edit() {
+    use lazydb::model::relation::{RelationLoad, RelationSnapshot};
+    let mut app =
+        app_with_copy_table("CREATE TABLE users (name TEXT); INSERT INTO users VALUES ('one')")
+            .await;
+    let WorkspaceTab::Relation(tab) = &mut app.tabs[1] else {
+        unreachable!()
+    };
+    let RelationLoad::Ready(ddl) = std::mem::replace(&mut tab.ddl, RelationLoad::Empty) else {
+        unreachable!()
+    };
+    app.update(Action::RelationYank);
+    let Some(Command::LoadRelationDdl(request)) = app.update(Action::RelationPaste).pop() else {
+        panic!("expected a metadata request")
+    };
+    let WorkspaceTab::Relation(tab) = &mut app.tabs[1] else {
+        unreachable!()
+    };
+    let edit = tab.edit.as_mut().unwrap();
+    assert!(edit.update_cell(0, 0, CellValue::Text("changed".into())));
+    let before = edit.rows.clone();
+    assert!(
+        app.update(Action::RelationSucceeded {
+            request,
+            snapshot: Box::new(RelationSnapshot::Ddl(Box::new((*ddl.value).clone()))),
+        })
+        .is_empty()
+    );
+    assert_eq!(relation_tab(&app).edit.as_ref().unwrap().rows, before);
+}
+
+#[tokio::test]
+async fn row_paste_rejects_unsupported_read_only_and_changed_columns_without_losing_edits() {
+    use lazydb::model::relation::RelationLoad;
+    let mut app = app_with_copy_table(
+        "CREATE TABLE users (id INTEGER, name TEXT);
+         INSERT INTO users VALUES (7, 'one'), (8, 'two')",
+    )
+    .await;
+    let WorkspaceTab::Relation(tab) = &mut app.tabs[1] else {
+        unreachable!()
+    };
+    tab.edit
+        .as_mut()
+        .unwrap()
+        .update_cell(0, 1, CellValue::Text("edited".into()));
+    app.update(Action::RelationVisualLine);
+    app.update(Action::GridMove {
+        rows: 1,
+        columns: 0,
+    });
+    app.update(Action::RelationYankSelected);
+    app.update(Action::RelationEditCancel);
+    let before = relation_tab(&app).edit.clone();
+    app.profiles[0].read_only = true;
+    assert!(app.update(Action::RelationPaste).is_empty());
+    assert_eq!(relation_tab(&app).edit, before);
+    app.profiles[0].read_only = false;
+    app.profiles[0].kind = lazydb::profile::DatabaseKind::MySql;
+    assert!(app.update(Action::RelationPaste).is_empty());
+    assert_eq!(relation_tab(&app).edit, before);
+    app.profiles[0].kind = lazydb::profile::DatabaseKind::Sqlite;
+    let WorkspaceTab::Relation(tab) = &mut app.tabs[1] else {
+        unreachable!()
+    };
+    let RelationLoad::Ready(snapshot) = &mut tab.data else {
+        unreachable!()
+    };
+    std::sync::Arc::make_mut(&mut snapshot.value)
+        .result
+        .result_sets[0]
+        .columns
+        .swap(0, 1);
+    assert!(app.update(Action::RelationPaste).is_empty());
+    assert_eq!(relation_tab(&app).edit, before);
+    assert!(
+        app.notifications
+            .history()
+            .any(|message| message.body.contains("structure changed"))
+    );
 }
 
 #[test]

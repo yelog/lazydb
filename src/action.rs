@@ -47,6 +47,7 @@ pub enum Action {
     SqlHistoryOpenDetail,
     SqlHistoryBackToBrowse,
     SqlHistoryCopy,
+    SqlHistoryOpenDraft,
     SqlHistorySelect(usize),
     SqlHistorySearchInsert(char),
     SqlHistorySearchEdit(crate::model::text_input::TextInputEdit),
