@@ -2280,7 +2280,7 @@ static SHORTCUT_CATALOG: &[Shortcut] = &[
         RelationPaste,
         [RelationDataBrowse],
         "p",
-        "paste row",
+        "paste yanked rows",
         RelationEditAvailable,
         display
     ),

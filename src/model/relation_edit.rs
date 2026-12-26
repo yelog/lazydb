@@ -934,7 +934,8 @@ impl LocalEdit {
 pub struct RelationEditSession {
     pub mode: RelationGridMode,
     pub rows: Vec<EditableRow>,
-    pub yank: Option<Vec<CellValue>>,
+    /// The relation-local register shares immutable values, never row identities.
+    pub yank: Vec<RowValues>,
     pub undo_depth: usize,
     pub redo_depth: usize,
     next_row_id: u64,
@@ -1021,10 +1022,14 @@ impl RelationEditSession {
     }
 
     pub fn yank_row(&mut self, row: usize) -> bool {
-        let Some(row) = self.rows.get(row) else {
+        self.yank_rows(row..=row)
+    }
+
+    pub(crate) fn yank_rows(&mut self, range: std::ops::RangeInclusive<usize>) -> bool {
+        let Some(rows) = self.rows.get(range) else {
             return false;
         };
-        self.yank = Some(row.current.to_vec());
+        self.yank = rows.iter().map(|row| row.current.clone()).collect();
         true
     }
 
@@ -1099,13 +1104,20 @@ impl RelationEditSession {
     }
 
     pub fn paste_row(&mut self, position: usize) -> bool {
-        let Some(values) = self.yank.clone() else {
+        if self.yank.is_empty() {
             return false;
-        };
-        let id = self.insert_row(position, values);
-        if let Some(row) = self.rows.iter_mut().find(|row| row.id == id) {
-            row.supplied_columns = (0..row.current.len()).collect();
         }
+        let position = position.min(self.rows.len());
+        let mut changes = Vec::with_capacity(self.yank.len());
+        for offset in 0..self.yank.len() {
+            let id = self.allocate_id();
+            let mut row = EditableRow::from_values(id, self.yank[offset].clone());
+            row.state = EditableRowState::InsertDraft;
+            row.supplied_columns = (0..row.current.len()).collect();
+            self.rows.insert(position + offset, row);
+            changes.push((position + offset, RowEdit::Draft(None)));
+        }
+        self.record_change(LocalEdit::Rows(changes));
         true
     }
 
@@ -1346,7 +1358,7 @@ mod tests {
         let inserted_row = session.rows.iter().find(|row| row.id == inserted).unwrap();
         assert_eq!(inserted_row.version, None);
         assert!(session.yank_row(0));
-        assert_eq!(session.yank, Some(vec![CellValue::Integer(1)]));
+        assert_eq!(session.yank, vec![vec![CellValue::Integer(1)]]);
     }
 
     #[test]
@@ -1378,7 +1390,7 @@ mod tests {
         let inserted = session.insert_row(0, vec![CellValue::Integer(2)]);
         assert_ne!(first, inserted);
         assert!(session.yank_row(0));
-        assert_eq!(session.yank, Some(vec![CellValue::Integer(2)]));
+        assert_eq!(session.yank, vec![vec![CellValue::Integer(2)]]);
         assert_ne!(session.rows[1].id, session.rows[0].id);
     }
 

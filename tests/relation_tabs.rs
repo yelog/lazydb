@@ -1672,6 +1672,59 @@ fn unknown_relation_transaction_requires_an_explicit_local_abandon() {
 }
 
 #[test]
+fn visual_line_paste_inserts_all_rows_in_grid_order_as_one_undoable_edit() {
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    use lazydb::db::mutation::RowVersion;
+    use lazydb::input::keymap::Keymap;
+    use lazydb::model::relation_edit::{EditableRowState, RelationEditSession};
+    use lazydb::model::workspace::Focus;
+
+    for (anchor, keys, insertion) in [(0, "VjyVp", 2), (1, "VkyVp", 1)] {
+        let mut app = app_with_relation_columns(&["id", "name"]);
+        app.focus = Focus::Results;
+        let WorkspaceTab::Relation(tab) = &mut app.tabs[1] else {
+            unreachable!()
+        };
+        tab.grid.selected_row = anchor;
+        let edit = RelationEditSession::from_rows_with_versions(
+            vec![
+                vec![CellValue::Integer(1), CellValue::Null],
+                vec![CellValue::Integer(2), CellValue::Text("second".into())],
+                vec![CellValue::Integer(3), CellValue::Text("last".into())],
+            ],
+            Some(vec![RowVersion::PostgresXmin(10); 3]),
+        )
+        .unwrap();
+        let before = edit.rows.clone();
+        tab.edit = Some(edit);
+        let mut keymap = Keymap::default();
+        for ch in keys.chars() {
+            let action = keymap
+                .map(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE), &app)
+                .unwrap_or_else(|| panic!("unmapped {ch} in {keys}"));
+            assert!(app.update(action).is_empty(), "{ch} in {keys}");
+        }
+        let edit = relation_tab(&app).edit.as_ref().unwrap();
+        assert_eq!(edit.undo_depth, 1);
+        assert_eq!(edit.rows.len(), before.len() + 2);
+        let inserted = &edit.rows[insertion..insertion + 2];
+        assert_ne!(inserted[0].id, inserted[1].id);
+        for (row, source) in inserted.iter().zip(&before) {
+            assert_eq!(row.state, EditableRowState::InsertDraft);
+            assert!(before.iter().all(|old| row.id != old.id));
+            assert_eq!(row.current, source.current);
+            assert_eq!(row.version, None);
+            assert_eq!(row.supplied_columns, [0, 1].into_iter().collect());
+        }
+        let after = edit.rows.clone();
+        assert!(app.update(Action::RelationUndo).is_empty());
+        assert_eq!(relation_tab(&app).edit.as_ref().unwrap().rows, before);
+        assert!(app.update(Action::RelationRedo).is_empty());
+        assert_eq!(relation_tab(&app).edit.as_ref().unwrap().rows, after);
+    }
+}
+
+#[test]
 fn relation_cell_paste_changes_only_the_cell_draft_even_with_a_yanked_row() {
     use lazydb::input::keymap::map_paste;
     use lazydb::model::cell_editor::{CellEditorContent, CellEditorPresence};
@@ -1684,7 +1737,7 @@ fn relation_cell_paste_changes_only_the_cell_draft_even_with_a_yanked_row() {
     if let WorkspaceTab::Relation(tab) = &mut app.tabs[1] {
         let mut edit =
             lazydb::model::relation_edit::RelationEditSession::from_rows(vec![vec![row.clone()]]);
-        edit.yank = Some(vec![CellValue::Text("yanked".into())]);
+        edit.yank = vec![vec![CellValue::Text("yanked".into())].into()];
         edit.mode = RelationGridMode::EditCell(Box::new(CellEditorState {
             row: 0,
             column: 0,
@@ -1712,7 +1765,7 @@ fn relation_cell_paste_changes_only_the_cell_draft_even_with_a_yanked_row() {
     assert!(commands.is_empty());
     let edit = relation_tab(&app).edit.as_ref().unwrap();
     assert_eq!(edit.rows.len(), 1);
-    assert_eq!(edit.yank, Some(vec![CellValue::Text("yanked".into())]));
+    assert_eq!(edit.yank, vec![vec![CellValue::Text("yanked".into())]]);
     assert_eq!(edit.rows[0].current, vec![row.clone()]);
     let RelationGridMode::EditCell(state) = &edit.mode else {
         panic!("paste should keep the cell editor open")

@@ -1193,7 +1193,7 @@ fn relation_cell_paste_routes_text_payload_instead_of_yanked_row() {
     let mut edit = RelationEditSession::from_rows(vec![vec![lazydb::db::value::CellValue::Text(
         "original".into(),
     )]]);
-    edit.yank = Some(vec![lazydb::db::value::CellValue::Text("yanked".into())]);
+    edit.yank = vec![vec![lazydb::db::value::CellValue::Text("yanked".into())].into()];
     edit.mode = RelationGridMode::EditCell(Box::new(CellEditorState {
         row: 0,
         column: 0,

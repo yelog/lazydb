@@ -2159,12 +2159,13 @@ impl App {
         }
         let row = self.active_grid_row();
         if let Some(edit) = self.relation_session_mut() {
-            let row = if selected {
-                edit.visual_range(row).map_or(row, |(start, _)| start)
+            if selected {
+                if let Some((start, end)) = edit.visual_range(row) {
+                    edit.yank_rows(start..=end);
+                }
             } else {
-                row
-            };
-            edit.yank_row(row);
+                edit.yank_row(row);
+            }
         }
     }
     pub(super) fn relation_paste(&mut self) -> Vec<Command> {

@@ -691,7 +691,7 @@ cannot be parsed.
 | `Backspace` | Stage SQL `NULL` for the selected cell in an editable SQL relation |
 | `a` | Insert row when editing is available |
 | `V` | Enter Visual Line when editing is available |
-| `p` | Paste row when editing is available |
+| `p` | Paste yanked rows as insert drafts when editing is available |
 | `u` | Undo row changes when editing is available |
 | `Ctrl-s` | Review relation changes before committing when editing is available |
 | `Ctrl-r` | Redo row changes when editing is available |
@@ -813,6 +813,11 @@ the active document view or field editor; SQL NULL/DEFAULT controls are omitted.
 | `y` | Yank selected rows |
 | `d` | Delete selected rows |
 | `V` | Cancel Visual Line |
+
+In editable SQL tables, `y` stores the selected rows in table order in the
+table's row register. Press `V` to leave Visual Line, then `p` to insert
+the rows below the cursor. Undo or redo affects the entire paste. The
+system clipboard is unchanged.
 
 ### Busy
 
