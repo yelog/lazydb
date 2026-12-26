@@ -1,13 +1,17 @@
 use super::*;
 use crate::{
-    db::query::ResultSet,
+    db::{
+        export::{ExportPlan, ExportSource},
+        query::ResultSet,
+    },
     export::{
-        ExportAction as Event, Field, Form, Identity, Input, Job, Running, Scope,
+        ExportAction as Event, Field, Form, Identity, Input, Job, Replay, Running, Scope,
         encode::{Encoder, Options},
     },
     model::{
         relation::{RelationLoad, relation_snapshot},
         relation_edit::{EditableRowState, RelationEditSession, RowValues},
+        transaction::{TransactionMode, TransactionState},
     },
 };
 use std::ops::Range;
@@ -20,6 +24,7 @@ struct Grid<'a> {
     data: &'a ResultSet,
     edit: Option<&'a RelationEditSession>,
     preview: Option<&'a std::sync::Arc<crate::db::RelationPreview>>,
+    plan: Option<Replay>,
     details: String,
     truncated: bool,
 }
@@ -35,7 +40,7 @@ impl Grid<'_> {
                 start..end.saturating_add(1)
             }
             Scope::Row => self.id.row..self.id.row.saturating_add(1),
-            Scope::Page => 0..self.len(),
+            Scope::Page | Scope::All => 0..self.len(),
         };
         if range.end > self.len() {
             return Err(STALE.into());
@@ -128,8 +133,11 @@ impl Grid<'_> {
             Scope::Row => "Current row",
             Scope::Selection => "Selected",
             Scope::Page => "Loaded page",
+            Scope::All => "All matching rows",
         };
-        form.summary = if self.truncated {
+        form.summary = if form.scope == Scope::All {
+            "ALL · Re-query · data may change".into()
+        } else if self.truncated {
             format!("TRUNCATED · {range} {size} · no query")
         } else {
             format!("{range} · {size} rows · no query")
@@ -207,6 +215,7 @@ impl App {
         if edit.is_some_and(|s| s.has_unfinished_cell_edit() || s.has_pending_work()) {
             return Err("Finish the current edit or write first".into());
         }
+        let dirty = edit.is_some_and(RelationEditSession::has_dirty_rows);
         let mut preview = None;
         let mut derived = None;
         let mut bound = None;
@@ -221,7 +230,9 @@ impl App {
             target,
             connection,
             object,
+            replayable,
             stale,
+            source,
         ) = match tab {
             WorkspaceTab::Sql(t) if t.result_view == ResultView::Data => {
                 if t.query_running() || t.result_write.is_some() {
@@ -241,6 +252,16 @@ impl App {
                 let label = draft
                     .map(|d| d.sql.clone())
                     .unwrap_or_else(|| t.name.clone());
+                let safe = t.transaction_mode == TransactionMode::Auto
+                    && t.transaction_state == TransactionState::Idle
+                    && draft.is_some_and(|d| {
+                        d.statement_count == 1
+                            && d.risks.as_slice() == [crate::sql::SqlRisk::ReadOnly]
+                            && d.transaction_mode == TransactionMode::Auto
+                            && d.transaction_state == TransactionState::Idle
+                            && t.execution_target.as_ref() == Some(&d.target)
+                            && t.execution_connection == Some(d.connection)
+                    });
                 (
                     &t.grid,
                     outcome,
@@ -251,9 +272,11 @@ impl App {
                     original,
                     conn,
                     label,
+                    safe,
                     t.query_status != QueryStatus::Idle
                         || t.query.error.is_some()
                         || t.derived.as_ref().is_some_and(|d| d.error.is_some()),
+                    draft.map(|d| ExportSource::Sql(d.sql.clone())),
                 )
             }
             WorkspaceTab::Relation(t)
@@ -273,6 +296,13 @@ impl App {
                 if let Some(r) = request {
                     options = r.options.clone()
                 }
+                let safe = !t.stale_native_identity
+                    && t.transaction_state == TransactionState::Idle
+                    && profile.is_some_and(|p| p.catalog_scope == snap.attribution.scope)
+                    && request.is_some_and(|r| {
+                        r.relation == t.descriptor.key
+                            && r.connection == snap.attribution.connection
+                    });
                 let object = request
                     .map(|r| r.relation.object_id.native_path.join("."))
                     .unwrap_or_else(|| t.title().to_owned());
@@ -286,7 +316,9 @@ impl App {
                     target,
                     Some(snap.attribution.connection),
                     object,
+                    safe,
                     !matches!(t.data, RelationLoad::Ready(_)) || t.query.error.is_some(),
+                    request.map(|r| ExportSource::Relation(r.relation.object_id.clone())),
                 )
             }
             _ => return Err(NO_ROWS.into()),
@@ -306,6 +338,50 @@ impl App {
         }) {
             return Err(NO_ROWS.into());
         }
+        let replay = (|| -> Result<Replay, String> {
+            if stale {
+                return Err("Last successful data. Refresh before re-querying.".into());
+            }
+            if dirty {
+                return Err("Resolve local changes first.".into());
+            }
+            if outcome.result_sets.len() != 1 {
+                return Err("A batch cannot be replayed.".into());
+            }
+            if !replayable {
+                return Err("Requires one verifiable read outside a manual transaction.".into());
+            }
+            let profile = profile.ok_or("Source profile unavailable.")?;
+            let target = target.clone().ok_or("No verified execution target.")?;
+            let connection = connection
+                .filter(|c| self.session_is_connected(*c))
+                .ok_or("Connection changed or offline.")?;
+            let session_target = self
+                .sessions
+                .get_by_identity(connection)
+                .map(|s| &s.target)
+                .or_else(|| {
+                    self.connection
+                        .target
+                        .as_ref()
+                        .filter(|_| self.connection.active_identity() == Some(connection))
+                })
+                .filter(|t| t.profile_id == target.profile_id && t.database == target.database)
+                .ok_or("Database changed. Refresh first.")?;
+            let plan = ExportPlan::new(
+                profile,
+                &target,
+                source.ok_or("Unknown source")?,
+                &options,
+                &data.columns,
+                &outcome.stats,
+            )?;
+            Ok(Replay {
+                connection,
+                target: session_target.clone(),
+                plan,
+            })
+        })();
         let prefix = if stale { "LAST SUCCESS · " } else { "" };
         let label = if let Some(p) = profile {
             format!("{:?} · {}", p.environment, p.name)
@@ -342,12 +418,17 @@ impl App {
             label,
             stale,
             profile: profile.map(|p| (p.catalog_scope.clone(), p.environment, p.read_only)),
+            replay: replay
+                .as_ref()
+                .map(|r| r.plan.summary())
+                .map_err(Clone::clone),
         };
         Ok(Grid {
             id,
             data,
             edit,
             preview,
+            plan: replay.ok(),
             details,
             truncated: outcome.stats.truncated,
         })
@@ -374,6 +455,8 @@ impl App {
             local: None,
             path: if file { "results.csv" } else { "results.tsv" }.into(),
             focus: Field::Cancel,
+            review: false,
+            reviewed_destination: None,
             error: None,
             scroll: 0,
             preview: String::new(),
@@ -417,6 +500,7 @@ impl App {
                     rows: 0,
                     bytes: 0,
                     start: std::time::Instant::now(),
+                    replay: matches!(job.input, Input::Query(_)),
                 });
                 self.overlay = Some(Overlay::ExportProgress);
                 vec![Command::Export(job)]
@@ -425,6 +509,7 @@ impl App {
             Err(e) => {
                 form.error = Some(e);
                 form.focus = Field::Cancel;
+                form.review = false;
                 form.scroll = 0;
                 self.overlay = Some(Overlay::ResultExport(Box::new(form)));
                 Vec::new()
@@ -439,6 +524,9 @@ impl App {
         }
         if form.dirty && form.local.is_none() {
             return Err("Choose a version before exporting".into());
+        }
+        if form.scope == Scope::All && (!form.file || !form.review) {
+            return Err("Review the read-only query first".into());
         }
         if !form.file {
             let rows = grid.rows(form, usize::MAX)?;
@@ -462,7 +550,14 @@ impl App {
         }
         let path = form.path.value();
         let destination = crate::export::file::destination(std::path::Path::new(path))?;
-        let input = Input::Snapshot(grid.rows(form, usize::MAX)?);
+        if form.scope == Scope::All && form.reviewed_destination.as_ref() != Some(&destination) {
+            return Err("Output directory changed. Review the destination.".into());
+        }
+        let input = if form.scope == Scope::All {
+            Input::Query(Box::new(grid.plan.ok_or(STALE)?))
+        } else {
+            Input::Snapshot(grid.rows(form, usize::MAX)?)
+        };
         Ok(Command::Export(Box::new(Job {
             id: Uuid::new_v4(),
             columns: grid.data.columns.clone(),
@@ -536,14 +631,31 @@ impl App {
                     Event::Back | Event::Enter
                         if event == Event::Back || form.focus == Field::Cancel =>
                     {
-                        return Vec::new();
+                        if !form.review {
+                            return Vec::new();
+                        }
+                        form.review = false;
+                        form.focus = Field::Cancel;
+                        form.scroll = 0;
                     }
                     Event::Next(delta) => form.next(delta),
                     Event::Scroll(delta) => {
                         form.scroll = form.scroll.saturating_add_signed(delta as isize)
                     }
                     Event::Enter if form.focus == Field::Submit => {
-                        return self.submit_export(*form);
+                        if form.scope != Scope::All || form.review {
+                            return self.submit_export(*form);
+                        }
+                        form.focus = Field::Cancel;
+                        form.scroll = 0;
+                        let path = std::path::Path::new(form.path.value());
+                        match crate::export::file::destination(path) {
+                            Ok(output) => {
+                                form.reviewed_destination = Some(output);
+                                form.review = true;
+                            }
+                            Err(e) => form.error = Some(e),
+                        }
                     }
                     Event::Change(delta) => form.change(delta),
                     Event::Enter if form.focus == Field::Path => form.focus = Field::Submit,

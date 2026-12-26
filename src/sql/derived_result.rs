@@ -124,24 +124,13 @@ pub fn build_derived_query(
     order_by_clause: &str,
     dialect: SqlDialect,
 ) -> Result<String, DerivedQueryError> {
-    let source = parse_source(source, dialect)?;
-    let options = validate_relation_preview_options(where_clause, order_by_clause, dialect)
-        .map_err(|error| DerivedQueryError(error.to_string()))?;
-    let mut sql = format!(
-        "SELECT * FROM {}",
-        derived_source(&source, dialect, "__lazydb_result")
-    );
-    let order_by = options.order_by_clause.clone();
-    if let Some(clause) = options.where_clause {
-        sql.push_str(" WHERE ");
-        sql.push_str(&clause);
-    }
-    Ok(wrap_paginated_source(
-        &sql,
+    Ok(build_derived_paginated_query(
+        source,
+        where_clause,
+        order_by_clause,
         dialect,
         PageRequest::first(Default::default()),
-        order_by,
-    )
+    )?
     .page_sql)
 }
 
@@ -155,16 +144,29 @@ pub fn build_derived_paginated_query(
     let source = parse_source(source, dialect)?;
     let options = validate_relation_preview_options(where_clause, order_by_clause, dialect)
         .map_err(|error| DerivedQueryError(error.to_string()))?;
+    let sql = filtered_source(&source, dialect, options.where_clause.as_deref());
+    Ok(wrap_paginated_source(
+        &sql,
+        dialect,
+        page,
+        options.order_by_clause,
+    ))
+}
+
+pub(super) fn filtered_source(
+    source: &str,
+    dialect: SqlDialect,
+    predicate: Option<&str>,
+) -> String {
     let mut sql = format!(
         "SELECT * FROM {}",
-        derived_source(&source, dialect, "__lazydb_result")
+        derived_source(source, dialect, "__lazydb_result")
     );
-    let order_by = options.order_by_clause.clone();
-    if let Some(clause) = options.where_clause {
+    if let Some(clause) = predicate {
         sql.push_str(" WHERE ");
-        sql.push_str(&clause);
+        sql.push_str(clause);
     }
-    Ok(wrap_paginated_source(&sql, dialect, page, order_by))
+    sql
 }
 
 fn wrap_paginated_source(

@@ -16,6 +16,7 @@ pub mod descriptor;
 pub mod duckdb;
 pub mod duckdb_runtime;
 pub mod elasticsearch;
+pub(crate) mod export;
 pub mod mongodb;
 pub mod monitor;
 pub mod mssql;

@@ -655,7 +655,12 @@ button. The initial button is Cancel. Existing files are never overwritten.
   ordered column/value pairs. Large integers and non-finite floats use strings.
 - Markdown includes a header and escapes table delimiters for display.
 
-Press `Esc` to hide progress, `F2` →
+**All matching rows** is file-only and asks for a second confirmation.
+It runs a separate read-only query. Data and order can change. LazyDB keeps
+explicit SQL limits, offsets and applied grid conditions. This requires a
+verified ordinary table or simple single-table SELECT on a SQLite file
+(`main`) or PostgreSQL. The dialog explains when only loaded data is available.
+Batches are never replayed. Press `Esc` to hide progress, `F2` →
 `>Export Progress` to reopen it, or `c` in progress to request cancellation.
 
 ### Editing PostgreSQL results

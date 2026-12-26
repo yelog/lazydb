@@ -3,7 +3,7 @@ pub(crate) mod encode;
 pub(crate) mod file;
 
 use crate::{
-    db::query::ColumnMeta,
+    db::{export::ExportPlan, query::ColumnMeta},
     identity::ConnectionIdentity,
     model::{
         execution_target::ExecutionTarget,
@@ -46,6 +46,7 @@ pub(crate) enum Scope {
     Row,
     Selection,
     Page,
+    All,
 }
 
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
@@ -84,6 +85,7 @@ pub(crate) struct Identity {
         bool,
     )>,
     pub stale: bool,
+    pub replay: Result<String, String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -96,6 +98,8 @@ pub struct Form {
     pub(crate) local: Option<bool>,
     pub(crate) path: TextInput,
     pub(crate) focus: Field,
+    pub(crate) review: bool,
+    pub(crate) reviewed_destination: Option<file::Destination>,
     pub(crate) error: Option<String>,
     pub(crate) scroll: usize,
     pub(crate) preview: String,
@@ -109,11 +113,16 @@ pub struct Form {
 impl Form {
     pub(crate) fn fields(&self) -> Vec<Field> {
         use Field::*;
+        if self.review {
+            return vec![Cancel, Submit];
+        }
         let mut fields = vec![Cancel, Scope];
         if self.dirty {
             fields.push(Version)
         }
-        fields.push(Dest);
+        if self.scope != self::Scope::All {
+            fields.push(Dest)
+        }
         fields.push(Format);
         if self.options.delimited() {
             fields.extend([Headers, Null, Protect])
@@ -127,7 +136,9 @@ impl Form {
 
     pub(crate) fn next(&mut self, delta: i32) {
         self.focus = cycle(&self.fields(), self.focus, delta);
-        self.scroll = 0;
+        if !self.review {
+            self.scroll = 0;
+        }
     }
 
     pub(crate) fn change(&mut self, delta: i32) {
@@ -140,9 +151,15 @@ impl Form {
                     scopes.push(Scope::Row)
                 }
                 scopes.push(Scope::Page);
+                if self.identity.replay.is_ok() {
+                    scopes.push(Scope::All)
+                }
                 self.scope = cycle(&scopes, self.scope, delta);
+                if self.scope == Scope::All {
+                    self.file = true
+                }
             }
-            Field::Dest => self.file = !self.file,
+            Field::Dest if self.scope != Scope::All => self.file = !self.file,
             Field::Version => self.local = Some(self.local.map_or(delta < 0, |l| !l)),
             Field::Format => {
                 let old = self.options.format;
@@ -166,8 +183,16 @@ fn cycle<T: Copy + PartialEq>(items: &[T], selected: T, delta: i32) -> T {
 }
 
 #[derive(Debug, Clone)]
+pub(crate) struct Replay {
+    pub connection: ConnectionIdentity,
+    pub target: ExecutionTarget,
+    pub plan: ExportPlan,
+}
+
+#[derive(Debug, Clone)]
 pub(crate) enum Input {
     Snapshot(Vec<RowValues>),
+    Query(Box<Replay>),
 }
 
 #[derive(Debug, Clone)]
@@ -188,4 +213,5 @@ pub(crate) struct Running {
     pub rows: usize,
     pub bytes: u64,
     pub start: std::time::Instant,
+    pub replay: bool,
 }

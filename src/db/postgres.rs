@@ -5,6 +5,7 @@
 #![allow(clippy::obfuscated_if_else)]
 #![allow(clippy::redundant_closure)]
 
+mod export;
 mod query_edit;
 mod relationships;
 
@@ -297,6 +298,7 @@ pub struct PostgresAdapter {
 }
 
 struct VerifiedRelation {
+    session: Option<[u8; 32]>,
     database: String,
     schema: String,
     name: String,
@@ -5875,10 +5877,16 @@ LIMIT 2001
             ),
             _ => return Err(catalog_target_not_found(target)),
         };
-        let current: String = sqlx::query_scalar("SELECT current_database()")
-            .fetch_one(&mut *connection)
-            .await
-            .map_err(sql_error)?;
+        let (current, session) = match super::pgwire::optional_export_session(connection).await? {
+            Some((current, _, session)) => (current, Some(session)),
+            None => {
+                let current = sqlx::query_scalar("SELECT pg_catalog.current_database()")
+                    .fetch_one(&mut *connection)
+                    .await
+                    .map_err(sql_error)?;
+                (current, None)
+            }
+        };
         if current != database {
             return Err(catalog_target_not_found(target));
         }
@@ -5938,6 +5946,7 @@ LIMIT 2001
             None
         };
         Ok(VerifiedRelation {
+            session,
             database: current,
             schema: schema.to_owned(),
             name: name.to_owned(),
@@ -5974,6 +5983,8 @@ LIMIT 2001
             database,
             schema,
             name,
+            oid,
+            session,
             supports_xmin,
             seek_columns,
             ..
@@ -6071,7 +6082,12 @@ LIMIT 2001
                 ));
             }
         }
-        Ok(preview.finish_preview(sql, page, total, row_versions))
+        let mut preview = preview.finish_preview(sql, page, total, row_versions);
+        preview.result.stats.export_origin = u32::try_from(oid)
+            .ok()
+            .zip(session)
+            .map(|(oid, session)| Box::new(super::query::ExportOrigin::Postgres { oid, session }));
+        Ok(preview)
     }
 
     pub async fn relation_ddl(&self, relation: &CatalogId) -> Result<RelationDdl, DatabaseError> {

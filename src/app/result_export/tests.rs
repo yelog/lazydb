@@ -94,6 +94,7 @@ fn visual_selection_is_per_result_and_commands_never_requery() {
     );
     assert!(app.update(Action::OmniConfirm).is_empty());
     assert_eq!(form(&app).scope, Scope::Selection);
+    assert!(form(&app).identity.replay.is_err());
     assert_eq!(form(&app).preview, "orders\n1\n2");
     assert!(press(&mut app, &mut keys, KeyCode::Enter).is_empty());
     assert!(app.overlay.is_none());
@@ -290,4 +291,103 @@ fn export_dialog_keeps_scope_and_origin_on_small_terminals() {
             );
         }
     }
+}
+
+#[tokio::test]
+async fn sqlite_replay_requires_a_second_review_and_writes_beyond_the_page() {
+    use crate::db::DatabaseConnection;
+    let dir = tempfile::tempdir().unwrap();
+    let profile = crate::profile::import_connection_url(
+        &format!("sqlite://{}", dir.path().join("orders.db").display()),
+        None,
+    )
+    .unwrap()
+    .profile;
+    let db = DatabaseConnection::connect(&profile, None).await.unwrap();
+    db.execute("CREATE TABLE orders(id INTEGER PRIMARY KEY); WITH RECURSIVE ids(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM ids WHERE x<10005) INSERT INTO orders SELECT x FROM ids;").await.unwrap();
+    let target = ExecutionTarget::from_profile(&profile);
+    let profile_id = profile.id;
+    let mut app = App::new(vec![profile]);
+    app.active_workspace_profile = Some(profile_id);
+    app.create_sql_editor_named("Sales".into(), Some(target));
+    let [Command::Connect { generation, .. }] = &app.update(Action::RequestConnect(profile_id))[..]
+    else {
+        panic!()
+    };
+    app.update(Action::ConnectionSucceeded {
+        profile_id,
+        generation: *generation,
+        server: crate::db::ServerInfo {
+            kind: DatabaseKind::Sqlite,
+            version: "3".into(),
+            database: "main".into(),
+            current_user: None,
+        },
+        mutation_capabilities: Default::default(),
+    });
+    app.update(Action::ReplaceEditor(
+        "SELECT id FROM orders ORDER BY id".into(),
+    ));
+    let commands = app.update(Action::RunActiveSql);
+    let Command::RunQueryPage {
+        connection,
+        tab_id,
+        generation,
+        source_sql,
+        dialect,
+        page,
+        ..
+    } = &commands[0]
+    else {
+        panic!("expected page")
+    };
+    let sql = crate::sql::build_paginated_query(source_sql, *dialect, *page)
+        .unwrap()
+        .page_sql;
+    let mut outcome = db
+        .execute_with_budget(&sql, crate::db::query::QueryBudget::INTERACTIVE)
+        .await
+        .unwrap();
+    outcome.result_sets[0].rows.truncate(500);
+    app.update(Action::QueryFinished {
+        tab_id: *tab_id,
+        generation: *generation,
+        connection: *connection,
+        outcome,
+    });
+    let mut f = app.export_form(true).unwrap();
+    assert!(f.summary.contains("500"));
+    assert!(f.identity.replay.is_ok(), "{:?}", f.identity.replay);
+    let path = dir.path().join("out.csv");
+    f.path.set(path.display().to_string());
+    f.scope = Scope::All;
+    f.focus = Field::Submit;
+    app.overlay = Some(Overlay::ResultExport(Box::new(f)));
+    assert!(app.update(Action::Export(Event::Enter)).is_empty());
+    assert!(form(&app).review);
+    assert_eq!(form(&app).focus, Field::Cancel);
+    assert!(app.update(Action::Export(Event::Enter)).is_empty());
+    assert!(!form(&app).review && !path.exists());
+    app.update(Action::Export(Event::Next(-1)));
+    app.update(Action::Export(Event::Enter));
+    app.update(Action::Export(Event::Next(1)));
+    let commands = app.update(Action::Export(Event::Enter));
+    let Some(Command::Export(job)) = commands.into_iter().next() else {
+        panic!("Missing job")
+    };
+    let id = job.id;
+    assert!(app.update(Action::Quit).is_empty());
+    assert!(!app.should_quit);
+    app.update(Action::Export(Event::Back));
+    app.update(Action::ReplaceEditor("DELETE FROM orders".into()));
+    let result =
+        tokio::task::spawn_blocking(move || crate::export::file::write(*job, Some(db), |_, _| {}))
+            .await
+            .unwrap();
+    assert!(result.is_ok(), "{result:?}");
+    app.update(Action::Export(Event::Finished { id, result }));
+    assert!(app.export_job.is_none());
+    let content = std::fs::read_to_string(path).unwrap();
+    assert_eq!(content.lines().count(), 10006);
+    assert_eq!(content.lines().last(), Some("10005"));
 }

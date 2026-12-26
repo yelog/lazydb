@@ -1401,6 +1401,7 @@ impl OracleAdapter {
                         response_error: None,
                         bigquery: None,
                         edit: None,
+                        export_origin: None,
                     },
                 })
             })

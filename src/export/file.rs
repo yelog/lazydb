@@ -1,5 +1,8 @@
 use super::{Input, Job, encode::Encoder};
-use crate::model::relation_edit::RowValues;
+use crate::{
+    db::{DatabaseConnection, export::stream},
+    model::relation_edit::RowValues,
+};
 use std::{
     fs::File,
     io::{BufWriter, Write},
@@ -53,23 +56,33 @@ fn io_error(e: std::io::Error) -> String {
     format!("Could not write export ({})", e.kind())
 }
 
-fn cancelled() -> String {
-    "Export cancelled. File not published.".into()
+fn cancelled(replay: bool) -> String {
+    if replay {
+        "File not published. Database stop not confirmed.".into()
+    } else {
+        "Export cancelled. File not published.".into()
+    }
 }
 
 /// Runs on a blocking worker. The driver invokes the sink synchronously, so
 /// there is at most one encoded row awaiting the writer, even on slower disks.
-pub(crate) fn write(job: Job, progress: impl FnMut(usize, u64) + Send) -> Result<String, String> {
-    write_with_sync(job, progress, sync_output)
+pub(crate) fn write(
+    job: Job,
+    db: Option<DatabaseConnection>,
+    progress: impl FnMut(usize, u64) + Send,
+) -> Result<String, String> {
+    write_with_sync(job, db, progress, sync_output)
 }
 
 fn write_with_sync(
     job: Job,
+    db: Option<DatabaseConnection>,
     mut progress: impl FnMut(usize, u64) + Send,
     sync: impl Fn(&File, Option<&Path>) -> std::io::Result<()>,
 ) -> Result<String, String> {
+    let replay = matches!(job.input, Input::Query(_));
     if job.cancel.is_cancelled() {
-        return Err(cancelled());
+        return Err(cancelled(replay));
     }
     let path = &job.destination.path;
     if destination(path)? != job.destination {
@@ -93,7 +106,7 @@ fn write_with_sync(
         let mut last = Instant::now();
         let mut emit = |line: String| -> Result<(), String> {
             if job.cancel.is_cancelled() {
-                return Err(cancelled());
+                return Err(cancelled(replay));
             }
             writeln!(writer, "{line}").map_err(io_error)?;
             bytes += line.len() as u64 + 1;
@@ -104,9 +117,29 @@ fn write_with_sync(
             }
             Ok(())
         };
-        let Input::Snapshot(values) = &job.input;
-        for (i, row) in values.iter().enumerate() {
-            emit(encoder.record(row.iter(), i + 1)?)?;
+        match &job.input {
+            Input::Snapshot(values) => {
+                for (i, row) in values.iter().enumerate() {
+                    emit(encoder.record(row.iter(), i + 1)?)?;
+                }
+            }
+            Input::Query(plan) => {
+                let db = db.ok_or("Connection changed. Refresh the result.")?;
+                let mut i = 0;
+                let result = tokio::runtime::Handle::current().block_on(stream(
+                    &db,
+                    &plan.plan,
+                    &job.cancel,
+                    |row| {
+                        i += 1;
+                        emit(encoder.record(row.iter(), i)?)
+                    },
+                ));
+                if job.cancel.is_cancelled() {
+                    return Err(cancelled(true));
+                }
+                result?;
+            }
         }
         writer.flush().map_err(io_error)?;
         sync(writer.get_ref(), None).map_err(io_error)?;
@@ -115,7 +148,7 @@ fn write_with_sync(
             return Err("The output directory changed.".into());
         }
         if job.cancel.is_cancelled() {
-            return Err(cancelled());
+            return Err(cancelled(replay));
         }
         Ok(())
     })();
@@ -202,12 +235,12 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut j = job(dir.path());
         let path = j.destination.path.clone();
-        write(j.clone(), |_, _| {}).unwrap();
+        write(j.clone(), None, |_, _| {}).unwrap();
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "name\n\\N\n\"\"\n");
-        assert!(write(j.clone(), |_, _| {}).is_err());
+        assert!(write(j.clone(), None, |_, _| {}).is_err());
         j.destination = destination(&dir.path().join("empty.csv")).unwrap();
         j.input = Input::Snapshot(vec![]);
-        write(j.clone(), |_, _| {}).unwrap();
+        write(j.clone(), None, |_, _| {}).unwrap();
         assert_eq!(
             std::fs::read_to_string(j.destination.path).unwrap(),
             "name\n"
@@ -223,7 +256,7 @@ mod tests {
         let j = job(&output);
         std::fs::rename(&output, root.path().join("old")).unwrap();
         std::fs::create_dir(&output).unwrap();
-        let error = write(j, |_, _| panic!()).unwrap_err();
+        let error = write(j, None, |_, _| panic!()).unwrap_err();
         assert!(error.contains("directory changed"));
         assert_eq!(std::fs::read_dir(output).unwrap().count(), 0);
     }
@@ -235,6 +268,7 @@ mod tests {
         let path = &j.destination.path;
         let disk_full = write_with_sync(
             j.clone(),
+            None,
             |_, _| {},
             |_, parent| {
                 assert!(parent.is_none());
@@ -247,6 +281,7 @@ mod tests {
 
         let warning = write_with_sync(
             j.clone(),
+            None,
             |_, _| {},
             |file, parent| {
                 if parent.is_some() {
@@ -267,6 +302,7 @@ mod tests {
         let j = job(dir.path());
         let result = write_with_sync(
             j.clone(),
+            None,
             |_, _| {},
             |file, parent| {
                 if parent.is_some() {
@@ -286,14 +322,14 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut j = job(dir.path());
         let cancel = j.cancel.clone();
-        assert!(write(j, |_, _| cancel.cancel()).is_err());
+        assert!(write(j, None, |_, _| cancel.cancel()).is_err());
         j = job(dir.path());
         j.input = Input::Snapshot(vec![Vec::new().into()]);
-        assert!(write(j, |_, _| {}).is_err());
+        assert!(write(j, None, |_, _| {}).is_err());
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
         let j = job(dir.path());
         let path = j.destination.path.clone();
-        assert!(write(j, |_, _| std::fs::write(&path, "previous").unwrap()).is_err());
+        assert!(write(j, None, |_, _| std::fs::write(&path, "previous").unwrap()).is_err());
         assert_eq!(std::fs::read_to_string(path).unwrap(), "previous");
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
     }

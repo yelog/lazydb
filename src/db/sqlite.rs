@@ -1,3 +1,4 @@
+mod export;
 mod preview;
 mod relationships;
 
@@ -60,6 +61,7 @@ use super::{
 #[derive(Clone, Debug)]
 pub struct SqliteAdapter {
     pool: SqlitePool,
+    export_file: Option<export::FileIdentity>,
     operation_gate: Arc<Semaphore>,
     preview_cursor: Arc<std::sync::Mutex<Option<preview::Cursor>>>,
     connection_id: Uuid,
@@ -938,6 +940,11 @@ impl SqliteAdapter {
             .map_err(|error| DatabaseError::from_sqlx(error, ErrorCategory::Network))?;
 
         Ok(Self {
+            export_file: if in_memory {
+                None
+            } else {
+                export::FileIdentity::of(pool.connect_options().get_filename())
+            },
             pool,
             operation_gate: Arc::new(Semaphore::new(1)),
             preview_cursor,
@@ -1009,6 +1016,7 @@ impl SqliteAdapter {
         if !self.catalog_scope.allows_schema(&self.database, &schema) {
             return Err(catalog_target_not_found(&target));
         }
+        let origin = self.export_origin(&mut connection).await;
         let saved = self.preview_cursor.lock().unwrap().take();
         let order_by = options.order_by_clause.as_deref().filter(|_| {
             !page.resolve_total
@@ -1097,7 +1105,8 @@ impl SqliteAdapter {
                 .await
                 .map_err(|e| DatabaseError::from_sqlx(e, ErrorCategory::Sql))?;
         }
-        let preview = preview.finish_preview(sql, page, total, None);
+        let mut preview = preview.finish_preview(sql, page, total, None);
+        preview.result.stats.export_origin = origin.map(Box::new);
         if let Some(order) = order {
             *self.preview_cursor.lock().unwrap() = order.continuation(relation, &preview);
         }
@@ -1251,8 +1260,21 @@ impl SqliteAdapter {
         budget: impl Into<crate::db::query::QueryOptions>,
     ) -> Result<QueryOutcome, DatabaseError> {
         let _operation_permit = self.acquire_operation().await?;
-        let mut stream = sqlx::raw_sql(AssertSqlSafe(sql)).fetch_many(&self.pool);
-        self.collect_stream(&mut stream, budget).await
+        let options = budget.into();
+        let mut connection = self
+            .pool
+            .acquire()
+            .await
+            .map_err(|error| DatabaseError::from_sqlx(error, ErrorCategory::Network))?;
+        let origin = if options.budget == QueryBudget::INTERACTIVE {
+            self.export_origin(&mut connection).await
+        } else {
+            None
+        };
+        let mut stream = sqlx::raw_sql(AssertSqlSafe(sql)).fetch_many(&mut *connection);
+        let mut outcome = self.collect_stream(&mut stream, options).await?;
+        outcome.stats.export_origin = origin.map(Box::new);
+        Ok(outcome)
     }
 
     pub(crate) async fn execute_connection(

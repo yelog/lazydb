@@ -170,6 +170,9 @@ impl DdlViewportState {
 }
 
 #[derive(Clone, Debug, PartialEq)]
+// The action queue already boxes the whole snapshot. Boxing the common
+// preview variant again would add a second allocation to every page load.
+#[allow(clippy::large_enum_variant)]
 pub enum RelationSnapshot {
     Preview(RelationPreview),
     Ddl(Box<RelationDdl>),

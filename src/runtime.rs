@@ -579,13 +579,20 @@ impl Runtime {
         self.profile_tasks.retain(|task| !task.is_finished());
         match command {
             Command::Export(job) => {
-                use crate::export::ExportAction as Event;
+                use crate::export::{ExportAction as Event, Input};
                 let sender = self.event_sender.clone();
+                let connections = self.connection.clone();
                 self.background_tasks.push(tokio::spawn(async move {
                     let id = job.id;
+                    let db = match &job.input {
+                        Input::Snapshot(_) => None,
+                        Input::Query(r) => {
+                            active_database_for_target(connections, r.connection, &r.target).await
+                        }
+                    };
                     let progress = sender.clone();
                     let result = tokio::task::spawn_blocking(move || {
-                        crate::export::file::write(*job, |rows, bytes| {
+                        crate::export::file::write(*job, db, |rows, bytes| {
                             let _ =
                                 progress.send(Action::Export(Event::Progress { id, rows, bytes }));
                         })

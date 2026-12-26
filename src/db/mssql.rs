@@ -3003,6 +3003,7 @@ async fn execute_batches(
             response_error: None,
             bigquery: None,
             edit: None,
+            export_origin: None,
         },
     })
 }
@@ -3119,6 +3120,7 @@ async fn execute_one_batch(
             response_error: None,
             bigquery: None,
             edit: None,
+            export_origin: None,
         },
     })
 }

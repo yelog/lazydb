@@ -5,7 +5,9 @@ use ratatui::widgets::Wrap;
 pub(super) fn render(frame: &mut Frame<'_>, area: Rect, form: &Form, theme: Theme) {
     let popup = centered(area, area.width.min(90), area.height.min(23));
     frame.render_widget(Clear, popup);
-    let title = if form.file {
+    let title = if form.review {
+        " REVIEW READ-ONLY RE-QUERY "
+    } else if form.file {
         " EXPORT RESULTS "
     } else {
         " COPY AS "
@@ -22,7 +24,11 @@ pub(super) fn render(frame: &mut Frame<'_>, area: Rect, form: &Form, theme: Them
     let warn = Style::new().fg(theme.warning);
     let focus = Style::new().fg(theme.action).add_modifier(Modifier::BOLD);
     let marked = |f| if form.focus == f { focus } else { normal };
-    let summary = focus;
+    let summary = if form.scope == Scope::All {
+        warn
+    } else {
+        focus
+    };
     frame.render_widget(
         Paragraph::new(vec![
             Line::styled(clean(&form.identity.label), normal),
@@ -49,77 +55,80 @@ pub(super) fn render(frame: &mut Frame<'_>, area: Rect, form: &Form, theme: Them
             "Off".to_string()
         }
     };
-    for f in form.fields() {
-        match f {
-            Field::Scope => add(
-                f,
-                "Scope",
-                match form.scope {
-                    Scope::Page => "Loaded page",
-                    Scope::Row => "Current row",
-                    Scope::Selection => "Selected rows",
-                }
-                .into(),
-            ),
-            Field::Version => add(
-                f,
-                "Version",
-                format!(
-                    "{}  ({})",
-                    match form.local {
-                        None => "Choose",
-                        Some(true) => "Local",
-                        Some(false) => "Loaded",
-                    },
-                    form.counts
+    if !form.review {
+        for f in form.fields() {
+            match f {
+                Field::Scope => add(
+                    f,
+                    "Scope",
+                    match form.scope {
+                        Scope::Page => "Loaded page",
+                        Scope::Row => "Current row",
+                        Scope::Selection => "Selected rows",
+                        Scope::All => "All matching rows (re-query)",
+                    }
+                    .into(),
                 ),
-            ),
-            Field::Dest => add(
-                f,
-                "Target",
-                if form.file { "New file" } else { "Clipboard" }.into(),
-            ),
-            Field::Format => add(f, "Format", form.options.format.label().into()),
-            Field::Headers => add(f, "Headers", toggle(form.options.headers)),
-            Field::Null => add(
-                f,
-                "SQL NULL",
-                if form.options.empty_null {
-                    "Empty (merges with empty text)"
-                } else {
-                    r"\N"
+                Field::Version => add(
+                    f,
+                    "Version",
+                    format!(
+                        "{}  ({})",
+                        match form.local {
+                            None => "Choose",
+                            Some(true) => "Local",
+                            Some(false) => "Loaded",
+                        },
+                        form.counts
+                    ),
+                ),
+                Field::Dest => add(
+                    f,
+                    "Target",
+                    if form.file { "New file" } else { "Clipboard" }.into(),
+                ),
+                Field::Format => add(f, "Format", form.options.format.label().into()),
+                Field::Headers => add(f, "Headers", toggle(form.options.headers)),
+                Field::Null => add(
+                    f,
+                    "SQL NULL",
+                    if form.options.empty_null {
+                        "Empty (merges with empty text)"
+                    } else {
+                        r"\N"
+                    }
+                    .into(),
+                ),
+                Field::Protect => add(
+                    f,
+                    "Formula",
+                    if form.options.protect {
+                        "Prefix formula-like text with '"
+                    } else {
+                        "Preserve original text"
+                    }
+                    .into(),
+                ),
+                Field::Path => {
+                    let mut value = form.path.value().chars().collect::<Vec<_>>();
+                    if form.focus == Field::Path {
+                        value.insert(form.path.cursor(), '│');
+                        let width = usize::from(inner.width.saturating_sub(14));
+                        let offset = value[..form.path.cursor()]
+                            .iter()
+                            .rev()
+                            .take(width)
+                            .scan(0, |used, c| {
+                                *used += unicode_width::UnicodeWidthChar::width(*c).unwrap_or(0);
+                                (*used < width).then_some(())
+                            })
+                            .count();
+                        value.drain(..form.path.cursor().saturating_sub(offset));
+                    }
+                    add(f, "New file", value.into_iter().collect())
                 }
-                .into(),
-            ),
-            Field::Protect => add(
-                f,
-                "Formula",
-                if form.options.protect {
-                    "Prefix formula-like text with '"
-                } else {
-                    "Preserve original text"
-                }
-                .into(),
-            ),
-            Field::Path => {
-                let mut value = form.path.value().chars().collect::<Vec<_>>();
-                if form.focus == Field::Path {
-                    value.insert(form.path.cursor(), '│');
-                    let width = usize::from(inner.width.saturating_sub(14));
-                    let offset = value[..form.path.cursor()]
-                        .iter()
-                        .rev()
-                        .take(width)
-                        .scan(0, |used, c| {
-                            *used += unicode_width::UnicodeWidthChar::width(*c).unwrap_or(0);
-                            (*used < width).then_some(())
-                        })
-                        .count();
-                    value.drain(..form.path.cursor().saturating_sub(offset));
-                }
-                add(f, "New file", value.into_iter().collect())
+                _ => {}
             }
-            _ => {}
         }
     }
     let h = usize::from(zones[1].height);
@@ -143,11 +152,29 @@ pub(super) fn render(frame: &mut Frame<'_>, area: Rect, form: &Form, theme: Them
             }
         }
     };
+    if form.review
+        && let Some(dest) = &form.reviewed_destination
+    {
+        add_text(&format!("New file: {}", dest.path.display()), focus);
+        add_text(&form.identity.label, normal);
+    }
+    if form.scope == Scope::All {
+        if let Ok(summary) = &form.identity.replay {
+            add_text(summary, warn)
+        }
+    } else if let Err(reason) = &form.identity.replay {
+        add_text(&format!("All unavailable: {reason}"), warn);
+    } else {
+        add_text(
+            "All matching rows requires a separate read-only query.",
+            normal,
+        );
+    }
     add_text(&form.detail, normal);
     if form.options.format == Format::Jsonl {
         add_text("Large integers and non-finite floats are strings.", normal)
     }
-    if !form.preview.is_empty() {
+    if !form.review && !form.preview.is_empty() {
         add_text("Preview · loaded sample", focus);
         add_text(&form.preview.replace('\t', "    "), normal);
     }
@@ -159,7 +186,15 @@ pub(super) fn render(frame: &mut Frame<'_>, area: Rect, form: &Form, theme: Them
         Paragraph::new(lines.into_iter().skip(start).take(h).collect::<Vec<_>>()),
         zones[1],
     );
-    let action = if form.file { "Export" } else { "Copy" };
+    let action = if form.review {
+        "Re-query once"
+    } else if form.scope == Scope::All {
+        "Review"
+    } else if form.file {
+        "Export"
+    } else {
+        "Copy"
+    };
     let button = |f, title: &str| {
         Span::styled(
             format!("{}[ {title} ]  ", if form.focus == f { ">" } else { " " }),
@@ -191,6 +226,8 @@ pub(super) fn progress(frame: &mut Frame<'_>, area: Rect, app: &App, theme: Them
     let inner = dialog::render_frame(frame, popup, " EXPORT PROGRESS ", theme);
     let mode = if job.cancel.is_cancelled() {
         "Cancellation requested"
+    } else if job.replay {
+        "Read-only re-query"
     } else {
         "Loaded snapshot"
     };

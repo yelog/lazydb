@@ -195,7 +195,7 @@ impl Drop for ExecutingSession {
     }
 }
 
-async fn cancel_backend(
+pub(super) async fn cancel_backend(
     options: std::sync::Arc<PgConnectOptions>,
     route: &ConnectionRoute,
     cancel_sql: &str,
@@ -216,6 +216,47 @@ async fn cancel_backend(
         .await
 }
 
+// Reuse the existing pre-query and relation-validation round trips. Keep
+// only a digest so role and path names cannot end up in result diagnostics.
+pub(super) async fn inspect_session(
+    db: &mut PgConnection,
+) -> Result<(String, i32, [u8; 32]), DatabaseError> {
+    use sha2::{Digest, Sha256};
+
+    let (database, pid, settings): (String, i32, String) = sqlx::query_as(
+        "SELECT pg_catalog.current_database()::text, pg_catalog.pg_backend_pid(),
+                ARRAY[pg_catalog.current_database()::text, CURRENT_USER::text, SESSION_USER::text,
+                      pg_catalog.current_setting('TimeZone'),
+                      pg_catalog.current_setting('DateStyle'),
+                      pg_catalog.current_setting('IntervalStyle'),
+                      pg_catalog.current_setting('standard_conforming_strings'),
+                      pg_catalog.current_setting('search_path')]::text",
+    )
+    .fetch_one(db)
+    .await
+    .map_err(|error| DatabaseError::from_sqlx(error, ErrorCategory::Sql))?;
+    Ok((database, pid, Sha256::digest(settings.as_bytes()).into()))
+}
+
+// Missing export metadata must not disable ordinary reads. Never try an
+// optional statement in a transaction: even a permission error aborts it.
+pub(super) async fn optional_export_session(
+    db: &mut PgConnection,
+) -> Result<Option<(String, i32, [u8; 32])>, DatabaseError> {
+    use sqlx_core::transaction::TransactionManager;
+
+    if <Postgres as sqlx::Database>::TransactionManager::get_transaction_depth(db) != 0 {
+        return Ok(None);
+    }
+    match inspect_session(db).await {
+        Ok(session) => Ok(Some(session)),
+        Err(error) if matches!(error.code.as_deref(), Some("42501" | "42883" | "42704")) => {
+            Ok(None)
+        }
+        Err(error) => Err(error),
+    }
+}
+
 pub(crate) async fn execute_pool(
     pool: &PgPool,
     server: Server<'_>,
@@ -234,13 +275,22 @@ pub(crate) async fn execute_pool(
         cancel_sql: None,
     };
     let connection = session.connection.as_mut().expect("executing session");
+    let budget = budget.into();
+    let mut signature = None;
     session.cancel_sql = Some(match server {
         Server::Postgres | Server::PostgresConsole(_) => {
-            let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
-                .fetch_one(&mut **connection)
-                .await
-                .map_err(|error| DatabaseError::from_sqlx(error, ErrorCategory::Sql))?;
-            format!("SELECT pg_cancel_backend({pid})")
+            let pid = if budget.budget == super::query::QueryBudget::INTERACTIVE
+                && let Some((_, pid, settings)) = optional_export_session(connection).await?
+            {
+                signature = Some(settings);
+                pid
+            } else {
+                sqlx::query_scalar("SELECT pg_catalog.pg_backend_pid()")
+                    .fetch_one(&mut **connection)
+                    .await
+                    .map_err(|error| DatabaseError::from_sqlx(error, ErrorCategory::Sql))?
+            };
+            format!("SELECT pg_catalog.pg_cancel_backend({pid})")
         }
         Server::Cockroach => {
             let id: String = sqlx::query_scalar("SHOW session_id")
@@ -252,7 +302,8 @@ pub(crate) async fn execute_pool(
     });
     let result = if let Server::PostgresConsole(adapter) = server {
         let mut origins = Vec::new();
-        let mut result = execute_statement(connection, sql, budget, Some(&mut origins)).await;
+        let mut result =
+            execute_statement(connection, sql, budget, Some(&mut origins), signature).await;
         if let Ok(outcome) = &mut result
             && let [set] = outcome.result_sets.as_slice()
             && !set.rows.is_empty()
@@ -267,7 +318,7 @@ pub(crate) async fn execute_pool(
         }
         result
     } else {
-        execute_connection(connection, sql, budget).await
+        execute_statement(connection, sql, budget, None, signature).await
     };
     session.cancel_sql = None;
     if result.is_ok() {
@@ -282,7 +333,7 @@ pub(crate) async fn execute_connection(
     sql: &str,
     budget: impl Into<crate::db::query::QueryOptions>,
 ) -> Result<QueryOutcome, DatabaseError> {
-    execute_statement(connection, sql, budget, None).await
+    execute_statement(connection, sql, budget, None, None).await
 }
 
 async fn execute_statement(
@@ -290,11 +341,12 @@ async fn execute_statement(
     sql: &str,
     budget: impl Into<crate::db::query::QueryOptions>,
     origins: Option<&mut Vec<Option<(u32, i16)>>>,
+    session: Option<[u8; 32]>,
 ) -> Result<QueryOutcome, DatabaseError> {
     let mut stream = sqlx::raw_sql(AssertSqlSafe(sql)).fetch_many(&mut *connection);
-    let mut outcome = collect_stream(&mut stream, budget, origins).await?;
+    let mut outcome = collect_stream(&mut stream, budget, origins, session).await?;
     drop(stream);
-    backfill_zero_row_columns(connection, sql, &mut outcome).await;
+    backfill_zero_row_columns(connection, sql, &mut outcome, session).await;
     Ok(outcome)
 }
 
@@ -305,6 +357,7 @@ async fn backfill_zero_row_columns(
     connection: &mut PgConnection,
     sql: &str,
     outcome: &mut QueryOutcome,
+    session: Option<[u8; 32]>,
 ) {
     let [result] = outcome.result_sets.as_mut_slice() else {
         return;
@@ -334,14 +387,35 @@ async fn backfill_zero_row_columns(
         })
         .collect();
     if !columns.is_empty() {
+        outcome.stats.export_origin = session
+            .and_then(|settings| export_origin(prepared.columns(), settings))
+            .map(Box::new);
         result.columns = columns;
     }
+}
+
+pub(super) fn export_origin(
+    columns: &[sqlx::postgres::PgColumn],
+    session: [u8; 32],
+) -> Option<super::query::ExportOrigin> {
+    let oid = columns.first()?.relation_id()?;
+    columns
+        .iter()
+        .all(|column| {
+            column.relation_id() == Some(oid)
+                && column.relation_attribute_no().is_some_and(|n| n > 0)
+        })
+        .then_some(super::query::ExportOrigin::Postgres {
+            oid: oid.0,
+            session,
+        })
 }
 
 async fn collect_stream<E>(
     stream: &mut E,
     budget: impl Into<crate::db::query::QueryOptions>,
     mut origins: Option<&mut Vec<Option<(u32, i16)>>>,
+    session: Option<[u8; 32]>,
 ) -> Result<QueryOutcome, DatabaseError>
 where
     E: futures_util::TryStream<
@@ -350,6 +424,7 @@ where
         > + Unpin,
 {
     let mut accumulator = QueryOutcomeAccumulator::with_budget(budget);
+    let mut origin = None;
     while let Some(event) = stream
         .try_next()
         .await
@@ -357,6 +432,9 @@ where
     {
         match event {
             Either::Right(row) => {
+                origin.get_or_insert_with(|| {
+                    session.and_then(|settings| export_origin(row.columns(), settings))
+                });
                 if let Some(origins) = origins.take() {
                     origins.extend(row.columns().iter().map(|column| {
                         Some((column.relation_id()?.0, column.relation_attribute_no()?))
@@ -367,7 +445,11 @@ where
             Either::Left(done) => accumulator.done(done.rows_affected()),
         }
     }
-    Ok(accumulator.finish())
+    let mut outcome = accumulator.finish();
+    if outcome.result_sets.len() == 1 {
+        outcome.stats.export_origin = origin.flatten().map(Box::new);
+    }
+    Ok(outcome)
 }
 
 #[cfg(test)]

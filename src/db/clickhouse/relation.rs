@@ -167,6 +167,7 @@ impl ClickHouseAdapter {
                 response_error: None,
                 bigquery: None,
                 edit: None,
+                export_origin: None,
             },
             result_sets: vec![result],
         };

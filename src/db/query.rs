@@ -52,6 +52,20 @@ pub struct QueryStats {
     /// Only present on a completed, updatable interactive result. Kept out of
     /// the serializable ResultSet and never published in streaming previews.
     pub edit: Option<Box<QueryEditMetadata>>,
+    /// Driver evidence from this successful read. Never included in row data or history.
+    pub export_origin: Option<Box<ExportOrigin>>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ExportOrigin {
+    Postgres {
+        oid: u32,
+        session: [u8; 32],
+    },
+    Sqlite {
+        schema_version: i64,
+        main_only: bool,
+    },
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -88,6 +102,7 @@ impl QueryStats {
             response_error: None,
             bigquery: None,
             edit: None,
+            export_origin: None,
         }
     }
 
@@ -352,6 +367,7 @@ impl QueryOutcomeAccumulator {
                 response_error: None,
                 bigquery: None,
                 edit: None,
+                export_origin: None,
             },
         }
     }
