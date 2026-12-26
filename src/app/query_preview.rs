@@ -97,12 +97,139 @@ impl App {
     /// The grid, selection, record view, and clipboard must agree about which
     /// row is on screen even while the old result is retained for recovery.
     pub(crate) fn active_sql_result(&self) -> Option<&ResultSet> {
-        self.query_preview_result().or_else(|| {
-            self.active_console_opt()?
-                .displayed_result_page()?
-                .0
-                .result_sets
-                .last()
-        })
+        self.query_preview_result()
+            .or_else(|| self.active_console_opt()?.displayed_result())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        app::tests::connected_query_app,
+        db::query::{QueryOutcome, QueryStats},
+        help::{HelpShortcutId, ShortcutContext, shortcut_capabilities, shortcuts},
+    };
+    use std::time::Duration;
+
+    #[test]
+    fn batch_results_survive_cancel_and_failure_until_replaced_by_success() {
+        let (mut app, tab_id, generation) = connected_query_app("SELECT id FROM t");
+        let connection = app.connection.active_identity().unwrap();
+        let outcome = |names: &[&str]| QueryOutcome {
+            result_sets: names
+                .iter()
+                .map(|name| ResultSet {
+                    columns: vec![ColumnMeta {
+                        name: (*name).into(),
+                        type_name: "INT".into(),
+                    }],
+                    rows: vec![vec![CellValue::Integer(1)], vec![CellValue::Integer(2)]],
+                    affected_rows: 0,
+                })
+                .collect(),
+            stats: QueryStats::new(Duration::ZERO, Duration::ZERO, names.len() * 2),
+        };
+        let help_has = |app: &App, id| {
+            shortcuts(ShortcutContext::SqlResultsData, shortcut_capabilities(app))
+                .iter()
+                .any(|row| row.id == id)
+        };
+        app.update(Action::QueryFinished {
+            tab_id,
+            generation,
+            connection,
+            outcome: outcome(&["first", "second"]),
+        });
+        assert!(help_has(&app, HelpShortcutId::ResultsNextSet));
+        assert!(!help_has(&app, HelpShortcutId::ResultsPageSize));
+        // Even a single parsed SELECT must not be rerun to sort a multi-set response.
+        assert!(!matches!(
+            app.active_console().query.capability,
+            DataQueryCapability::Sql
+        ));
+        assert!(app.update(Action::CycleDataColumnSort(0)).is_empty());
+        assert!(app.update(Action::MoveResultSet(-1)).is_empty());
+        let second_grid = DataGridState {
+            selected_row: 1,
+            row_offset: 1,
+            viewport_rows: 1,
+            column_widths: vec![Some(24)],
+            ..Default::default()
+        };
+        app.active_console_mut().grid = second_grid.clone();
+        assert!(app.update(Action::MoveResultSet(1)).is_empty());
+        assert_eq!(app.active_console().grid.selected_row, 0);
+        assert!(app.active_console().grid.column_widths.is_empty());
+        assert!(app.update(Action::MoveResultSet(1)).is_empty());
+        assert_eq!(app.active_console().grid, second_grid);
+        for cancel in [true, false] {
+            app.update(Action::RunActiveSql);
+            assert!(app.active_console().query_running());
+            assert!(!help_has(&app, HelpShortcutId::ResultsNextSet));
+            assert!(!help_has(&app, HelpShortcutId::ResultsPageSize));
+            assert!(app.update(Action::MoveResultSet(1)).is_empty());
+            let generation = app.active_console().generation;
+            app.update(if cancel {
+                Action::CancelActiveQuery
+            } else {
+                Action::QueryFailed {
+                    tab_id,
+                    generation,
+                    connection,
+                    message: "failed".into(),
+                }
+            });
+            app.update(Action::SetResultView(ResultView::Data));
+            assert!(help_has(&app, HelpShortcutId::ResultsNextSet));
+            assert!(!help_has(&app, HelpShortcutId::ResultsPageSize));
+            assert_eq!(app.active_console().grid, second_grid);
+            assert_eq!(app.active_sql_result().unwrap().columns[0].name, "second");
+        }
+        app.update(Action::MoveResultSet(-1));
+        app.update(Action::RunActiveSql);
+        app.update(Action::QueryFinished {
+            tab_id,
+            generation: app.active_console().generation,
+            connection,
+            outcome: outcome(&["new first", "new second"]),
+        });
+        app.update(Action::MoveResultSet(1));
+        assert_eq!(
+            app.active_sql_result().unwrap().columns[0].name,
+            "new second"
+        );
+        assert_eq!(app.active_console().grid, DataGridState::default());
+        app.update(Action::RunActiveSql);
+        app.update(Action::QueryFinished {
+            tab_id,
+            generation: app.active_console().generation,
+            connection,
+            outcome: outcome(&["replacement"]),
+        });
+        assert_eq!(app.active_console().grid.selected_row, 0);
+        assert_eq!(
+            app.active_sql_result().unwrap().columns[0].name,
+            "replacement"
+        );
+        assert!(!help_has(&app, HelpShortcutId::ResultsNextSet));
+        assert!(help_has(&app, HelpShortcutId::ResultsPageSize));
+        // The pagination controls exposed again after a batch must actually
+        // dispatch when selected in Help, just like their keyboard shortcuts.
+        app.focus = Focus::Results;
+        app.update(Action::ShowHelp);
+        app.update(Action::HelpPaste("change data page size".into()));
+        assert_eq!(
+            app.help_selected_id(),
+            Some(HelpShortcutId::ResultsPageSize)
+        );
+        app.update(Action::ExecuteHelpShortcut(HelpShortcutId::ResultsPageSize));
+        assert!(matches!(
+            app.overlay,
+            Some(Overlay::PageSizeSelector {
+                relation: false,
+                ..
+            })
+        ));
     }
 }

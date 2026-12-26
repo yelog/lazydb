@@ -746,6 +746,7 @@ pub enum Action {
     },
     SetRelationView(crate::model::relation::RelationView),
     SetResultView(crate::model::tab::ResultView),
+    MoveResultSet(isize),
     RefreshActiveRelation,
     RelationFirstPage,
     RelationPreviousPage,

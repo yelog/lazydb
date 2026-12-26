@@ -181,6 +181,7 @@ pub enum HitTarget {
     },
     ToggleResultView,
     ResultView(ResultView),
+    MoveResultSet(isize),
     RelationView(crate::model::relation::RelationView),
     PrincipalView(crate::model::principal::PrincipalView),
     DashboardView(crate::model::dashboard::DashboardPage),
@@ -417,7 +418,7 @@ pub struct CursorSpec {
 enum ResultPhase {
     Previous,
     Preview,
-    Complete,
+    Complete(usize),
 }
 
 #[derive(Debug)]
@@ -661,7 +662,7 @@ impl UiState {
             result_area: None,
             activity_icons: icons::IconSet::default(),
             grid_width_cache: None,
-            result_phase: ResultPhase::Complete,
+            result_phase: ResultPhase::Complete(0),
             query_plan: query_plan::Cache::default(),
             redis_table_cache: None,
         }
@@ -4454,6 +4455,16 @@ pub(crate) fn render_tab_selectors(
     regions
 }
 
+fn batch_result_count(set: &ResultSet) -> String {
+    // Some drivers omit column metadata for an empty SELECT in a batch.
+    if set.columns.is_empty() && set.rows.is_empty() && set.affected_rows > 0 {
+        return format!("{} affected", set.affected_rows);
+    }
+    let count = set.rows.len();
+    let unit = if count == 1 { "row" } else { "rows" };
+    format!("{count} {unit}")
+}
+
 fn render_result_tabs(
     frame: &mut Frame<'_>,
     area: Rect,
@@ -4468,6 +4479,25 @@ fn render_result_tabs(
         let count = result.rows.len();
         let unit = if count == 1 { "row" } else { "rows" };
         format!("{count} {unit} in preview")
+    } else if let Some(tab) = app.active_console_opt()
+        && let Some((outcome, _)) = tab.displayed_result_page()
+        && outcome.result_sets.len() > 1
+        && let Some(set) = tab.displayed_result()
+    {
+        let mut text = format!(
+            "Set {}/{}  ·  {}",
+            tab.result_index + 1,
+            outcome.result_sets.len(),
+            batch_result_count(set),
+        );
+        if outcome.stats.truncated {
+            text.push_str("  ·  batch truncated");
+        }
+        text.push_str(&format!(
+            "  ·  {} ms total",
+            outcome.stats.total().as_millis()
+        ));
+        text
     } else {
         app.active_console_opt()
             .and_then(|tab| tab.displayed_result_page())
@@ -4569,7 +4599,7 @@ fn render_data(frame: &mut Frame<'_>, area: Rect, app: &App, theme: Theme, state
     }
     let inner = block.inner(area);
     frame.render_widget(block, area);
-    let query_height = if app.active_console_is_search_rest() {
+    let query_height = if app.active_console_is_search_rest() || tab.has_multiple_results() {
         0
     } else {
         query_bar::height(&query, inner.width, state.activity_icons)
@@ -4622,7 +4652,7 @@ fn render_data(frame: &mut Frame<'_>, area: Rect, app: &App, theme: Theme, state
     } else if loading_identity.is_some() {
         ResultPhase::Previous
     } else {
-        ResultPhase::Complete
+        ResultPhase::Complete(tab.result_index)
     };
     if phase != state.result_phase {
         state.grid_width_cache = None;
@@ -4717,6 +4747,34 @@ fn render_data(frame: &mut Frame<'_>, area: Rect, app: &App, theme: Theme, state
                 .style(Style::new().fg(theme.muted).bg(theme.surface)),
             chunks[2],
         );
+    } else if tab.has_multiple_results() {
+        if tab.can_switch_result() {
+            let mut area = chunks[2];
+            for (command, label, delta) in [
+                ("results-previous-set", "Prev set", -1),
+                ("results-next-set", "Next set", 1),
+            ] {
+                let keys = app.key_bindings.display_for(command).unwrap_or_default();
+                let text = if keys.is_empty() {
+                    label.to_owned()
+                } else {
+                    format!("{keys} {label}")
+                };
+                let width = area.width.min(text.width() as u16);
+                let button = Rect::new(area.x, area.y, width, area.height);
+                frame.render_widget(
+                    Paragraph::new(text).style(Style::new().fg(theme.action)),
+                    button,
+                );
+                state.hit_regions.push(HitRegion {
+                    area: button,
+                    target: HitTarget::MoveResultSet(delta),
+                });
+                let step = width.saturating_add(2).min(area.width);
+                area.x = area.x.saturating_add(step);
+                area.width -= step;
+            }
+        }
     } else {
         pagination::render(
             frame,
@@ -4755,6 +4813,18 @@ fn render_result_table(
     state: &mut UiState,
 ) {
     state.result_area = Some(area);
+    if tab.has_multiple_results() && result.columns.is_empty() {
+        frame.render_widget(
+            Paragraph::new(format!(
+                "Statement complete · {}",
+                batch_result_count(result)
+            ))
+            .style(Style::new().fg(theme.accent).bg(theme.surface))
+            .alignment(Alignment::Center),
+            area,
+        );
+        return;
+    }
     let dialect = tab
         .last_execution
         .as_ref()
@@ -4775,6 +4845,7 @@ fn render_result_table(
         data_grid::Header::Sort {
             projection: &sort_projection,
             interactive: tab.query_status != crate::model::workspace::QueryStatus::Running
+                && !tab.has_multiple_results()
                 && !tab.derived.as_ref().is_some_and(|derived| derived.running)
                 && !tabular_column_names_ambiguous(&column_names),
         }

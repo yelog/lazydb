@@ -1113,6 +1113,7 @@ pub fn map_mouse(event: MouseEvent, ui: &UiState, app: &App) -> Option<Action> {
                 HitTarget::UpdateButton { action } => Some(Action::UpdateOverlayActivate(action)),
                 HitTarget::ToggleResultView => Some(Action::ToggleResultView),
                 HitTarget::ResultView(view) => Some(Action::SetResultView(view)),
+                HitTarget::MoveResultSet(delta) => Some(Action::MoveResultSet(delta)),
                 HitTarget::RelationView(view) => Some(Action::SetRelationView(view)),
                 HitTarget::PrincipalView(view) => Some(Action::SetPrincipalView(view)),
                 HitTarget::DashboardView(page) => Some(Action::DashboardSetPage(page)),
@@ -1842,6 +1843,7 @@ fn focus_at(ui: &UiState, column: u16, row: u16) -> Option<Focus> {
         HitTarget::ResultCell { .. }
         | HitTarget::ToggleResultView
         | HitTarget::ResultView(_)
+        | HitTarget::MoveResultSet(_)
         | HitTarget::RelationView(_)
         | HitTarget::PrincipalView(_)
         | HitTarget::DashboardView(_)

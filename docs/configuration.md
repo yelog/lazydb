@@ -265,7 +265,8 @@ Connection option, for the default connection-creation flow.
 Additional Results commands are `results-open-record`, `results-copy-cell`,
 `results-copy-row`, `results-copy-row-headers`, `results-json-cell`,
 `results-json-row`, `results-toggle-view`, `results-first-column`, and
-`results-last-column`.
+`results-last-column`. Under `[keybindings.results]`, `next-set` and
+`previous-set` control navigation between results from the same SQL batch.
 Results row alignment is configured by `results-align-middle`,
 `results-align-top`, and `results-align-bottom`.
 An ordinary adjacent-key sequence remains active for 750 milliseconds by

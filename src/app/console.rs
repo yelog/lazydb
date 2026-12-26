@@ -724,7 +724,7 @@ impl App {
         let Some(WorkspaceTab::Sql(tab)) = self.tabs.get(self.active_tab) else {
             return Vec::new();
         };
-        if tab.query_status == QueryStatus::Running {
+        if tab.query_status == QueryStatus::Running || tab.has_multiple_results() {
             return Vec::new();
         }
         if let Some(derived) = tab.derived.as_ref() {
@@ -891,8 +891,10 @@ impl App {
             0,
         );
         tab.pagination.total = crate::model::pagination::TotalRows::LowerBound(0);
-        tab.grid.selected_row = 0;
-        tab.grid.row_offset = 0;
+        if !tab.has_multiple_results() {
+            tab.grid.selected_row = 0;
+            tab.grid.row_offset = 0;
+        }
     }
 
     fn retain_execution(&mut self, draft: sql::ExecutionDraft, result: ExecutionResult) {
@@ -976,15 +978,24 @@ impl App {
                 ),
             );
         }
+        let multiple = outcome.result_sets.len() > 1;
+        let first_table = outcome
+            .result_sets
+            .iter()
+            .position(|set| !set.columns.is_empty());
+        if multiple || tab.has_multiple_results() {
+            tab.reset_result_navigation(first_table.unwrap_or(0));
+        }
         tab.outcome = Some(outcome);
-        tab.result_view = if is_query && !response_failed {
+        tab.result_view = if !response_failed && (is_query || (multiple && first_table.is_some())) {
             ResultView::Data
         } else {
             ResultView::Output
         };
         tab.query.capability = match tab.last_execution.as_ref() {
             Some(last)
-                if last.result == ExecutionResult::Succeeded
+                if !multiple
+                    && last.result == ExecutionResult::Succeeded
                     && sql::derived_query_capable(&last.draft.sql, last.draft.dialect) =>
             {
                 DataQueryCapability::Sql

@@ -3567,6 +3567,17 @@ fn map_configured_navigation(
                 return Some(Action::MovePrincipalAccess(-1));
             }
         }
+        if app
+            .active_console_opt()
+            .is_some_and(|tab| tab.can_switch_result())
+        {
+            if matches_configured_key(bindings, "results-next-set", event) {
+                return Some(Action::MoveResultSet(1));
+            }
+            if matches_configured_key(bindings, "results-previous-set", event) {
+                return Some(Action::MoveResultSet(-1));
+            }
+        }
         if let Some(action) = map_configured_pagination(event, false, app, bindings) {
             return Some(action);
         }
@@ -3730,6 +3741,7 @@ fn map_configured_pagination(
                 app.tabs.get(app.active_tab),
                 Some(crate::model::tab::WorkspaceTab::Sql(tab))
                     if tab.result_view == crate::model::tab::ResultView::Data
+                        && !tab.has_multiple_results()
             )
         }
     })

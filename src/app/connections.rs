@@ -273,7 +273,7 @@ impl App {
         tab.outcome = None;
         tab.output.clear();
         tab.result_view = ResultView::Data;
-        tab.grid = DataGridState::default();
+        tab.reset_result_navigation(0);
         tab.pagination = ResultPagination::from_page(PageRequest::first(PageSize::default()), 0);
         tab.completion = None;
         tab.completion_request = None;

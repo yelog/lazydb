@@ -87,6 +87,8 @@ const SUPPORTED_COMMANDS: &[&str] = &[
     "results-next-page",
     "results-last-page",
     "results-page-size",
+    "results-next-set",
+    "results-previous-set",
     "results-open-record",
     "results-copy-cell",
     "results-json-cell",
@@ -1402,6 +1404,12 @@ mod tests {
     fn default_bindings_match_the_declared_events() {
         let bindings = AppConfig::default().keybindings.key_bindings().unwrap();
 
+        for (command, key) in [("results-next-set", 'n'), ("results-previous-set", 'N')] {
+            assert!(bindings.matches(
+                command,
+                KeyEvent::new(KeyCode::Char(key), KeyModifiers::NONE)
+            ));
+        }
         assert!(bindings.matches("help", KeyEvent::new(KeyCode::F(1), KeyModifiers::NONE)));
         assert!(bindings.matches("omni", KeyEvent::new(KeyCode::F(2), KeyModifiers::NONE)));
         assert!(bindings.matches(

@@ -3147,6 +3147,23 @@ impl App {
                 include_headers: true,
             }],
             Id::ResultsToggleView => vec![Action::ToggleResultView],
+            Id::ResultsNextSet => vec![Action::MoveResultSet(1)],
+            Id::ResultsPreviousSet => vec![Action::MoveResultSet(-1)],
+            Id::ResultsFirstPage if self.is_active_relation_tab() => {
+                vec![Action::RelationFirstPage]
+            }
+            Id::ResultsPreviousPage if self.is_active_relation_tab() => {
+                vec![Action::RelationPreviousPage]
+            }
+            Id::ResultsNextPage if self.is_active_relation_tab() => vec![Action::RelationNextPage],
+            Id::ResultsLastPage if self.is_active_relation_tab() => vec![Action::RelationLastPage],
+            Id::ResultsFirstPage => vec![Action::ResultFirstPage],
+            Id::ResultsPreviousPage => vec![Action::ResultPreviousPage],
+            Id::ResultsNextPage => vec![Action::ResultNextPage],
+            Id::ResultsLastPage => vec![Action::ResultLastPage],
+            Id::ResultsPageSize => vec![Action::OpenPageSizeSelector {
+                relation: self.is_active_relation_tab(),
+            }],
             Id::ResizeHeightIncrease => crate::model::workspace::pane_resize(self.focus, '+', 1)
                 .map_or_else(Vec::new, |resize| vec![Action::ResizePane(resize)]),
             Id::ResizeHeightDecrease => crate::model::workspace::pane_resize(self.focus, '-', 1)
@@ -4575,6 +4592,7 @@ impl App {
                     | Action::CompletionDismiss
                     | Action::ToggleResultView
                     | Action::SetResultView(_)
+                    | Action::MoveResultSet(_)
                     | Action::ConfirmTransactionExitChoice(_)
                     | Action::MoveTargetSelector(_)
                     | Action::ConfirmTargetSelector
@@ -12498,6 +12516,13 @@ impl App {
                 Vec::new()
             }
             Action::OpenPageSizeSelector { relation } => {
+                if !relation
+                    && self
+                        .active_console_opt()
+                        .is_some_and(ConsoleTab::has_multiple_results)
+                {
+                    return Vec::new();
+                }
                 let selected = self
                     .tabs
                     .get(self.active_tab)
@@ -13447,12 +13472,7 @@ impl App {
                                 .last_execution
                                 .as_ref()
                                 .filter(|last| last.result == ExecutionResult::Succeeded)?;
-                            let result = tab
-                                .derived
-                                .as_ref()
-                                .and_then(|derived| derived.outcome.as_ref())
-                                .or(tab.outcome.as_ref())
-                                .and_then(|outcome| outcome.result_sets.last())?;
+                            let result = tab.displayed_result()?;
                             if result
                                 .columns
                                 .iter()
@@ -18532,6 +18552,12 @@ impl App {
             Action::SetResultView(view) => {
                 self.clear_active_data_query_focus();
                 self.active_console_mut().result_view = view;
+                Vec::new()
+            }
+            Action::MoveResultSet(delta) => {
+                if let Some(tab) = self.active_console_opt_mut() {
+                    tab.move_result_set(delta);
+                }
                 Vec::new()
             }
             Action::RelationEditCell => self.relation_edit_cell(false),
@@ -24451,9 +24477,7 @@ impl App {
             }
             Some(WorkspaceTab::Sql(tab)) if tab.result_view == ResultView::Data => {
                 let columns = tab
-                    .outcome
-                    .as_ref()
-                    .and_then(|outcome| outcome.result_sets.last())
+                    .displayed_result()
                     .map(|result| {
                         result
                             .columns
@@ -25358,7 +25382,32 @@ fn format_execution_log(
     } else {
         ""
     };
-    let mut summary = if last.draft.statement_count == 1
+    let mut summary = if outcome.result_sets.len() > 1 {
+        // SELECT and DML with RETURNING can both report affected_rows. A
+        // partial sum from the columnless sets would undercount writes.
+        let mut summary = format!(
+            "{} result sets in {total_ms} ms · {} {} returned",
+            outcome.result_sets.len(),
+            stats.row_count,
+            if stats.row_count == 1 { "row" } else { "rows" },
+        );
+        if outcome
+            .result_sets
+            .iter()
+            .all(|set| set.columns.is_empty() && set.rows.is_empty())
+        {
+            let affected = outcome
+                .result_sets
+                .iter()
+                .map(|set| u128::from(set.affected_rows))
+                .sum::<u128>();
+            if affected > 0 {
+                summary.push_str(&format!(" · {affected} row(s) affected"));
+            }
+        }
+        summary.push_str(truncation);
+        summary
+    } else if last.draft.statement_count == 1
         && last.draft.risks.len() == 1
         && last.draft.risks[0] == sql::SqlRisk::ReadOnly
     {

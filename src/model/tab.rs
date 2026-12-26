@@ -1,7 +1,7 @@
 use uuid::Uuid;
 
 use crate::db::catalog::CatalogId;
-use crate::db::query::QueryOutcome;
+use crate::db::query::{QueryOutcome, ResultSet};
 use crate::identity::ConnectionIdentity;
 use crate::sql::{CompletionCandidate, TextRange};
 
@@ -268,6 +268,10 @@ pub struct ConsoleTab {
     pub generation: u64,
     pub query_status: QueryStatus,
     pub outcome: Option<QueryOutcome>,
+    /// Index into the last completed batch, independent of any running preview.
+    pub(crate) result_index: usize,
+    /// Only visited, inactive sets need saved navigation state. Rows stay in outcome.
+    result_grids: std::collections::BTreeMap<usize, DataGridState>,
     pub result_edit: Option<Box<QueryResultEditSession>>,
     pub(crate) result_write: Option<ResultWrite>,
     pub output: Vec<OutputEntry>,
@@ -372,6 +376,50 @@ impl ConsoleTab {
             .map(|outcome| (outcome, self.pagination))
     }
 
+    pub(crate) fn displayed_result(&self) -> Option<&ResultSet> {
+        self.displayed_result_page()?
+            .0
+            .result_sets
+            .get(self.result_index)
+    }
+
+    pub(crate) fn has_multiple_results(&self) -> bool {
+        self.displayed_result_page()
+            .is_some_and(|(outcome, _)| outcome.result_sets.len() > 1)
+    }
+
+    pub(crate) fn can_switch_result(&self) -> bool {
+        self.result_view == ResultView::Data
+            && !self.query_running()
+            && self.query.focus.is_none()
+            && self.has_multiple_results()
+    }
+
+    pub(crate) fn reset_result_navigation(&mut self, index: usize) {
+        self.result_index = index;
+        self.result_grids.clear();
+        self.grid = DataGridState::default();
+    }
+
+    pub(crate) fn move_result_set(&mut self, delta: isize) {
+        if !self.can_switch_result() {
+            return;
+        }
+        let Some((outcome, _)) = self.displayed_result_page() else {
+            return;
+        };
+        let count = outcome.result_sets.len() as isize;
+        let index = ((self.result_index as isize + delta.rem_euclid(count)) % count) as usize;
+        if index == self.result_index {
+            return;
+        }
+        let mut next = self.result_grids.remove(&index).unwrap_or_default();
+        next.viewport_rows = self.grid.viewport_rows;
+        self.result_grids
+            .insert(self.result_index, std::mem::replace(&mut self.grid, next));
+        self.result_index = index;
+    }
+
     pub fn new(name: impl Into<String>) -> Self {
         Self {
             id: Uuid::new_v4(),
@@ -380,6 +428,8 @@ impl ConsoleTab {
             generation: 0,
             query_status: QueryStatus::Idle,
             outcome: None,
+            result_index: 0,
+            result_grids: Default::default(),
             result_edit: None,
             result_write: None,
             output: Vec::new(),

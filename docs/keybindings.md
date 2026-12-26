@@ -588,6 +588,7 @@ expands it across additional lines.
 | `J` | Open Record View in JSON mode for the current row (temporary) |
 | Application `Space Y` | Copy row with headers when grid navigation is active |
 | `o` | Switch to Output |
+| `n` / `N` | Next / previous result set from the same batch |
 | `0` / `^` | Select first column |
 | `$` | Select last column |
 | `/` / `s` | Focus WHERE/ORDER BY when Data Query is available |
@@ -595,6 +596,20 @@ expands it across additional lines.
 | `Backspace` | Set a nullable cell to SQL NULL |
 | `u` / `Ctrl-r` | Undo / redo a local result edit |
 | `Ctrl-s` | Review pending updates, then commit, discard or cancel |
+
+When a batch returns multiple sets, Data opens on the first set with columns.
+The header shows the set number, returned or affected rows, and total batch
+time. Some drivers omit the columns for an empty query. Such results show
+`0 rows`. Output omits the affected-row total for batches with tables because
+both `SELECT` and writes with `RETURNING` can report row counts. A batch with
+only affected-row counts opens in Output. Press `o` to see its individual
+results. Use `n` / `N` or click the controls under the grid to
+cycle through the retained sets without running SQL again. Each set remembers
+its cursor, scroll position and column widths until the next successful run.
+Remap these keys
+with `next-set` and `previous-set` under `[keybindings.results]`.
+These results are read-only. Run one SELECT separately for filtering, sorting,
+pagination or supported editing. A truncation warning applies to the whole batch.
 
 In `TX AUTO`, a PostgreSQL result shows `EDITABLE` and a column count when
 the query selects writable fields and the complete primary key of their

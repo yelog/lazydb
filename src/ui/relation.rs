@@ -31,7 +31,7 @@ fn query_cell_editor_context(
     tab: &crate::model::tab::ConsoleTab,
     index: usize,
 ) -> Option<CellEditorColumnContext> {
-    let result = tab.displayed_result_page()?.0.result_sets.last()?;
+    let result = tab.displayed_result()?;
     let metadata = tab.result_edit.as_ref()?.metadata();
     let binding = metadata.columns.get(index)?.as_ref()?;
     let table = metadata.tables.get(binding.table)?;

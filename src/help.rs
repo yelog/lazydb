@@ -476,6 +476,8 @@ pub enum HelpShortcutId {
     ResultsNextPage,
     ResultsLastPage,
     ResultsPageSize,
+    ResultsNextSet,
+    ResultsPreviousSet,
     ResultsFirstColumn,
     ResultsLastColumn,
     ResultsFirstRow,
@@ -937,6 +939,8 @@ impl ShortcutPrefix {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum ShortcutRequirement {
     Always,
+    MultipleResults,
+    SingleResult,
     RelationData,
     PaneDirection(char),
     SqlPaneDirection(char),
@@ -1966,34 +1970,60 @@ static SHORTCUT_CATALOG: &[Shortcut] = &[
         "move through cells right"
     ),
     row!(
+        ResultsNextSet,
+        [SqlResultsData],
+        "n",
+        "next result set",
+        MultipleResults,
+        executable
+    ),
+    row!(
+        ResultsPreviousSet,
+        [SqlResultsData],
+        "N",
+        "previous result set",
+        MultipleResults,
+        executable
+    ),
+    row!(
         ResultsFirstPage,
         [SqlResultsData, RelationDataBrowse],
         "Ctrl-Home",
-        "load first data page"
+        "load first data page",
+        SingleResult,
+        executable
     ),
     row!(
         ResultsPreviousPage,
         [SqlResultsData, RelationDataBrowse],
         "PageUp",
-        "load previous data page"
+        "load previous data page",
+        SingleResult,
+        executable
     ),
     row!(
         ResultsNextPage,
         [SqlResultsData, RelationDataBrowse],
         "PageDown",
-        "load next data page"
+        "load next data page",
+        SingleResult,
+        executable
     ),
     row!(
         ResultsLastPage,
         [SqlResultsData, RelationDataBrowse],
         "Ctrl-End",
-        "load last data page"
+        "load last data page",
+        SingleResult,
+        executable
     ),
     row!(
         ResultsPageSize,
         [SqlResultsData, RelationDataBrowse],
         "P",
-        "change data page size"
+        "change data page size",
+        SingleResult,
+        executable
     ),
     row!(
         ResultsFirstColumn,
@@ -3527,6 +3557,8 @@ pub struct ShortcutCapabilities {
     focus: Focus,
     relation_layout: bool,
     data_query_available: bool,
+    can_switch_result: bool,
+    result_pagination_blocked: bool,
     relation_edit_available: bool,
     relation_cell_clear_available: bool,
     record_view_available: bool,
@@ -3545,6 +3577,8 @@ impl ShortcutCapabilities {
             focus: Focus::Results,
             relation_layout: true,
             data_query_available: true,
+            can_switch_result: false,
+            result_pagination_blocked: false,
             relation_edit_available: true,
             relation_cell_clear_available: true,
             record_view_available: true,
@@ -3594,6 +3628,12 @@ pub(crate) fn shortcut_capabilities(app: &App) -> ShortcutCapabilities {
         focus: app.focus,
         relation_layout: app.is_active_relation_tab(),
         data_query_available,
+        can_switch_result: app
+            .active_console_opt()
+            .is_some_and(|tab| tab.can_switch_result()),
+        result_pagination_blocked: app
+            .active_console_opt()
+            .is_some_and(|tab| tab.query_running() || tab.has_multiple_results()),
         relation_edit_available,
         relation_cell_clear_available: app.relation_cell_clear_available(),
         record_view_available: rows > 0 && columns > 0,
@@ -3691,6 +3731,8 @@ fn catalog_editor_capabilities(app: &App) -> (bool, bool, bool) {
 fn available(shortcut: &Shortcut, capabilities: ShortcutCapabilities) -> bool {
     match shortcut.requirement {
         ShortcutRequirement::Always => true,
+        ShortcutRequirement::MultipleResults => capabilities.can_switch_result,
+        ShortcutRequirement::SingleResult => !capabilities.result_pagination_blocked,
         ShortcutRequirement::RelationData => capabilities.relation_data,
         ShortcutRequirement::PaneDirection(direction) => match direction {
             'h' => matches!(capabilities.focus, Focus::Editor | Focus::Results),
@@ -3844,6 +3886,8 @@ pub(crate) fn configured_sequence(
         HelpShortcutId::ResultsNextPage => Some("results-next-page"),
         HelpShortcutId::ResultsLastPage => Some("results-last-page"),
         HelpShortcutId::ResultsPageSize => Some("results-page-size"),
+        HelpShortcutId::ResultsNextSet => Some("results-next-set"),
+        HelpShortcutId::ResultsPreviousSet => Some("results-previous-set"),
         HelpShortcutId::ResultsOpenRecordView => Some("results-open-record"),
         HelpShortcutId::ResultsCopyCell => Some("results-copy-cell"),
         HelpShortcutId::ResultsJsonCell => Some("results-json-cell"),

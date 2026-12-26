@@ -214,6 +214,9 @@ delete = ["d"]
 rename = ["R"]
 
 [keybindings.results]
+# n/N cycle through the results of a completed SQL batch without rerunning it.
+next-set = ["n"]
+previous-set = ["N"]
 # Ctrl-Home/Ctrl-End load the first/last database page.
 first-page = ["Ctrl-Home"]
 # PageUp/PageDown load the previous/next database page.

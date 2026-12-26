@@ -3073,6 +3073,186 @@ fn record_view_navigation_changes_record_and_closes_without_database_io() {
 }
 
 #[test]
+fn batch_results_switch_without_rerunning_and_keep_copy_and_record_view_in_sync() {
+    use lazydb::action::Command;
+    let mut app = fixture();
+    let tab_id = app.active_console().id;
+    let connection = app.connection.active_identity().unwrap();
+    app.update(Action::ReplaceEditor(
+        "UPDATE t SET id = 5; SELECT id FROM t; SELECT name FROM t; SELECT id FROM t WHERE FALSE;"
+            .into(),
+    ));
+    app.update(Action::RunAllSql);
+    app.update(Action::ToggleExecutionConfirmationFocus);
+    let commands = app.update(Action::ConfirmExecution);
+    assert!(matches!(commands.as_slice(), [Command::RunQuery { .. }]));
+    let generation = app.active_console().generation;
+    let set = |name: &str, values: &[&str]| ResultSet {
+        columns: vec![ColumnMeta {
+            name: name.into(),
+            type_name: "TEXT".into(),
+        }],
+        rows: values
+            .iter()
+            .map(|v| vec![CellValue::Text((*v).into())])
+            .collect(),
+        affected_rows: 0,
+    };
+    app.update(Action::QueryFinished {
+        tab_id,
+        generation,
+        connection,
+        outcome: QueryOutcome {
+            result_sets: vec![
+                ResultSet {
+                    affected_rows: 3,
+                    ..ResultSet::default()
+                },
+                set("id", &["5"]),
+                set("name", &["Grace Hopper", "Ada"]),
+                set("id", &[]),
+            ],
+            stats: QueryStats::new(Duration::ZERO, Duration::ZERO, 3),
+        },
+    });
+    app.focus = Focus::Results;
+    let mut keys = Keymap::default();
+    let key = |ch| KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE);
+    let (text, state) = render_with_state(&app, 140, 36);
+    assert!(text.contains("Set 2/4  ·  1 row"), "{text}");
+    assert!(text.contains("N Prev set  n Next set"), "{text}");
+    assert!(!state.hit_regions.iter().any(|hit| matches!(
+        hit.target,
+        HitTarget::GridColumnSort(_) | HitTarget::ResultPageSize | HitTarget::DataQueryInput(_)
+    )));
+    assert!(app.active_console().result_edit.is_none());
+    assert!(
+        app.update(Action::SetResultPageSize(
+            lazydb::model::pagination::PageSize::Ten
+        ))
+        .is_empty()
+    );
+    assert_eq!(keys.map(key('P'), &app), None);
+    assert_eq!(keys.map(key('n'), &app), Some(Action::MoveResultSet(1)));
+    let next = state
+        .hit_regions
+        .iter()
+        .find(|hit| hit.target == HitTarget::MoveResultSet(1))
+        .unwrap()
+        .area;
+    let clicked = map_mouse(
+        MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: next.x,
+            row: next.y,
+            modifiers: KeyModifiers::NONE,
+        },
+        &state,
+        &app,
+    );
+    assert_eq!(clicked, Some(Action::MoveResultSet(1)));
+    assert!(app.update(clicked.unwrap()).is_empty());
+    assert!(matches!(app.update(Action::CopyGridCell).as_slice(),
+        [Command::WriteClipboard(payload)] if payload.text == "Grace Hopper"));
+    app.update(Action::OpenRecordView);
+    assert!(render(&app, 140, 36).contains("Grace Hopper"));
+    app.update(Action::CloseRecordView);
+    app.update(Action::GridSelect { row: 1, column: 0 });
+    assert!(app.update(Action::MoveResultSet(1)).is_empty());
+    assert_eq!(app.active_console().grid.selected_row, 0);
+    assert!(render(&app, 140, 36).contains("Set 4/4  ·  0 rows"));
+    assert!(app.update(Action::CopyGridCell).is_empty());
+    assert!(app.update(Action::MoveResultSet(1)).is_empty());
+    assert!(render(&app, 140, 36).contains("Set 1/4  ·  3 affected"));
+    let previous = keys.map(KeyEvent::new(KeyCode::Char('N'), KeyModifiers::SHIFT), &app);
+    assert_eq!(previous, Some(Action::MoveResultSet(-1)));
+    assert!(app.update(previous.unwrap()).is_empty());
+    assert!(render(&app, 140, 36).contains("Set 4/4"));
+    assert_eq!(app.active_console().generation, generation);
+}
+
+#[test]
+fn batch_results_do_not_infer_writes_from_empty_selects_or_returning_rows() {
+    let mut app = fixture();
+    app.update(Action::ReplaceEditor(
+        "SELECT 1 WHERE FALSE; UPDATE t SET x = 2 RETURNING id; DELETE FROM u;".into(),
+    ));
+    app.update(Action::RunAllSql);
+    app.update(Action::ToggleExecutionConfirmationFocus);
+    assert!(matches!(
+        app.update(Action::ConfirmExecution).as_slice(),
+        [lazydb::action::Command::RunQuery { .. }]
+    ));
+    app.update(Action::QueryFinished {
+        tab_id: app.active_console().id,
+        generation: app.active_console().generation,
+        connection: app.connection.active_identity().unwrap(),
+        outcome: QueryOutcome {
+            result_sets: vec![
+                // PostgreSQL and SQLite can omit column metadata for empty results.
+                ResultSet::default(),
+                ResultSet {
+                    columns: vec![ColumnMeta {
+                        name: "id".into(),
+                        type_name: "INTEGER".into(),
+                    }],
+                    rows: vec![vec![CellValue::Integer(1)]],
+                    affected_rows: 1,
+                },
+                ResultSet {
+                    affected_rows: 3,
+                    ..ResultSet::default()
+                },
+            ],
+            stats: QueryStats::new(Duration::ZERO, Duration::ZERO, 1),
+        },
+    });
+    let summary = &app.active_console().output.last().unwrap().message;
+    assert!(summary.contains("3 result sets"), "{summary}");
+    assert!(!summary.contains("affected"), "{summary}");
+    assert!(render(&app, 140, 36).contains("Set 2/3  ·  1 row"));
+    assert!(app.update(Action::MoveResultSet(-1)).is_empty());
+    let empty = render(&app, 140, 36);
+    assert!(empty.contains("Set 1/3  ·  0 rows"), "{empty}");
+    assert!(!empty.contains("affected"), "{empty}");
+    assert!(app.update(Action::MoveResultSet(-1)).is_empty());
+    assert!(render(&app, 140, 36).contains("Set 3/3  ·  3 affected"));
+}
+
+#[test]
+fn batch_results_with_only_affected_counts_open_in_output() {
+    let mut app = fixture();
+    app.update(Action::ReplaceEditor(
+        "UPDATE t SET x = 2; DELETE FROM u;".into(),
+    ));
+    app.update(Action::RunAllSql);
+    app.update(Action::ToggleExecutionConfirmationFocus);
+    app.update(Action::ConfirmExecution);
+    app.update(Action::QueryFinished {
+        tab_id: app.active_console().id,
+        generation: app.active_console().generation,
+        connection: app.connection.active_identity().unwrap(),
+        outcome: QueryOutcome {
+            result_sets: [2, 3]
+                .map(|affected_rows| ResultSet {
+                    affected_rows,
+                    ..ResultSet::default()
+                })
+                .into(),
+            stats: QueryStats::new(Duration::ZERO, Duration::ZERO, 0),
+        },
+    });
+    let tab = app.active_console();
+    assert_eq!(tab.result_view, ResultView::Output);
+    let summary = &tab.output.last().unwrap().message;
+    assert!(summary.contains("5 row(s) affected"), "{summary}");
+    app.update(Action::ToggleResultView);
+    assert!(render(&app, 140, 36).contains("Set 1/2  ·  2 affected"));
+    app.update(Action::MoveResultSet(1));
+    assert!(render(&app, 140, 36).contains("Set 2/2  ·  3 affected"));
+}
+
+#[test]
 fn record_view_copy_uses_selected_field_instead_of_grid_column() {
     let mut app = fixture();
     app.focus = Focus::Results;
