@@ -1109,6 +1109,7 @@ impl Runtime {
                 query_generation,
                 transaction_generation,
                 sql,
+                source_sql,
             } => self.manual_execute(
                 connection,
                 target,
@@ -1117,6 +1118,7 @@ impl Runtime {
                 query_generation,
                 transaction_generation,
                 sql,
+                source_sql,
             ),
             Command::ManualExecutePage {
                 connection,
@@ -5993,6 +5995,7 @@ impl Runtime {
         query_generation: u64,
         transaction_generation: u64,
         sql: String,
+        source_sql: Option<String>,
     ) {
         self.reap_finished_manual_worker(tab_id);
         let (reply, result) = tokio::sync::oneshot::channel();
@@ -6018,6 +6021,7 @@ impl Runtime {
                 operation_id,
                 transaction_id: Some(transaction_id),
                 sql: history_sql,
+                source_sql,
                 status: crate::model::sql_history::HistoryExecutionStatus::Running,
                 certainty: crate::model::sql_history::HistoryResultCertainty::Confirmed,
                 transaction_outcome: crate::model::sql_history::HistoryTransactionOutcome::Pending,
@@ -8907,13 +8911,14 @@ mod tests {
 
         // A repeated late cancel cannot poison a reused generation.
         runtime.dispatch(Command::CancelQuery { tab_id, generation });
+        let source = "SELECT id\nFROM items;";
         runtime.dispatch(Command::RunQueryPage {
             connection,
             target,
             tab_id,
             console_id: tab_id,
             generation,
-            source_sql: "SELECT id FROM items".into(),
+            source_sql: source.into(),
             dialect: crate::sql::SqlDialect::Sqlite,
             page: PageRequest::last(PageSize::Ten, 20),
         });
@@ -8945,6 +8950,7 @@ mod tests {
             .unwrap();
         assert_eq!(write.status, HistoryExecutionStatus::Cancelled);
         assert_eq!(write.certainty, HistoryResultCertainty::Unknown);
+        assert_eq!(write.source_sql, None);
         let pages = entries
             .iter()
             .filter(|row| row.sql.starts_with("SELECT"))
@@ -8952,6 +8958,9 @@ mod tests {
         assert_eq!(pages.len(), 2);
         assert_eq!(pages[0].operation_id, pages[1].operation_id);
         assert_ne!(pages[0].execution_id, pages[1].execution_id);
+        assert!(pages.iter().all(|row| row.display_sql() == source));
+        assert!(pages.iter().any(|row| row.sql.contains("__lazydb_page")));
+        assert!(pages.iter().any(|row| row.sql.contains("__lazydb_count")));
         assert!(
             pages
                 .iter()

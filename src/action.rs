@@ -2176,6 +2176,7 @@ pub enum Command {
         query_generation: u64,
         transaction_generation: u64,
         sql: String,
+        source_sql: Option<String>,
     },
     ManualExecutePage {
         connection: ConnectionIdentity,

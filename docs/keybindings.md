@@ -245,6 +245,13 @@ Relation Data while edits or transaction restrictions are pending.
 | `Ctrl-PageUp` / `Ctrl-PageDown` | Previous/next workspace tab |
 | `Q` | Quit from Editor Normal mode |
 
+In `F7` execution history, use `/` to search and `y` to copy the selected
+statement. For paginated SQL, the list, search and copy use the original SQL.
+The details pane shows the statement sent to the database. Press `Enter` to
+inspect it and `Esc` to return to the list. Generated page and count queries
+keep separate records. Older records without the original SQL still use the
+stored statement.
+
 Help opened from any right-hand workspace pane includes tab switching, reordering,
 and closing shortcuts, including editor input modes, Redis views, dashboards, and
 relation views. Configurable tab shortcuts display their current bindings.

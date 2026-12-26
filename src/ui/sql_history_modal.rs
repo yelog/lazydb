@@ -184,27 +184,28 @@ fn render_list(
         let kind = (item.language == crate::model::sql_history::HistoryLanguage::Sql).then(|| {
             state
                 .sql_history_kind_cache
-                .kind(item.execution_id, &item.sql, dialect)
+                .kind(item.execution_id, item.display_sql(), dialect)
         });
         visible_ids.insert(item.execution_id);
         let preview_height = remaining.saturating_sub(1).min(3);
-        let display_text = if item.language == crate::model::sql_history::HistoryLanguage::Mongo {
-            format!(
-                "db.{} · {}",
-                item.database.as_deref().unwrap_or("?"),
-                item.mongo_command.as_deref().unwrap_or("command")
-            )
-        } else {
-            item.sql.clone()
-        };
         let lines = if item.language != crate::model::sql_history::HistoryLanguage::Sql {
+            let display_text = if item.language == crate::model::sql_history::HistoryLanguage::Mongo
+            {
+                format!(
+                    "db.{} · {}",
+                    item.database.as_deref().unwrap_or("?"),
+                    item.mongo_command.as_deref().unwrap_or("command")
+                )
+            } else {
+                item.sql.clone()
+            };
             display_text
                 .lines()
                 .map(|line| Line::raw(crate::security::sanitize_terminal_text(line)))
                 .collect()
         } else {
             sql_preview::lines_without_line_numbers(
-                &item.sql,
+                item.display_sql(),
                 dialect,
                 content_width as usize,
                 theme,
@@ -383,7 +384,13 @@ fn render_detail(
                 block: Block::default()
                     .borders(Borders::TOP)
                     .border_style(Style::new().fg(theme.border))
-                    .title(if mongo { " MONGO SUMMARY " } else { " SQL " }),
+                    .title(if mongo {
+                        " MONGO SUMMARY "
+                    } else if item.source_sql.is_some() {
+                        " EXECUTED SQL "
+                    } else {
+                        " SQL "
+                    }),
                 focused: view.mode == SqlHistoryMode::Sql,
                 show_line_numbers: true,
             }

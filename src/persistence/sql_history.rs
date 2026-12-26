@@ -1,4 +1,4 @@
-use std::path::Path;
+use std::{path::Path, time::Duration};
 
 use sqlx::{
     QueryBuilder, Row, Sqlite, SqlitePool, sqlite::SqliteConnectOptions, sqlite::SqlitePoolOptions,
@@ -63,30 +63,28 @@ impl HistoryStore {
             .max_connections(4)
             .connect_with(options)
             .await?;
-        sqlx::query("PRAGMA journal_mode = WAL")
-            .execute(&pool)
-            .await?;
+        enable_wal(&pool).await?;
         sqlx::query("PRAGMA foreign_keys = ON")
             .execute(&pool)
             .await?;
-        sqlx::query(SCHEMA).execute(&pool).await?;
-        migrate_columns(&pool).await?;
+        initialize_schema(&pool).await?;
         Ok(Self { pool })
     }
 
     pub async fn insert(&self, history: ExecutionHistory) -> Result<(), HistoryStoreError> {
         sqlx::query(
             "INSERT INTO history_executions
-             (execution_id, operation_id, transaction_id, requested_at, sql, status,
+             (execution_id, operation_id, transaction_id, requested_at, sql, source_sql, status,
               certainty, transaction_outcome, affected_rows, returned_rows, elapsed_millis,
                profile_id, database_name, schema_name, language, mongo_command)
-              VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)",
+              VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)",
         )
         .bind(history.execution_id.to_string())
         .bind(history.operation_id.to_string())
         .bind(history.transaction_id.map(|id| id.to_string()))
         .bind(history.requested_at)
         .bind(history.sql)
+        .bind(history.source_sql)
         .bind(status_name(history.status))
         .bind(certainty_name(history.certainty))
         .bind(transaction_outcome_name(history.transaction_outcome))
@@ -188,7 +186,7 @@ impl HistoryStore {
         execution_id: Uuid,
     ) -> Result<Option<ExecutionHistory>, HistoryStoreError> {
         let row = sqlx::query(
-            "SELECT execution_id, operation_id, transaction_id, sql, status, certainty,
+            "SELECT execution_id, operation_id, transaction_id, sql, source_sql, status, certainty,
                     transaction_outcome, affected_rows, returned_rows, requested_at, elapsed_millis,
                     profile_id, database_name, schema_name, language, mongo_command
              FROM history_executions WHERE execution_id = ?",
@@ -206,15 +204,19 @@ impl HistoryStore {
         let limit = request.limit.clamp(1, 500) as i64;
         let cursor = request.cursor;
         let mut query = QueryBuilder::<Sqlite>::new(
-            "SELECT execution_id, operation_id, transaction_id, sql, status, certainty,
+            "SELECT execution_id, operation_id, transaction_id, sql, source_sql, status, certainty,
              transaction_outcome, affected_rows, returned_rows, requested_at, elapsed_millis,
              profile_id, database_name, schema_name, language, mongo_command FROM history_executions WHERE 1 = 1",
         );
         if let Some(search) = request.search {
-            query.push(" AND sql LIKE ").push_bind(format!(
-                "%{}%",
-                search.replace('%', "\\%").replace('_', "\\_")
-            ));
+            let literal = search
+                .replace('\\', "\\\\")
+                .replace('%', "\\%")
+                .replace('_', "\\_");
+            query
+                .push(" AND COALESCE(source_sql, sql) LIKE ")
+                .push_bind(format!("%{literal}%"))
+                .push(r" ESCAPE '\'");
         }
         if let Some(status) = request.status {
             query.push(" AND status = ").push_bind(status_name(status));
@@ -244,76 +246,6 @@ impl HistoryStore {
             .build()
             .fetch_all(&self.pool)
             .await?;
-        /*
-         * Keep the query construction in one place. In particular, all
-         * filters are bound values; SQL text is never interpolated.
-         */
-        /*
-        let rows = match (request.cursor, request.search) {
-            (Some(cursor), Some(search)) => {
-                sqlx::query(
-                    "SELECT execution_id, operation_id, transaction_id, sql, status, certainty,
-                        transaction_outcome, affected_rows, returned_rows, requested_at, elapsed_millis,
-                        profile_id, database_name, schema_name, language, mongo_command
-                 FROM history_executions
-                 WHERE sql LIKE ? AND (requested_at < ? OR (requested_at = ? AND execution_id < ?))
-                 ORDER BY requested_at DESC, execution_id DESC LIMIT ?",
-                )
-                .bind(format!(
-                    "%{}%",
-                    search.replace('%', "\\%").replace('_', "\\_")
-                ))
-                .bind(cursor.requested_at)
-                .bind(cursor.requested_at)
-                .bind(cursor.execution_id.to_string())
-                .bind(limit)
-                .fetch_all(&self.pool)
-                .await?
-            }
-            (Some(cursor), None) => {
-                sqlx::query(
-                    "SELECT execution_id, operation_id, transaction_id, sql, status, certainty,
-                        transaction_outcome, affected_rows, returned_rows, requested_at, elapsed_millis,
-                        profile_id, database_name, schema_name, language, mongo_command
-                 FROM history_executions
-                 WHERE requested_at < ? OR (requested_at = ? AND execution_id < ?)
-                 ORDER BY requested_at DESC, execution_id DESC LIMIT ?",
-                )
-                .bind(cursor.requested_at)
-                .bind(cursor.requested_at)
-                .bind(cursor.execution_id.to_string())
-                .bind(limit)
-                .fetch_all(&self.pool)
-                .await?
-            }
-            (None, Some(search)) => {
-                sqlx::query(
-                    "SELECT execution_id, operation_id, transaction_id, sql, status, certainty,
-                        transaction_outcome, affected_rows, returned_rows, requested_at, elapsed_millis,
-                        profile_id, database_name, schema_name, language, mongo_command
-                 FROM history_executions WHERE sql LIKE ?
-                 ORDER BY requested_at DESC, execution_id DESC LIMIT ?",
-                )
-                .bind(format!(
-                    "%{}%",
-                    search.replace('%', "\\%").replace('_', "\\_")
-                ))
-                .bind(limit)
-                .fetch_all(&self.pool)
-                .await?
-            }
-            (None, None) => {
-                sqlx::query(
-                    "SELECT execution_id, operation_id, transaction_id, sql, status, certainty,
-                        transaction_outcome, affected_rows, returned_rows, requested_at, elapsed_millis,
-                        profile_id, database_name, schema_name, language, mongo_command
-                 FROM history_executions ORDER BY requested_at DESC, execution_id DESC LIMIT ?",
-                )
-                .bind(limit)
-                .fetch_all(&self.pool)
-                .await?
-            }
-        }; */
         let next_cursor = rows
             .last()
             .map(|row| {
@@ -331,9 +263,31 @@ impl HistoryStore {
     }
 }
 
-async fn migrate_columns(pool: &SqlitePool) -> Result<(), HistoryStoreError> {
+async fn enable_wal(pool: &SqlitePool) -> Result<(), sqlx::Error> {
+    // Simultaneous opens of a pre-WAL file can return SQLITE_BUSY immediately
+    // when SQLite upgrades its lock, bypassing the configured busy timeout.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+    loop {
+        match sqlx::query("PRAGMA journal_mode = WAL").execute(pool).await {
+            Ok(_) => return Ok(()),
+            Err(sqlx::Error::Database(error))
+                if error.code().as_deref() == Some("5")
+                    && tokio::time::Instant::now() < deadline =>
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+async fn initialize_schema(pool: &SqlitePool) -> Result<(), HistoryStoreError> {
+    // Reserve the writer before inspecting columns so concurrent startups
+    // cannot both decide to add the same column.
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+    sqlx::query(SCHEMA).execute(&mut *tx).await?;
     let columns = sqlx::query("PRAGMA table_info(history_executions)")
-        .fetch_all(pool)
+        .fetch_all(&mut *tx)
         .await?
         .into_iter()
         .map(|row| row.get::<String, _>("name"))
@@ -363,11 +317,16 @@ async fn migrate_columns(pool: &SqlitePool) -> Result<(), HistoryStoreError> {
             "mongo_command",
             "ALTER TABLE history_executions ADD COLUMN mongo_command TEXT",
         ),
+        (
+            "source_sql",
+            "ALTER TABLE history_executions ADD COLUMN source_sql TEXT",
+        ),
     ] {
         if !columns.contains(column) {
-            sqlx::query(query).execute(pool).await?;
+            sqlx::query(query).execute(&mut *tx).await?;
         }
     }
+    tx.commit().await?;
     Ok(())
 }
 
@@ -380,6 +339,7 @@ fn row_to_history(row: sqlx::sqlite::SqliteRow) -> Result<ExecutionHistory, Hist
             .map(parse_id)
             .transpose()?,
         sql: row.get("sql"),
+        source_sql: row.try_get("source_sql")?,
         status: parse_status(row.get("status"))?,
         certainty: parse_certainty(row.get("certainty"))?,
         transaction_outcome: parse_transaction_outcome(row.get("transaction_outcome"))?,

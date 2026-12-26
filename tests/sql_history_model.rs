@@ -10,6 +10,7 @@ fn execution() -> ExecutionHistory {
         operation_id: Uuid::new_v4(),
         transaction_id: Some(Uuid::new_v4()),
         sql: "UPDATE users SET enabled = false".into(),
+        source_sql: None,
         status: HistoryExecutionStatus::Running,
         certainty: HistoryResultCertainty::Confirmed,
         transaction_outcome: HistoryTransactionOutcome::Pending,

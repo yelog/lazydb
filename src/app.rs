@@ -6209,7 +6209,7 @@ impl App {
                                 item.mongo_command.as_deref().unwrap_or("command")
                             )
                         } else {
-                            item.sql.clone()
+                            item.display_sql().to_owned()
                         },
                         sensitive: false,
                     })];

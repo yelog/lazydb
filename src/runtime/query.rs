@@ -173,6 +173,7 @@ impl QueryControl {
         recorder: Option<&'a HistoryRecorder>,
         target: &ExecutionTarget,
         sql: &str,
+        source_sql: Option<&str>,
         language: HistoryLanguage,
     ) -> Option<(&'a HistoryRecorder, Uuid)> {
         let recorder = recorder?;
@@ -183,6 +184,7 @@ impl QueryControl {
                 operation_id: self.operation_id,
                 transaction_id: None,
                 sql: sql.to_owned(),
+                source_sql: source_sql.map(str::to_owned),
                 status: Status::Running,
                 certainty: Certainty::Confirmed,
                 transaction_outcome: HistoryTransactionOutcome::NotApplicable,
@@ -240,14 +242,21 @@ impl QueryControl {
         self: &Arc<Self>,
         database: &DatabaseConnection,
         target: &ExecutionTarget,
-        recorder: Option<&HistoryRecorder>,
+        history: Option<(&HistoryRecorder, &str)>,
         mut page: PageRequest,
         build: impl Fn(PageRequest) -> Result<PaginatedSql, DerivedQueryError>,
     ) -> Result<(QueryOutcome, ResultPagination), String> {
+        let (recorder, source_sql) = history.unzip();
         let mut query = build(page).map_err(|error| error.0)?;
         let total = if page.resolve_total {
             let history = self
-                .start_history(recorder, target, &query.count_sql, HistoryLanguage::Sql)
+                .start_history(
+                    recorder,
+                    target,
+                    &query.count_sql,
+                    source_sql,
+                    HistoryLanguage::Sql,
+                )
                 .await;
             let result = self.execute(database, &query.count_sql, 0).await;
             let count = match &result {
@@ -285,7 +294,13 @@ impl QueryControl {
             None
         };
         let history = self
-            .start_history(recorder, target, &query.page_sql, HistoryLanguage::Sql)
+            .start_history(
+                recorder,
+                target,
+                &query.page_sql,
+                source_sql,
+                HistoryLanguage::Sql,
+            )
             .await;
         let result = self
             .execute(database, &query.page_sql, page.size.get())
@@ -371,7 +386,7 @@ impl Runtime {
                 HistoryLanguage::Sql
             };
             let history = control
-                .start_history(recorder.as_ref(), &target, &sql, language)
+                .start_history(recorder.as_ref(), &target, &sql, None, language)
                 .await;
             let database =
                 match console_database(connection, duckdb_sessions, &control, &target).await {
@@ -509,8 +524,9 @@ impl Runtime {
                 match console_database(connection, duckdb_sessions, &control, &target).await {
                     Err(message) => Err(message),
                     Ok(database) => {
+                        let history = recorder.as_ref().map(|r| (r, source_sql.as_str()));
                         control
-                            .page(&database, &target, recorder.as_ref(), page, |page| {
+                            .page(&database, &target, history, page, |page| {
                                 sql::build_paginated_query(&source_sql, dialect, page)
                             })
                             .await

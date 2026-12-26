@@ -580,6 +580,7 @@ fn opensearch_rest_history_copies_the_complete_native_request() {
             operation_id: uuid::Uuid::new_v4(),
             transaction_id: None,
             sql: request.into(),
+            source_sql: None,
             status: HistoryExecutionStatus::Succeeded,
             certainty: HistoryResultCertainty::Confirmed,
             transaction_outcome: HistoryTransactionOutcome::NotApplicable,

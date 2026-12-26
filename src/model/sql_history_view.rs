@@ -219,6 +219,7 @@ mod tests {
             operation_id: Uuid::new_v4(),
             transaction_id: None,
             sql: sql.into(),
+            source_sql: None,
             status: HistoryExecutionStatus::Succeeded,
             certainty: HistoryResultCertainty::Confirmed,
             transaction_outcome: HistoryTransactionOutcome::AutoCommitted,

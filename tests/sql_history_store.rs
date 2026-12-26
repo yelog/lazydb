@@ -13,6 +13,7 @@ fn history(id: Uuid, sql: &str) -> ExecutionHistory {
         operation_id: Uuid::new_v4(),
         transaction_id: None,
         sql: sql.into(),
+        source_sql: None,
         status: HistoryExecutionStatus::Running,
         certainty: HistoryResultCertainty::Confirmed,
         transaction_outcome: HistoryTransactionOutcome::NotApplicable,
@@ -107,8 +108,47 @@ async fn mongo_history_stores_only_command_summary_and_survives_sql_history_pagi
         lazydb::model::sql_history::HistoryLanguage::Mongo
     );
     assert_eq!(detail.mongo_command.as_deref(), Some("find"));
+    assert_eq!(detail.source_sql, None);
     assert!(!detail.sql.contains("filter"));
     assert_eq!(detail.returned_rows, Some(3));
+}
+
+#[tokio::test]
+async fn history_search_treats_like_metacharacters_and_backslashes_as_literal_text() {
+    let temp = TempDir::new().unwrap();
+    let store = HistoryStore::open(temp.path().join("history.sqlite3"))
+        .await
+        .unwrap();
+    let expected = history(
+        Uuid::new_v4(),
+        r"SELECT '10%', 'C:\tmp\_a' FROM order_items",
+    );
+    store.insert(expected.clone()).await.unwrap();
+    store
+        .insert(history(
+            Uuid::new_v4(),
+            r"SELECT '100', 'C:\tmp\a' FROM orderXitems",
+        ))
+        .await
+        .unwrap();
+    for term in ["ORDER_items", "10%", r"C:\tmp\_a", r"\_"] {
+        let page = store
+            .page(HistoryPageRequest {
+                limit: 10,
+                cursor: None,
+                search: Some(term.to_owned()),
+                status: None,
+                transaction_outcome: None,
+                database: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            page.items.as_slice(),
+            std::slice::from_ref(&expected),
+            "literal search for {term:?}"
+        );
+    }
 }
 
 #[tokio::test]
@@ -175,12 +215,37 @@ async fn opening_an_older_history_schema_adds_new_summary_columns() {
         .execute(&pool)
         .await
         .unwrap();
+    sqlx::query("ALTER TABLE history_executions DROP COLUMN source_sql")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let old_id = Uuid::new_v4();
+    let old_sql = "SELECT * FROM (SELECT 1) AS __lazydb_page LIMIT 11 OFFSET 0";
+    sqlx::query(
+        "INSERT INTO history_executions
+         (execution_id, operation_id, requested_at, sql, status, certainty, transaction_outcome)
+         VALUES (?, ?, 0, ?, 'succeeded', 'confirmed', 'not_applicable')",
+    )
+    .bind(old_id.to_string())
+    .bind(Uuid::new_v4().to_string())
+    .bind(old_sql)
+    .execute(&pool)
+    .await
+    .unwrap();
     pool.close().await;
 
-    let store = HistoryStore::open(&path).await.unwrap();
+    let (store, reader) =
+        tokio::try_join!(HistoryStore::open(&path), HistoryStore::open(&path)).unwrap();
+    let old = reader.detail(old_id).await.unwrap().unwrap();
+    assert_eq!(old.source_sql, None);
+    assert_eq!(old.display_sql(), old_sql);
     let id = Uuid::new_v4();
-    store.insert(history(id, "SELECT 1")).await.unwrap();
-    let detail = store.detail(id).await.unwrap().unwrap();
+    let mut new = history(id, old_sql);
+    new.source_sql = Some("SELECT 1;".into());
+    store.insert(new.clone()).await.unwrap();
+    let detail = reader.detail(id).await.unwrap().unwrap();
+    assert_eq!(detail, new);
+    assert_eq!(detail.display_sql(), "SELECT 1;");
     assert_eq!(detail.elapsed_millis, None);
     assert_eq!(detail.profile_id, None);
     assert_eq!(detail.database, None);

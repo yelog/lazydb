@@ -249,6 +249,21 @@ fn bare_begin_enters_manual_without_pool_sql() {
 }
 
 #[test]
+fn manual_select_keeps_original_sql_alongside_the_generated_page() {
+    let mut app = connected_app(ConfirmationPolicy::RiskyOnly);
+    app.active_console_mut().transaction_mode = lazydb::model::transaction::TransactionMode::Manual;
+    let source = "SELECT 1 AS __lazydb_page;";
+    app.update(Action::ReplaceEditor(source.into()));
+
+    let commands = app.update(Action::RunActiveSql);
+    assert!(matches!(
+        commands.as_slice(),
+        [Command::ManualExecute { sql, source_sql: Some(original), .. }]
+            if original == source && sql.contains(") AS __lazydb_page LIMIT")
+    ));
+}
+
+#[test]
 fn savepoint_execution_uses_current_scope_instead_of_full_buffer() {
     let mut app = connected_app(ConfirmationPolicy::RiskyOnly);
     app.update(Action::ReplaceEditor(
@@ -261,7 +276,7 @@ fn savepoint_execution_uses_current_scope_instead_of_full_buffer() {
     let commands = app.update(Action::RunActiveSql);
     assert!(matches!(
         commands.as_slice(),
-        [Command::ManualExecute { sql, .. }] if sql == "SAVEPOINT checkpoint;"
+        [Command::ManualExecute { sql, source_sql: None, .. }] if sql == "SAVEPOINT checkpoint;"
     ));
 }
 

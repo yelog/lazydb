@@ -38,7 +38,10 @@ pub struct ExecutionHistory {
     pub execution_id: Uuid,
     pub operation_id: Uuid,
     pub transaction_id: Option<Uuid>,
+    /// Statement sent to the driver, or the safe MongoDB summary.
     pub sql: String,
+    /// Original SQL when LazyDB generated the page or count statement.
+    pub source_sql: Option<String>,
     pub status: HistoryExecutionStatus,
     pub certainty: HistoryResultCertainty,
     pub transaction_outcome: HistoryTransactionOutcome,
@@ -52,6 +55,12 @@ pub struct ExecutionHistory {
     #[doc(hidden)]
     pub language: HistoryLanguage,
     pub mongo_command: Option<String>,
+}
+
+impl ExecutionHistory {
+    pub fn display_sql(&self) -> &str {
+        self.source_sql.as_deref().unwrap_or(&self.sql)
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
@@ -161,6 +170,7 @@ mod tests {
             operation_id: Uuid::nil(),
             transaction_id: None,
             sql: "select 1".into(),
+            source_sql: None,
             status: HistoryExecutionStatus::Succeeded,
             certainty: HistoryResultCertainty::Confirmed,
             transaction_outcome: HistoryTransactionOutcome::NotApplicable,

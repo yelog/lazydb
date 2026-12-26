@@ -464,6 +464,7 @@ impl App {
             query_generation,
             transaction_generation,
             sql,
+            source_sql: None,
         }]
     }
 
@@ -647,9 +648,11 @@ impl App {
             let target = draft.target.clone();
             let tab_id = draft.console_id;
             let page = crate::model::pagination::PageRequest::first(tab.pagination.page_size);
-            let sql = sql::build_paginated_query(&draft.sql, draft.dialect, page)
-                .map(|query| query.page_sql)
-                .unwrap_or_else(|_| draft.sql.clone());
+            let (sql, source_sql) =
+                match sql::build_paginated_query(&draft.sql, draft.dialect, page) {
+                    Ok(query) => (query.page_sql, Some(draft.sql.clone())),
+                    Err(_) => (draft.sql.clone(), None),
+                };
             let mode_state = tab.transaction_state;
             if mode_state == TransactionState::Idle || mode_state == TransactionState::Active {
                 let mut snapshot = tab_snapshot(tab);
@@ -676,6 +679,7 @@ impl App {
                     query_generation,
                     transaction_generation: tab.transaction_generation,
                     sql,
+                    source_sql,
                 }];
             }
             return Vec::new();

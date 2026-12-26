@@ -577,6 +577,7 @@ impl RuntimeSession {
             query_generation: 1,
             transaction_generation: 1,
             sql,
+            source_sql: None,
         });
         loop {
             match self.manual_event().await {
