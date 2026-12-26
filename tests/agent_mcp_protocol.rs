@@ -3,6 +3,7 @@ use std::{
     process::{Command, Stdio},
 };
 
+use serde_json::{Value, json};
 use tempfile::TempDir;
 
 fn empty_profile_file(temp: &TempDir) -> std::path::PathBuf {
@@ -22,30 +23,9 @@ fn request(child: &mut std::process::Child, request: serde_json::Value) -> serde
     serde_json::from_str(&line).unwrap()
 }
 
-#[test]
-fn stdio_server_negotiates_and_lists_tools_without_database_io() {
-    let temp = TempDir::new().unwrap();
-    std::fs::create_dir(temp.path().join(".git")).unwrap();
-    let profiles = empty_profile_file(&temp);
-    let mut child = Command::new(env!("CARGO_BIN_EXE_lazydb"))
-        .args([
-            "--config",
-            profiles.to_str().unwrap(),
-            "mcp",
-            "serve",
-            "--project",
-            temp.path().to_str().unwrap(),
-            "--write-policy",
-            "deny",
-        ])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-
+fn initialize(child: &mut std::process::Child) {
     let initialized = request(
-        &mut child,
+        child,
         serde_json::json!({
             "jsonrpc": "2.0",
             "id": 1,
@@ -78,7 +58,31 @@ fn stdio_server_negotiates_and_lists_tools_without_database_io() {
     )
     .unwrap();
     child.stdin.as_mut().unwrap().flush().unwrap();
+}
 
+#[test]
+fn stdio_server_negotiates_and_lists_tools_without_database_io() {
+    let temp = TempDir::new().unwrap();
+    std::fs::create_dir(temp.path().join(".git")).unwrap();
+    let profiles = empty_profile_file(&temp);
+    let mut child = Command::new(env!("CARGO_BIN_EXE_lazydb"))
+        .args([
+            "--config",
+            profiles.to_str().unwrap(),
+            "mcp",
+            "serve",
+            "--project",
+            temp.path().to_str().unwrap(),
+            "--write-policy",
+            "deny",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    initialize(&mut child);
     let listed = request(
         &mut child,
         serde_json::json!({
@@ -279,4 +283,174 @@ fn unsupported_profile_version_is_reported_before_mcp_handshake() {
         stderr.contains("profile file version 1 is not supported"),
         "stderr: {stderr}"
     );
+}
+
+#[tokio::test]
+async fn sqlite_description_matches_cli_and_honors_catalog_scope() {
+    use lazydb::{
+        db::DatabaseConnection,
+        persistence::profiles::ProfileStore,
+        profile::{CatalogScope, ProfileAccess, import_connection_url},
+    };
+
+    let temp = TempDir::new().unwrap();
+    let root = temp.path();
+    std::fs::create_dir(root.join(".git")).unwrap();
+    let config = root.join("profiles.toml");
+    let profile = |name: &str| {
+        let db = root.join(format!("{name}.db"));
+        import_connection_url(&format!("sqlite://{}", db.display()), Some(name))
+            .unwrap()
+            .profile
+    };
+    let first = profile("first");
+    let second = profile("second");
+    let db = DatabaseConnection::connect(&second, None).await.unwrap();
+    db.execute(
+        "CREATE TABLE teams(id INTEGER PRIMARY KEY);
+         CREATE TABLE users(id INTEGER PRIMARY KEY, email TEXT NOT NULL UNIQUE, team_id INTEGER REFERENCES teams(id));
+         CREATE INDEX by_team ON users(team_id);
+         CREATE VIEW users_archive AS SELECT id FROM users;",
+    ).await.unwrap();
+    db.close().await;
+    let mut hidden = profile("hidden");
+    hidden.access = ProfileAccess::Projects {
+        roots: vec![root.join("other")],
+    };
+    let mut limited = second.clone();
+    limited.name = "limited".into();
+    limited.id = uuid::Uuid::new_v4();
+    limited.catalog_scope = CatalogScope::for_profile(
+        limited.kind,
+        limited.database.as_ref().unwrap(),
+        Some("outside"),
+    );
+    let id = second.id.to_string();
+    ProfileStore::new(config.clone())
+        .save(vec![first, second, limited, hidden])
+        .unwrap();
+
+    let command = || {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_lazydb"));
+        cmd.current_dir(root)
+            .env("LAZYDB_CONFIG_HOME", root)
+            .arg("--config")
+            .arg(&config);
+        cmd
+    };
+    let describe = |name: &str, selector: &str| {
+        command()
+            .args(["agent", "describe", name, "--connection", selector, "--ddl"])
+            .output()
+            .unwrap()
+    };
+    for (name, selector) in [
+        ("user", "second"),
+        ("main.users", "limited"),
+        ("other.users", "second"),
+        ("users", "hidden"),
+    ] {
+        let failure = describe(name, selector);
+        assert!(!failure.status.success(), "{name} on {selector}");
+        assert!(failure.stdout.is_empty());
+    }
+    let output = describe("main.users", &id);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let description: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(description["target"]["connection"]["id"], id);
+    assert_eq!(description["target"]["schema"], "main");
+    assert_eq!(description["object"]["kind"], "table");
+    assert_eq!(description["columns"][1]["native_type"], "TEXT");
+    assert_eq!(description["columns"][1]["nullable"], false);
+    assert!(description["object"].get("comment").is_none());
+    assert!(description["columns"][1].get("comment").is_none());
+    assert_eq!(
+        description["columns"][1].get("default_expression"),
+        Some(&Value::Null)
+    );
+    assert_eq!(description["truncated"], false);
+    assert!(
+        description["ddl"]
+            .as_str()
+            .unwrap()
+            .contains("CREATE TABLE users")
+    );
+    assert!(
+        description["indexes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|i| i["name"] == "by_team" && i["columns"] == json!(["team_id"]))
+    );
+    let keys = description["constraints"].as_array().unwrap();
+    assert!(
+        keys.iter()
+            .any(|k| k["kind"] == "primary_key" && k["columns"] == json!(["id"]))
+    );
+    assert!(
+        keys.iter()
+            .any(|k| k["kind"] == "unique_constraint" && k["columns"] == json!(["email"]))
+    );
+    assert!(keys.iter().any(|k| k["kind"] == "foreign_key"
+        && k["referenced_relation"]["object"] == "teams"
+        && k["referenced_columns"] == json!(["id"])));
+
+    let mut child = command()
+        .args(["mcp", "serve"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    initialize(&mut child);
+    {
+        let mut call = tool_caller(&mut child);
+        assert_eq!(
+            call(
+                "describe_object",
+                json!({"connection":"second", "name":"users","include_ddl":true})
+            )
+            .unwrap(),
+            description
+        );
+        let view = call(
+            "describe_object",
+            json!({"connection":"second","name":"users_archive"}),
+        )
+        .unwrap();
+        assert_eq!(view["object"]["kind"], "view");
+        assert!(view.get("ddl").is_none());
+        for invalid in ["user", r#"main."users" extra"#, r#""users"; SELECT 1"#] {
+            assert!(
+                call(
+                    "describe_object",
+                    json!({"connection":"second","name":invalid})
+                )
+                .is_none()
+            );
+        }
+    }
+    drop(child.stdin.take());
+    assert!(child.wait().unwrap().success());
+}
+
+fn tool_caller(child: &mut std::process::Child) -> impl FnMut(&str, Value) -> Option<Value> + '_ {
+    let mut sequence = 1;
+    move |name: &str, arguments: Value| {
+        sequence += 1;
+        let response = request(
+            child,
+            json!({"jsonrpc":"2.0", "id":sequence, "method":"tools/call",
+            "params":{"name":name,"arguments":arguments}}),
+        );
+        let result = &response["result"];
+        if result["isError"] == true {
+            return None;
+        }
+        Some(serde_json::from_str::<Value>(result["content"][0]["text"].as_str().unwrap()).unwrap())
+    }
 }

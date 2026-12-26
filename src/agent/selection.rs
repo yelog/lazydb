@@ -8,6 +8,8 @@ use super::context::{AgentProfileScope, VisibleAgentProfile};
 pub enum AgentErrorCode {
     ConnectionNotFound,
     ConnectionAmbiguous,
+    ObjectNotFound,
+    ObjectAmbiguous,
     NoVisibleConnections,
     PolicyDenied,
     CredentialFailure,
@@ -20,6 +22,8 @@ impl AgentErrorCode {
         match self {
             Self::ConnectionNotFound => "connection_not_found",
             Self::ConnectionAmbiguous => "connection_ambiguous",
+            Self::ObjectNotFound => "object_not_found",
+            Self::ObjectAmbiguous => "object_ambiguous",
             Self::NoVisibleConnections => "no_visible_connections",
             Self::PolicyDenied => "policy_denied",
             Self::CredentialFailure => "credential_failure",

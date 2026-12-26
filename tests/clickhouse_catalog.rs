@@ -88,6 +88,7 @@ async fn mock_catalog_pages_bind_database_scope_and_advance_keyset() {
                     "missing bounded column paging: {body}"
                 );
                 if body.contains("position > toUInt64('1')") {
+                    assert!(body.contains("position = toUInt64('1') AND name > 'id'"));
                     "name\ttype\tposition\tdefault_kind\tdefault_expression\tcomment\tdata_compressed_bytes\tdata_uncompressed_bytes\tmarks_bytes\nString\tString\tUInt64\tString\tString\tString\tUInt64\tUInt64\tUInt64\nname\tString\t2\t\t\t\t11\t20\t4\n"
                 } else {
                     "name\ttype\tposition\tdefault_kind\tdefault_expression\tcomment\tdata_compressed_bytes\tdata_uncompressed_bytes\tmarks_bytes\nString\tString\tUInt64\tString\tString\tString\tUInt64\tUInt64\tUInt64\nid\tUInt64\t1\t\t\tfixture comment\t10\t18\t3\nname\tString\t2\t\t\t\t11\t20\t4\n"

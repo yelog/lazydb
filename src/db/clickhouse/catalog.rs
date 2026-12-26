@@ -313,7 +313,7 @@ impl ClickHouseAdapter {
                         .map_err(|_| catalog_error("invalid column cursor position"))?
                         .to_string();
                     sql.push_str(
-                        " AND (position > toUInt64(?) OR (position = toUInt64(?) AND name >= ?))",
+                        " AND (position > toUInt64(?) OR (position = toUInt64(?) AND name > ?))",
                     );
                     owned_params.extend([position.clone(), position, tie.to_owned()]);
                     let len = owned_params.len();

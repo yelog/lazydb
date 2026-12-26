@@ -47,7 +47,29 @@ lazydb agent context --project .
 lazydb agent schema-search users --project . --connection orders-dev
 lazydb agent query --project . --connection orders-dev --sql 'SELECT * FROM users LIMIT 20'
 lazydb agent describe users --project . --connection orders-dev
+lazydb agent describe public.users --project . --connection orders-dev --ddl
 ```
+
+Use `schema-search` to find candidates, then `agent describe` or MCP
+`describe_object` to inspect one table, view, or materialized view. Use the
+exact catalog spelling of `name`, `schema.name`, or `database.schema.name`.
+For drivers where the database is the schema, use `database.name`. Double
+quote individual names containing dots, as in `public."order.items"`. The
+profile's catalog scope applies. Ambiguous names return up to five qualified
+candidates. If the catalog search reaches its limit and cannot establish a
+unique match, narrow the profile's catalog scope and retry.
+
+Both interfaces return `target`, `object`, `columns`, `constraints`, `indexes`
+and `truncated`. Column types use the driver's native spelling. LazyDB omits
+`comment` and `default_expression` where the adapter lacks that metadata.
+A JSON `null` means the adapter checked the field and found no value.
+When the driver reports primary key membership for a column,
+`primary_key_position` gives its one-based position in the key. Constraints
+and indexes reflect the metadata the driver provides. Pass `--ddl` or set
+`include_ddl` to `true` in MCP to also fetch the adapter's DDL. LazyDB reads
+additional metadata pages as needed. A true `truncated` means the response
+size limit prevented returning all metadata. If the DDL alone exceeds the
+budget, retry without DDL.
 
 SQL files must be below the explicitly supplied project path:
 

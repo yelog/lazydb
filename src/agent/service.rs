@@ -12,7 +12,7 @@ use crate::{
     },
     connections::DatabaseConnector,
     data_ops::{DataJobService, DataJobStore},
-    db::query::QueryBudget,
+    db::{DatabaseConnection, query::QueryBudget},
     persistence::{
         credentials::CredentialResolver, local_credentials::LocalCredentialStore, paths::AppPaths,
         profiles::ProfileStore, secrets::NativeSecretStore,
@@ -324,12 +324,10 @@ impl AgentService {
         super::mongodb::describe_collection(self, selector, database, collection).await
     }
 
-    pub async fn search_schema(
+    async fn catalog_connection(
         &self,
         selector: Option<&str>,
-        query: String,
-        limit: usize,
-    ) -> Result<super::catalog::SchemaSearchResult, AgentError> {
+    ) -> Result<(DatabaseConnection, &ConnectionProfile, AgentTarget), AgentError> {
         let selected = self.select(selector)?;
         let password = self
             .credential_resolver
@@ -351,9 +349,38 @@ impl AgentService {
             connection: project_connection(selected.profile, selected.scope),
             schema: selected.profile.default_schema.clone(),
         };
+        Ok((connection, selected.profile, target))
+    }
+
+    pub async fn search_schema(
+        &self,
+        selector: Option<&str>,
+        query: String,
+        limit: usize,
+    ) -> Result<super::catalog::SchemaSearchResult, AgentError> {
+        let (connection, profile, target) = self.catalog_connection(selector).await?;
         let result =
-            super::catalog::search_schema(&connection, selected.profile, target, query, limit)
-                .await;
+            super::catalog::search_schema(&connection, profile, target, query, limit).await;
+        connection.close().await;
+        result
+    }
+
+    pub async fn describe_object(
+        &self,
+        selector: Option<&str>,
+        name: &str,
+        include_ddl: bool,
+    ) -> Result<super::catalog::ObjectDescription, AgentError> {
+        let (connection, profile, target) = self.catalog_connection(selector).await?;
+        let result = super::catalog::describe_object(
+            &connection,
+            profile,
+            target,
+            name,
+            include_ddl,
+            self.max_result_bytes,
+        )
+        .await;
         connection.close().await;
         result
     }

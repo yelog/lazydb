@@ -75,8 +75,8 @@ fn clickhouse_fixture() -> (String, thread::JoinHandle<Vec<String>>) {
     let address = listener.local_addr().unwrap();
     let server = thread::spawn(move || {
         let mut requests = Vec::new();
-        // Probe, bounded user query, then schema search.
-        for _ in 0..4 {
+        // Query and search each probe. Describe probes and reads search, DDL and columns.
+        for _ in 0..9 {
             let (mut stream, _) = listener.accept().unwrap();
             let mut request = Vec::new();
             let mut chunk = [0_u8; 2048];
@@ -120,6 +120,24 @@ fn clickhouse_fixture() -> (String, thread::JoinHandle<Vec<String>>) {
                     &mut stream,
                     "200 OK",
                     "database\tname\tnative_kind\tcomment\nString\tString\tString\tString\nanalytics\tevents\tMergeTree\timportant\n",
+                );
+            } else if sql.contains("SELECT engine, comment FROM system.tables") {
+                respond(
+                    &mut stream,
+                    "200 OK",
+                    "engine\tcomment\nString\tString\nMergeTree\timportant\n",
+                );
+            } else if sql.contains("SHOW CREATE TABLE") {
+                respond(
+                    &mut stream,
+                    "200 OK",
+                    "statement\nString\nCREATE TABLE analytics.events (id UInt64) ENGINE = MergeTree ORDER BY id\n",
+                );
+            } else if sql.contains("FROM system.columns") {
+                respond(
+                    &mut stream,
+                    "200 OK",
+                    "name\ttype\tposition\tdefault_kind\tdefault_expression\tcomment\tdata_compressed_bytes\tdata_uncompressed_bytes\tmarks_bytes\nString\tString\tUInt64\tString\tString\tString\tUInt64\tUInt64\tUInt64\nid\tUInt64\t1\t\t\t\t10\t18\t3\n",
                 );
             } else {
                 respond(&mut stream, "200 OK", "n\nUInt64\n1\n2\n");
@@ -187,6 +205,17 @@ async fn clickhouse_agent_selects_visible_profile_queries_with_budget_and_search
     assert_eq!(search.hits[0].name, "events");
     assert_eq!(search.hits[0].qualified_path, "analytics.events");
     assert!(!search.truncated);
+
+    let description = agent
+        .describe_object(None, "analytics.events", true)
+        .await
+        .unwrap();
+    assert!(description.ddl.unwrap().contains("CREATE TABLE"));
+    assert_eq!(description.object["qualified_path"], "analytics.events");
+    assert_eq!(description.columns.len(), 1);
+    assert_eq!(description.columns[0]["name"], "id");
+    assert_eq!(description.columns[0]["native_type"], "UInt64");
+    assert!(!description.truncated);
 
     let requests = server.join().unwrap();
     assert!(requests[0].contains("currentDatabase()"));

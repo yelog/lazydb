@@ -121,7 +121,11 @@ pub struct SchemaSearchInput {
 #[derive(Debug, Serialize, Deserialize, JsonSchema)]
 pub struct DescribeInput {
     pub connection: Option<String>,
+    /// Exact table or view name, optionally qualified by schema and database.
     pub name: String,
+    /// Include the adapter's DDL in the response.
+    #[serde(default)]
+    pub include_ddl: bool,
 }
 
 #[derive(Debug, Serialize, Deserialize, JsonSchema)]
@@ -577,13 +581,13 @@ impl AgentMcpServer {
         serde_json::to_string(&result).map_err(|e| e.to_string())
     }
 
-    /// Describe one catalog object using the progressive schema interface.
+    /// Inspect one exact table or view, including columns, constraints and indexes.
     #[tool(name = "describe_object", annotations(read_only_hint = true))]
     async fn describe_object(&self, input: Parameters<DescribeInput>) -> Result<String, String> {
         let input = input.0;
         let result = self
             .service
-            .search_schema(input.connection.as_deref(), input.name, 1)
+            .describe_object(input.connection.as_deref(), &input.name, input.include_ddl)
             .await
             .map_err(|error| error.message)?;
         serde_json::to_string(&result).map_err(|error| error.to_string())

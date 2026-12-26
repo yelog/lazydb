@@ -345,6 +345,15 @@ pub enum AgentCommand {
         #[arg(long, default_value_t = 100)]
         limit: usize,
     },
+    /// Inspect one exact table or view, optionally qualified by schema and database.
+    Describe {
+        name: String,
+        #[command(flatten)]
+        target: AgentTargetArgs,
+        /// Include the adapter's DDL alongside the structured metadata.
+        #[arg(long)]
+        ddl: bool,
+    },
     /// Execute one supported, read-only native MongoDB command as Extended JSON.
     MongoQuery {
         #[command(flatten)]
