@@ -171,8 +171,9 @@ pub async fn run_tui(cli: Cli) -> Result<RunOutcome> {
         cli.motion,
         cli.confirm_execution,
     );
-    let workspace_store = WorkspaceStore::new(paths.workspace_file(), paths.workspace_sql_dir());
-    let (workspace, mongo_workspace) = workspace_store
+    let mut workspace_store =
+        WorkspaceStore::new(paths.workspace_file(), paths.workspace_sql_dir());
+    let workspace = workspace_store
         .load_session()
         .context("failed to load workspace")?;
     let mut app = App::with_startup_project(
@@ -205,11 +206,14 @@ pub async fn run_tui(cli: Cli) -> Result<RunOutcome> {
             ),
         );
     }
-    if let Some(workspace) = workspace {
-        app.restore_workspace(workspace, startup.selected);
+    if let Some(sql) = workspace.sql {
+        app.restore_workspace(sql, startup.selected);
     }
-    if let Some(mongo_workspace) = mongo_workspace {
-        app.restore_mongo_workspace(mongo_workspace);
+    if let Some(mongo) = workspace.mongo {
+        app.restore_mongo_workspace(mongo);
+    }
+    if let Some(warning) = workspace.warning {
+        app.notify_warning("Workspace recovery", warning);
     }
     app.set_dashboard_refresh_interval_millis(settings.dashboard_refresh_interval_millis());
     app.set_help_panel_view(settings.ui.help_panel);

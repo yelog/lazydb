@@ -49,11 +49,6 @@ impl WorkspaceSession {
         let mongo_store = store.mongodb_store();
         let _mongo_lock = mongo_store.lock()?;
         let disk_mongo = mongo_store.load()?.unwrap_or_default();
-        let directory = store
-            .manifest
-            .parent()
-            .unwrap_or(Path::new("."))
-            .join("conflicts");
         let mut backups = Vec::new();
         let merged = if disk == self.sql {
             Cow::Borrowed(&local)
@@ -74,14 +69,20 @@ impl WorkspaceSession {
         // Preserve the existing version before changing either body or manifest.
         // Content-addressed names make a retry after partial success idempotent.
         for backup in backups {
-            let path = backup.persist(&directory)?;
+            let path = backup.persist(store)?;
             if !self.notices.contains(&path) {
                 self.notices.push(path);
             }
         }
         store.save(&merged)?;
-        // A coalesced revision may have superseded the original delete action.
-        let kept = merged.sql.iter().map(|(id, _)| *id).collect::<HashSet<_>>();
+        // Only clean up local deletions. Another window may have excluded
+        // an unreadable draft during recovery and left its file in place.
+        let kept = merged
+            .sql
+            .iter()
+            .chain(&local.sql)
+            .map(|(id, _)| *id)
+            .collect::<HashSet<_>>();
         for (id, _) in &self.sql.sql {
             if !kept.contains(id) {
                 store.delete_sql_file(*id)?;
@@ -99,20 +100,36 @@ impl WorkspaceSession {
 }
 
 struct Backup {
-    id: Uuid,
+    stem: String,
     extension: &'static str,
     text: String,
 }
 
+impl WorkspaceStore {
+    pub(super) fn backup_manifest(&self, text: String) -> Result<PathBuf, WorkspaceError> {
+        Backup {
+            stem: "workspace".into(),
+            extension: "toml",
+            text,
+        }
+        .persist(self)
+    }
+}
+
 impl Backup {
-    fn persist(&self, directory: &Path) -> Result<PathBuf, WorkspaceError> {
-        fs::create_dir_all(directory)?;
+    fn persist(&self, store: &WorkspaceStore) -> Result<PathBuf, WorkspaceError> {
+        let directory = store
+            .manifest
+            .parent()
+            .unwrap_or(Path::new("."))
+            .join("conflicts");
+        fs::create_dir_all(&directory)?;
         let digest = Sha256::digest(self.text.as_bytes());
-        let path = directory.join(format!("{}-{digest:x}.{}", self.id, self.extension));
+        let path = directory.join(format!("{}-{digest:x}.{}", self.stem, self.extension));
         if fs::read(&path).ok().as_deref() == Some(self.text.as_bytes()) {
             return Ok(path);
         }
-        let mut temp = tempfile::NamedTempFile::new_in(directory)?;
+        let mut temp = tempfile::NamedTempFile::new_in(&directory)?;
         temp.write_all(self.text.as_bytes())?;
         temp.as_file().sync_all()?;
         temp.persist_noclobber(&path).map_err(|error| error.error)?;
@@ -206,7 +223,7 @@ fn merge_drafts<T: Clone + PartialEq>(
                 && local_text != Some(&external.text)
             {
                 backups.push(Backup {
-                    id,
+                    stem: id.to_string(),
                     extension,
                     text: external.text.clone(),
                 });
@@ -441,6 +458,246 @@ mod tests {
             }],
             commands: vec![(id, text.into())],
         }
+    }
+
+    #[test]
+    fn startup_skips_damaged_sql_preserves_manifest_and_can_save_again() {
+        let temp = TempDir::new().unwrap();
+        let mut store = store(temp.path());
+        let healthy = Uuid::new_v4();
+        let missing = Uuid::new_v4();
+        let invalid = Uuid::new_v4();
+        let mut snapshot = sql_doc(healthy, "SELECT 1");
+        let lost = sql_doc(missing, "missing");
+        snapshot.consoles.extend(lost.consoles);
+        snapshot.tabs.extend(lost.tabs);
+        snapshot.sql.extend(lost.sql);
+        snapshot.active_console = missing;
+        let damaged = sql_doc(invalid, "invalid");
+        let profile = Uuid::new_v4();
+        snapshot.profiles.push(PersistedProfileWorkspace {
+            profile_id: profile,
+            active_tab: Some(invalid),
+            consoles: damaged.consoles,
+            tabs: damaged.tabs,
+        });
+        snapshot.sql.extend(damaged.sql);
+        store.save(&snapshot).unwrap();
+        let mut original = fs::read_to_string(&store.manifest).unwrap();
+        original.push_str("# keep the original bytes\n");
+        fs::write(&store.manifest, &original).unwrap();
+        let missing_file = store.sql_dir.join(format!("{missing}.sql"));
+        let invalid_file = store.sql_dir.join(format!("{invalid}.sql"));
+        fs::remove_file(&missing_file).unwrap();
+        fs::write(&invalid_file, [255]).unwrap();
+
+        let old_window = store.clone();
+        let loaded = store.load_session().unwrap();
+        let warning = loaded.warning.unwrap();
+        assert!(warning.contains(&missing.to_string()));
+        assert!(warning.contains(&invalid.to_string()));
+        let recovery = store.active_manifest().to_path_buf();
+        assert!(warning.contains(recovery.to_str().unwrap()));
+        assert_eq!(fs::read_to_string(&store.manifest).unwrap(), original);
+        let recovered = loaded.sql.unwrap();
+        assert_eq!(recovered.active_console, healthy);
+        assert_eq!(recovered.profiles[0].active_tab, None);
+        assert!(recovered.profiles[0].tabs.is_empty());
+        assert!(recovered.profiles[0].consoles.is_empty());
+        assert_eq!(recovered.sql, [(healthy, "SELECT 1".into())]);
+        assert_eq!(store.load().unwrap().unwrap(), recovered);
+
+        // An older window may still have the invalidated draft in memory.
+        let mut stale = WorkspaceSession::new(snapshot.clone(), Default::default());
+        assert!(
+            stale
+                .save(&old_window, snapshot, Default::default())
+                .is_err()
+        );
+        assert_eq!(fs::read(&invalid_file).unwrap(), [255]);
+
+        let mut app = crate::app::App::new(Vec::new());
+        app.restore_workspace(recovered, None);
+        assert_eq!(app.editor_text(healthy).unwrap(), "SELECT 1");
+        let mut session = WorkspaceSession::new(app.workspace_snapshot(), Default::default());
+        app.update(crate::action::Action::ReplaceEditor("SELECT 2".into()));
+        app.update(crate::action::Action::NewUnboundConsoleNamed(
+            "extra".into(),
+        ));
+        app.update(crate::action::Action::ReplaceEditor("SELECT 3".into()));
+        let extra = app.active_console().id;
+        session
+            .save(&store, app.workspace_snapshot(), Default::default())
+            .unwrap();
+        let mut restart = old_window.clone();
+        let next = restart.load_session().unwrap();
+        assert!(next.warning.unwrap().contains(recovery.to_str().unwrap()));
+        let baseline = next.sql.unwrap();
+        let sql = &baseline.sql;
+        assert!(sql.contains(&(healthy, "SELECT 2".into())));
+        assert!(sql.contains(&(extra, "SELECT 3".into())));
+        assert_eq!(fs::read_to_string(&store.manifest).unwrap(), original);
+        assert!(!missing_file.exists());
+        assert_eq!(fs::read(&invalid_file).unwrap(), [255]);
+
+        // Removing a console in recovery must not break the original. A
+        // second window retaining that console must not resurrect it either.
+        let mut other = WorkspaceSession::new(baseline.clone(), Default::default());
+        let remaining = sql_doc(extra, "SELECT 3");
+        other.save(&restart, remaining, Default::default()).unwrap();
+        session
+            .save(&store, app.workspace_snapshot(), Default::default())
+            .unwrap();
+        assert_eq!(
+            store.load().unwrap().unwrap().sql,
+            [(extra, "SELECT 3".into())]
+        );
+        store.delete_sql_file(healthy).unwrap();
+        assert_eq!(fs::read_to_string(&store.manifest).unwrap(), original);
+
+        // Partial repair restores the excluded profile draft, but not the
+        // healthy draft explicitly deleted in the recovery workspace.
+        fs::write(invalid_file, "fixed").unwrap();
+        let mut partial = old_window.clone();
+        let loaded = partial.load_session().unwrap();
+        let warning = loaded.warning.unwrap();
+        assert!(warning.contains(&missing.to_string()));
+        assert!(!warning.contains(&invalid.to_string()));
+        let snapshot = loaded.sql.unwrap();
+        assert_eq!(snapshot.profiles[0].profile_id, profile);
+        assert_eq!(
+            snapshot.profiles[0].tabs,
+            [PersistedTab::Console {
+                console_id: invalid
+            }]
+        );
+        assert_eq!(
+            snapshot.sql,
+            [(invalid, "fixed".into()), (extra, "SELECT 3".into())]
+        );
+        assert_eq!(partial.load().unwrap(), Some(snapshot));
+        assert_eq!(fs::read_to_string(&store.manifest).unwrap(), original);
+
+        // Restoring all original files makes the primary usable again.
+        fs::write(missing_file, "restored").unwrap();
+        let previous = fs::read(&recovery).unwrap();
+        let mut repaired = old_window;
+        let loaded = repaired.load_session().unwrap();
+        assert!(repaired.recovery.is_none());
+        assert!(loaded.warning.unwrap().contains(recovery.to_str().unwrap()));
+        let sql = loaded.sql.unwrap().sql;
+        assert!(sql.contains(&(missing, "restored".into())));
+        assert!(sql.contains(&(invalid, "fixed".into())));
+        assert!(sql.contains(&(healthy, "SELECT 2".into())));
+        assert_eq!(fs::read(recovery).unwrap(), previous);
+        assert_eq!(
+            fs::read_to_string(store.sql_dir.join(format!("{extra}.sql"))).unwrap(),
+            "SELECT 3"
+        );
+    }
+
+    #[test]
+    fn recovery_retries_new_drafts_after_damage_without_losing_other_edits() {
+        let temp = TempDir::new().unwrap();
+        let mut first = store(temp.path());
+        let lost = Uuid::new_v4();
+        first.save(&sql_doc(lost, "lost")).unwrap();
+        first.delete_sql_file(lost).unwrap();
+        let original = fs::read(&first.manifest).unwrap();
+        first.load_session().unwrap();
+        let extra = Uuid::new_v4();
+        let mut draft = sql_doc(extra, "new draft");
+        draft.consoles[0].name = "created during recovery".into();
+        first.save(&draft).unwrap();
+        let mut stale = WorkspaceSession::new(draft.clone(), Default::default());
+        let path = first.sql_dir.join(format!("{extra}.sql"));
+        fs::write(&path, [255]).unwrap();
+
+        let mut second = store(temp.path());
+        let loaded = second.load_session().unwrap();
+        assert!(loaded.warning.unwrap().contains(&extra.to_string()));
+        let baseline = loaded.sql.unwrap();
+        assert!(baseline.sql.is_empty());
+        // A stale window must not silently drop a newly unreadable draft.
+        assert!(
+            stale
+                .save(&first, draft.clone(), Default::default())
+                .is_err()
+        );
+        let other = Uuid::new_v4();
+        let mut session = WorkspaceSession::new(baseline, Default::default());
+        session
+            .save(&second, sql_doc(other, "other edit"), Default::default())
+            .unwrap();
+        assert_eq!(fs::read(&path).unwrap(), [255]);
+
+        fs::write(path, "repaired").unwrap();
+        let mut restart = store(temp.path());
+        let loaded = restart.load_session().unwrap();
+        assert!(!loaded.warning.unwrap().contains(&extra.to_string()));
+        let recovered = loaded.sql.unwrap();
+        assert_eq!(recovered.consoles[1], draft.consoles[0]);
+        assert_eq!(recovered.tabs[1], draft.tabs[0]);
+        assert_eq!(
+            recovered.sql,
+            [(other, "other edit".into()), (extra, "repaired".into())]
+        );
+        assert_eq!(restart.load().unwrap(), Some(recovered));
+        assert_eq!(fs::read(&first.manifest).unwrap(), original);
+    }
+
+    #[test]
+    fn moving_the_active_recovery_manifest_does_not_turn_the_next_save_into_a_deletion() {
+        let temp = TempDir::new().unwrap();
+        let mut st = store(temp.path());
+        let lost = Uuid::new_v4();
+        st.save(&sql_doc(lost, "missing")).unwrap();
+        st.delete_sql_file(lost).unwrap();
+        let original = fs::read(&st.manifest).unwrap();
+        let loaded = st.load_session().unwrap().sql.unwrap();
+        let mut session = WorkspaceSession::new(loaded.clone(), Default::default());
+        let moved = temp.path().join("moved.toml");
+        fs::rename(st.active_manifest(), &moved).unwrap();
+        assert!(
+            session
+                .save(&st, loaded.clone(), Default::default())
+                .is_err()
+        );
+        assert!(!st.active_manifest().exists());
+        assert_eq!(fs::read(&st.manifest).unwrap(), original);
+        fs::rename(moved, st.active_manifest()).unwrap();
+        session.save(&st, loaded, Default::default()).unwrap();
+    }
+
+    #[test]
+    fn changed_original_manifest_never_reuses_an_unrelated_recovery() {
+        let temp = TempDir::new().unwrap();
+        let mut st = store(temp.path());
+        let lost = Uuid::new_v4();
+        st.save(&sql_doc(lost, "missing")).unwrap();
+        st.delete_sql_file(lost).unwrap();
+        let empty = st.load_session().unwrap();
+        assert!(empty.sql.unwrap().consoles.is_empty());
+        let first = st.active_manifest().to_path_buf();
+        let extra = Uuid::new_v4();
+        st.save(&sql_doc(extra, "recovery-only")).unwrap();
+        let previous = fs::read(&first).unwrap();
+
+        let edited = format!("{}\n# changed\n", fs::read_to_string(&st.manifest).unwrap());
+        fs::write(&st.manifest, &edited).unwrap();
+        let mut second = store(temp.path());
+        assert!(
+            second
+                .load_session()
+                .unwrap()
+                .sql
+                .unwrap()
+                .consoles
+                .is_empty()
+        );
+        assert_ne!(second.active_manifest(), first);
+        assert_eq!(fs::read(first).unwrap(), previous);
+        assert_eq!(fs::read_to_string(&st.manifest).unwrap(), edited);
     }
 
     #[test]

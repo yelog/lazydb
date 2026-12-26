@@ -457,10 +457,18 @@ impl Runtime {
         self.clipboard = clipboard;
     }
 
-    pub fn set_workspace_store(&mut self, store: WorkspaceStore) {
+    pub fn set_workspace_store(&mut self, mut store: WorkspaceStore) {
         let session = match store.load_session() {
-            Ok((sql, mongo)) => {
-                WorkspaceSession::new(sql.unwrap_or_default(), mongo.unwrap_or_default())
+            Ok(workspace) => {
+                if let Some(warning) = workspace.warning {
+                    let _ = self
+                        .event_sender
+                        .send(Action::WorkspaceSaveWarning(warning));
+                }
+                WorkspaceSession::new(
+                    workspace.sql.unwrap_or_default(),
+                    workspace.mongo.unwrap_or_default(),
+                )
             }
             Err(error) => {
                 // With no trusted baseline we can admit additions and archive

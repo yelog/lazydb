@@ -169,10 +169,16 @@ suffix, while the persisted document name remains unchanged.
 
 The persistence boundary validates each Console UUID and SQL entry globally.
 Legacy v1/v2 workspaces retain their historical missing-SQL compatibility during
-migration; v3 and later workspaces report a missing SQL file instead of silently
-replacing document text with an empty string. Saving after multiple profiles are
-opened serializes each Console once, even while compatibility caches for older
-profile workspaces are still present in memory.
+migration. For v3 and later, startup validates all metadata and opens a
+recovery manifest keyed by the SHA-256 digest of the original manifest if
+any SQL file is missing or contains invalid UTF-8. The session shares the
+original lock and SQL directory. The recovery manifest stores unreadable
+drafts separately under `[[skipped]]` so startup can retry them without
+restoring intentional deletions. Ordinary saves reject unreadable active
+drafts and changes to the skipped list made by another window. Startup
+uses the original again once all its referenced drafts are readable.
+Saving after multiple profiles are opened serializes each Console once,
+even while compatibility caches for older profile workspaces are still in memory.
 
 Console creation and rename share trimmed, non-empty, control-character-free,
 case-insensitive name validation. UUID, not the display name, is the stable identity.
@@ -517,9 +523,9 @@ Workspace saves take a short process-shared file lock. The save coordinator
 merges the last local snapshot, current edits and disk contents by document
 identity before publishing files. Conflicting text is kept in the workspace's
 `conflicts` directory and its path is reported. MongoDB console close state
-and text use the same coordinated save. A failed quit-save offers retry, discard-and-quit, or cancel-quit; an
-automatic recovery bundle for partially unreadable workspace data remains a
-separate follow-up.
+and text use the same coordinated save. A failed quit-save offers retry,
+discard-and-quit, or cancel-quit. An invalid manifest or unreadable MongoDB
+workspace still requires manual recovery.
 
 ## Remaining Architectural Work
 

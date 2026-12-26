@@ -639,6 +639,41 @@ in `workspace.toml`. The current format is version `5`. SQL text lives in
 `mongodb/workspace.toml` and command text in `mongodb/<UUID>.mongodb.json`.
 Closing a console keeps its draft on disk.
 
+### Missing SQL drafts
+
+For workspace versions 3 and later, LazyDB opens the healthy drafts when a
+SQL file is missing or contains invalid UTF-8. The **Workspace recovery**
+warning lists the skipped files and the path to
+`workspace.recovery-<SHA256>.toml`. Press `F8` to review it. LazyDB leaves
+`workspace.toml` and the damaged files in place. Saves update the recovery
+manifest and the usual `sql/` files. Deleting a console during recovery keeps
+its SQL file if the original manifest still references it.
+
+The recovery manifest keeps the names, IDs and tab state of unreadable
+drafts under `[[skipped]]`, including drafts created during recovery.
+LazyDB checks them again on each launch. Repairing just one file brings that
+console back even if other drafts are still missing. Consoles you deleted
+stay out of the recovery workspace. A window opened before the damage or
+using an older list of skipped drafts will report a save error. Copy any
+unsaved edits out of those windows before closing them.
+
+The recovery filename uses the original manifest's SHA-256 digest. LazyDB
+reuses it while that exact manifest still references broken drafts. Close
+all windows and back up the workspace directory before choosing how to
+finish recovery.
+
+- **Restore the original workspace.** Put all missing or repaired UTF-8 files
+  back under their original names in `sql/`. The next launch uses the
+  original manifest. Queries created during recovery remain in `sql/`.
+  Find their names and IDs in the retained recovery manifest and copy their
+  text into new consoles if needed.
+- **Keep the recovered workspace.** Review the recovery manifest, rename
+  `workspace.toml` to an unused backup name, then copy the recovery manifest
+  to `workspace.toml`. Missing drafts stay excluded. Check execution history
+  (`F7`) or your own backups for missing SQL text.
+
+### Concurrent windows
+
 Multiple windows can share the same workspace. Each save briefly locks it and
 merges changes by console UUID. Edits to separate drafts survive in either save
 order. When two windows edit the same draft, the later save keeps its text in
