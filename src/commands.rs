@@ -6,6 +6,9 @@ use crate::{db::catalog::CatalogId, model::execution_target::ExecutionTarget};
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum CommandId {
+    CopyAs,
+    ExportResults,
+    ExportProgress,
     BackupDatabase,
     RestoreDatabase,
     CopyDatabase,
@@ -51,6 +54,11 @@ pub struct CommandContext {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum UserIntent {
+    Export {
+        file: bool,
+        tab_id: Uuid,
+    },
+    ExportProgress,
     DataOperation {
         operation: crate::data_ops::DataOperation,
         context: CommandContext,
@@ -111,6 +119,24 @@ pub struct CommandSpec {
 }
 
 pub const COMMANDS: &[CommandSpec] = &[
+    CommandSpec {
+        id: CommandId::CopyAs,
+        title: "Copy As",
+        aliases: &["copy rows", "clipboard", "tsv", "markdown", "复制为"],
+        category: "Results",
+    },
+    CommandSpec {
+        id: CommandId::ExportResults,
+        title: "Export Results",
+        aliases: &["csv", "jsonl", "export file", "导出结果"],
+        category: "Results",
+    },
+    CommandSpec {
+        id: CommandId::ExportProgress,
+        title: "Export Progress",
+        aliases: &["cancel export", "导出进度"],
+        category: "Results",
+    },
     CommandSpec {
         id: CommandId::BackupDatabase,
         title: "Backup Database",
@@ -327,6 +353,11 @@ pub fn intent_for_command(id: CommandId, context: &CommandContext) -> Option<Use
                 context: context.clone(),
             }
         }
+        CommandId::CopyAs | CommandId::ExportResults => UserIntent::Export {
+            file: id == CommandId::ExportResults,
+            tab_id: context.tab_id?,
+        },
+        CommandId::ExportProgress => UserIntent::ExportProgress,
         CommandId::DataTasks => UserIntent::DataTasks,
         CommandId::OpenDashboard => UserIntent::OpenDashboard,
         CommandId::RunStatement => UserIntent::RunStatement {
@@ -377,7 +408,9 @@ pub fn intent_for_command(id: CommandId, context: &CommandContext) -> Option<Use
 
 pub fn availability(id: CommandId, context: &CommandContext) -> CommandAvailability {
     match id {
-        CommandId::RunStatement
+        CommandId::CopyAs
+        | CommandId::ExportResults
+        | CommandId::RunStatement
         | CommandId::RunBuffer
         | CommandId::FormatSql
         | CommandId::TransactionControl

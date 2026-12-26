@@ -156,7 +156,10 @@ fn shortcut_context_with_overlay(app: &App, include_help: bool) -> ShortcutConte
             // Validate against the pane beneath Help.
         } else {
             return match overlay {
-                Overlay::DataOperation | Overlay::DataTasks => ShortcutContext::Message,
+                Overlay::ResultExport(_)
+                | Overlay::ExportProgress
+                | Overlay::DataOperation
+                | Overlay::DataTasks => ShortcutContext::Message,
                 Overlay::Help(_) => ShortcutContext::Help,
                 Overlay::RecordView(view) => match view.mode {
                     crate::config::RecordViewMode::Fields => ShortcutContext::RecordView,
@@ -2169,13 +2172,13 @@ static SHORTCUT_CATALOG: &[Shortcut] = &[
     ),
     row!(
         ResultsCopyRow,
-        [SqlResultsData, RelationDataBrowse],
+        [SqlResultsData, RelationDataBrowse, RelationDataVisual],
         "Y",
         "copy selected row as TSV"
     ),
     row!(
         ResultsCopyRowWithHeaders,
-        [SqlResultsData, RelationDataBrowse],
+        [SqlResultsData, RelationDataBrowse, RelationDataVisual],
         "Space Y",
         "copy row with headers",
         Leader,
@@ -2272,10 +2275,9 @@ static SHORTCUT_CATALOG: &[Shortcut] = &[
     ),
     row!(
         RelationVisualLine,
-        [RelationDataBrowse],
+        [SqlResultsData, RelationDataBrowse],
         "V",
-        "select rows",
-        RelationEditAvailable,
+        "select rows · F2 Copy As / Export Results",
         display
     ),
     row!(

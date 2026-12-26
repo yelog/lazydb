@@ -32,6 +32,8 @@ pub enum TabKind {
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct DataGridState {
+    /// Only for grids without a table's VisualLine editing mode.
+    pub selection_anchor: Option<usize>,
     pub selected_row: usize,
     pub selected_column: usize,
     pub column_offset: usize,
@@ -270,6 +272,9 @@ pub struct ConsoleTab {
     pub outcome: Option<QueryOutcome>,
     /// Index into the last completed batch, independent of any running preview.
     pub(crate) result_index: usize,
+    /// Source of the retained base outcome. last_execution can already be a newer, failed attempt.
+    pub(crate) completed_source: Option<Box<ExecutionDraft>>,
+    pub(crate) result_revision: u64,
     /// Only visited, inactive sets need saved navigation state. Rows stay in outcome.
     result_grids: std::collections::BTreeMap<usize, DataGridState>,
     pub result_edit: Option<Box<QueryResultEditSession>>,
@@ -430,6 +435,8 @@ impl ConsoleTab {
             query_status: QueryStatus::Idle,
             outcome: None,
             result_index: 0,
+            completed_source: None,
+            result_revision: 0,
             result_grids: Default::default(),
             result_edit: None,
             result_write: None,
@@ -462,6 +469,17 @@ fn default_pagination() -> ResultPagination {
 }
 
 impl DataGridState {
+    pub(crate) fn selected_rows(
+        &self,
+        edit: Option<&RelationEditSession>,
+    ) -> Option<(usize, usize)> {
+        edit.and_then(|s| s.visual_range(self.selected_row))
+            .or_else(|| {
+                let anchor = self.selection_anchor?;
+                Some((anchor.min(self.selected_row), anchor.max(self.selected_row)))
+            })
+    }
+
     pub fn can_scroll_rows(
         &self,
         direction: isize,
@@ -750,6 +768,7 @@ mod tests {
             column_offset: 7,
             row_offset: 8,
             viewport_rows: 5,
+            selection_anchor: None,
             column_widths: vec![Some(10), Some(11), Some(12), Some(13)],
         };
 
@@ -770,6 +789,7 @@ mod tests {
             column_offset: 1,
             row_offset: 3,
             viewport_rows: 5,
+            selection_anchor: None,
             column_widths: vec![Some(10), None, Some(20)],
         };
 
@@ -808,6 +828,7 @@ mod tests {
             column_offset: 2,
             row_offset: 3,
             viewport_rows: 5,
+            selection_anchor: None,
             column_widths: vec![Some(10)],
         };
 
@@ -828,6 +849,7 @@ mod tests {
             column_offset: 0,
             row_offset: 0,
             viewport_rows: 5,
+            selection_anchor: None,
             column_widths: vec![None],
         };
 
@@ -925,6 +947,7 @@ mod tests {
             selected_row: 6,
             row_offset: 0,
             viewport_rows: 5,
+            selection_anchor: None,
             column_widths: Vec::new(),
         };
 

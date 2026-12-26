@@ -213,6 +213,7 @@ impl App {
         if tab.has_result_changes() || tab.outcome.is_none() || tab.derived.take().is_none() {
             return;
         }
+        tab.grid.selection_anchor = None;
         let id = tab.id;
         self.reset_result_edit(id);
     }
@@ -484,6 +485,7 @@ impl App {
             if unknown {
                 tab.result_edit = None;
                 tab.outcome = None;
+                tab.grid.selection_anchor = None;
                 tab.derived = None;
                 tab.query_status = QueryStatus::OutcomeUnknown;
                 tab.query.capability = unavailable_sql_filter_after_unsuccessful_execution();
@@ -504,6 +506,7 @@ impl App {
         tab.result_edit = None;
         tab.outcome = None;
         if let Some(prompt) = deferred {
+            tab.grid.selection_anchor = None;
             tab.derived = None;
             self.notify_success("Result set", "Changes committed");
             return self.continue_deferred(prompt.intent);

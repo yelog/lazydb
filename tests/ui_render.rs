@@ -6186,10 +6186,26 @@ fn sql_result_edit_uses_the_cell_modal_and_only_exposes_update_shortcuts() {
         keys.map(key(KeyCode::Backspace), &app),
         Some(Action::RelationClearCell)
     );
-    for ch in ['a', 'd', 'd', 'V', 'p'] {
+    let select = keys.map(key(KeyCode::Char('V')), &app).unwrap();
+    assert_eq!(select, Action::RelationVisualLine);
+    assert!(app.update(select).is_empty());
+    let selection = render(&app, 140, 34);
+    assert!(
+        selection.contains("1 selected") && selection.contains("> 1│"),
+        "{selection}"
+    );
+    // A result selection grants clipboard access without enabling row writes.
+    for ch in ['a', 'd', 'd', 'p'] {
         assert_eq!(keys.map(key(KeyCode::Char(ch)), &app), None);
     }
     assert!(map_paste("not a new row".into(), &app).is_empty());
+    let copy = keys.map(key(KeyCode::Char('Y')), &app).unwrap();
+    assert!(
+        matches!(&app.update(copy)[..], [lazydb::action::Command::WriteClipboard(p)] if p.text == "42\tAda")
+    );
+    let cancel = keys.map(key(KeyCode::Esc), &app).unwrap();
+    app.update(cancel);
+    assert!(app.active_console().grid.selection_anchor.is_none());
     let edit = keys.map(key(KeyCode::Char('e')), &app).unwrap();
     assert_eq!(edit, Action::RelationEditCell);
     assert!(app.update(edit).is_empty());

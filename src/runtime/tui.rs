@@ -257,6 +257,7 @@ pub async fn run_tui(cli: Cli) -> Result<RunOutcome> {
     runtime.set_settings_store(crate::persistence::settings::SettingsStore::new(
         paths.settings_file(),
     ));
+    app.export_clipboard = settings.terminal.clipboard;
     runtime.set_clipboard_config(settings.terminal.clipboard);
     let terminal = TerminalSession::enter(settings.terminal.mouse != MouseMode::Off)
         .context("failed to initialize terminal")?;

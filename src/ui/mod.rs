@@ -33,6 +33,7 @@ pub mod redis_object_editor;
 pub mod redis_table_editor;
 pub mod redis_value;
 pub mod relation;
+mod result_export;
 pub(crate) mod scrollbar;
 mod shortcut_hints;
 pub(crate) mod sql_history_modal;
@@ -1563,6 +1564,8 @@ fn render_with_state_at(
                 | Overlay::WorkspaceRecovery(_)
                 | Overlay::SaveFavorite(_)
                 | Overlay::WorkspaceSaveFailed { .. }
+                | Overlay::ResultExport(_)
+                | Overlay::ExportProgress
                 | Overlay::ExecutionConfirm { .. }
                 | Overlay::ManualCancelConfirm { .. }
                 | Overlay::TransactionExitConfirm { .. }
@@ -1887,7 +1890,10 @@ fn render_key_sequence_popup(
 
 fn overlay_key(overlay: &Overlay) -> animation::OverlayKey {
     match overlay {
-        Overlay::DataOperation | Overlay::DataTasks => animation::OverlayKey::TextDetail,
+        Overlay::ResultExport(_)
+        | Overlay::ExportProgress
+        | Overlay::DataOperation
+        | Overlay::DataTasks => animation::OverlayKey::TextDetail,
         Overlay::Help(_) => animation::OverlayKey::Help,
         Overlay::Update(_) => animation::OverlayKey::Update,
         Overlay::NotificationHistory(_) => animation::OverlayKey::NotificationHistory,
@@ -5063,6 +5069,8 @@ fn render_overlay(
     icons: icons::IconSet,
 ) {
     match overlay {
+        Overlay::ResultExport(form) => result_export::render(frame, area, form, theme),
+        Overlay::ExportProgress => result_export::progress(frame, area, app, theme),
         Overlay::DataOperation | Overlay::DataTasks => {
             data_ops::render(frame, area, app, state, theme)
         }

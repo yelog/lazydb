@@ -318,7 +318,7 @@ impl App {
         }
     }
 
-    pub(super) fn active_relation_is_mongodb(&self) -> bool {
+    pub(crate) fn active_relation_is_mongodb(&self) -> bool {
         match self.tabs.get(self.active_tab) {
             Some(WorkspaceTab::Relation(tab)) => self
                 .profiles
@@ -731,6 +731,8 @@ impl App {
                 tab.pagination = snapshot.pagination;
                 tab.short_page_offsets.record(tab.pagination);
                 tab.data_revision = tab.data_revision.wrapping_add(1);
+                tab.loaded_request = Some(Box::new(request.clone()));
+                tab.grid.selection_anchor = None;
                 tab.grid.selected_row = 0;
                 tab.grid.row_offset = 0;
                 tab.data = RelationLoad::Ready(crate::model::relation::OwnedSnapshot {

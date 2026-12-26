@@ -295,6 +295,23 @@ pub(crate) fn render(
     // foreground colors remain visible.
     let mut table_state = TableState::default();
     frame.render_stateful_widget(table, area, &mut table_state);
+    if let Some((start, end)) = grid.selected_rows(edit) {
+        let buffer = frame.buffer_mut();
+        for i in start.max(row_offset)
+            ..row_count
+                .min(end.saturating_add(1))
+                .min(row_offset.saturating_add(visible_rows))
+        {
+            let y = row_y.saturating_add((i - row_offset) as u16);
+            if y >= table_area.bottom() || table_area.width == 0 {
+                continue;
+            }
+            for x in table_area.x..data_start_x(table_area, number_width).min(content_right) {
+                buffer[(x, y)].set_style(theme.grid_active_cell());
+            }
+            buffer[(table_area.x, y)].set_symbol(">");
+        }
+    }
     if row_count > 0
         && grid.selected_row >= row_offset
         && grid.selected_row < row_offset.saturating_add(visible_rows)

@@ -38,7 +38,7 @@ impl From<Vec<CellValue>> for RowValues {
 }
 
 impl RowValues {
-    pub(super) fn from_preview(preview: &Arc<RelationPreview>, index: usize) -> Self {
+    pub(crate) fn from_preview(preview: &Arc<RelationPreview>, index: usize) -> Self {
         Self {
             base: Base::Preview(Arc::clone(preview), index),
             overrides: None,

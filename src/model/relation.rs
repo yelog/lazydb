@@ -228,6 +228,7 @@ pub struct RelationTab {
     pub short_page_offsets: super::pagination::ShortPageOffsets,
     /// Only an accepted DATA snapshot changes the grid width cache key.
     pub data_revision: u64,
+    pub(crate) loaded_request: Option<Box<RelationRequest>>,
     pub grid: DataGridState,
     pub query: RelationQueryState,
     pub edit: Option<RelationEditSession>,
@@ -410,6 +411,7 @@ impl RelationTab {
             pagination: ResultPagination::from_page(PageRequest::first(PageSize::default()), 0),
             short_page_offsets: Default::default(),
             data_revision: 0,
+            loaded_request: None,
             grid: DataGridState::default(),
             query: RelationQueryState {
                 capability: crate::model::data_query::DataQueryCapability::Relation,

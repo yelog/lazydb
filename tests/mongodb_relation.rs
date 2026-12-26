@@ -3472,6 +3472,26 @@ fn s8_a_failed_commit_keeps_the_page_and_the_marks() {
     );
 }
 
+#[test]
+fn a_second_shift_v_exits_document_selection_without_reanchoring_it() {
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    use lazydb::input::keymap::Keymap;
+
+    let (mut app, _) = mongo_app_with_page(bike_documents());
+    app.focus = Focus::Results;
+    let mut keys = Keymap::default();
+    let key = KeyEvent::new(KeyCode::Char('V'), KeyModifiers::SHIFT);
+    let start = keys.map(key, &app).unwrap();
+    assert_eq!(start, Action::RelationVisualLine);
+    app.update(start);
+    active_relation_tab_mut(&mut app).grid.selected_row = 2;
+    let cancel = keys.map(key, &app).unwrap();
+    assert_eq!(cancel, Action::RelationEditCancel);
+    app.update(cancel);
+    assert!(app.update(Action::RelationDeleteSelected).is_empty());
+    assert!(marked_rows(&app).is_empty());
+}
+
 /// S9: a visual-mode range delete marks every row in the range, and the range
 /// commits through the same `Ctrl-S` path.
 #[test]

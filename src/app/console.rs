@@ -1063,7 +1063,9 @@ impl App {
         tab.query.error = None;
         tab.query.capability = DataQueryCapability::AwaitingResult;
         tab.query.completion = None;
-        tab.derived = None;
+        if tab.derived.take().is_some() {
+            tab.grid.selection_anchor = None;
+        }
         tab.pagination = crate::model::pagination::ResultPagination::from_page(
             crate::model::pagination::PageRequest::first(tab.pagination.page_size),
             0,
@@ -1176,6 +1178,12 @@ impl App {
         if multiple || tab.has_multiple_results() {
             tab.reset_result_navigation(first_table.unwrap_or(0));
         }
+        tab.grid.selection_anchor = None;
+        tab.result_revision = tab.result_revision.wrapping_add(1);
+        tab.completed_source = tab
+            .last_execution
+            .as_ref()
+            .map(|last| Box::new(last.draft.clone()));
         tab.outcome = Some(outcome);
         tab.result_view = if !response_failed && (is_query || (multiple && first_table.is_some())) {
             ResultView::Data
@@ -1385,6 +1393,8 @@ impl App {
             Ok((outcome, pagination)) => {
                 derived.error = None;
                 derived.outcome = Some(outcome);
+                tab.grid.selection_anchor = None;
+                tab.result_revision = tab.result_revision.wrapping_add(1);
                 if let Some(mut page) = pagination {
                     derived.short_page_offsets.record(page);
                     page.retain_known_total(derived.pagination.total);

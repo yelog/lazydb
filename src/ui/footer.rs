@@ -97,6 +97,28 @@ pub(crate) fn render(
     } else {
         area
     };
+    let badge = if let Some(job) = &app.export_job {
+        Some(format!(" EXPORT {} rows · F2 ", job.rows))
+    } else if app.focus == crate::model::workspace::Focus::Results && app.overlay.is_none() {
+        app.selected_export_rows()
+            .map(|(a, b)| format!(" {} selected · Y / F2 ", b - a + 1))
+    } else {
+        None
+    };
+    let area = if let Some(badge) = badge {
+        let width = badge.cell_width().min(area.width);
+        frame.render_widget(
+            Paragraph::new(badge).style(theme.title(true)),
+            Rect { width, ..area },
+        );
+        Rect {
+            x: area.x + width,
+            width: area.width - width,
+            ..area
+        }
+    } else {
+        area
+    };
     let brand = " LAZYDB ";
     let version = format!(" v{}", env!("CARGO_PKG_VERSION"));
     let update = update_label(app, theme, state.activity_icons);

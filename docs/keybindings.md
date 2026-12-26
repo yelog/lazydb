@@ -600,10 +600,11 @@ expands it across additional lines.
 | `zz/zt/zb` | Align selected row |
 | `v` | Open Record View when data exists |
 | `y` | Copy selected cell |
-| `Y` | Copy selected row as TSV |
+| `V` | Start or end a line selection within this page |
+| `Y` | Copy selected rows or current row as TSV |
 | `f` | View selected cell as formatted JSON |
 | `J` | Open Record View in JSON mode for the current row (temporary) |
-| Application `Space Y` | Copy row with headers when grid navigation is active |
+| Application `Space Y` | Copy selected rows or current row with headers |
 | `o` | Switch to Output |
 | `n` / `N` | Next / previous result set from the same batch |
 | `0` / `^` | Select first column |
@@ -622,11 +623,42 @@ both `SELECT` and writes with `RETURNING` can report row counts. A batch with
 only affected-row counts opens in Output. Press `o` to see its individual
 results. Use `n` / `N` or click the controls under the grid to
 cycle through the retained sets without running SQL again. Each set remembers
-its cursor, scroll position and column widths until the next successful run.
+its cursor, row selection, scroll position and column widths until the next successful run.
 Remap these keys
 with `next-set` and `previous-set` under `[keybindings.results]`.
 These results are read-only. Run one SELECT separately for filtering, sorting,
 pagination or supported editing. A truncation warning applies to the whole batch.
+
+### Copy and export SQL results and table data
+
+Press `V`, then move up or down to select complete rows. `Y` copies the
+selection in grid order. `Space Y` includes column names. `Esc` or `V`
+clears the selection. In editable tables, `y` in Visual Line still uses
+the [table's own register](#visual-line).
+
+Use `F2` → `>Copy As` for the clipboard or `>Export Results` for a new
+file. Both start with the selection if present. Otherwise copying uses the
+current row and exporting uses the loaded page, including off-screen rows.
+These operations read the displayed result without running SQL. When there
+are pending edits, explicitly choose Loaded or Local. Local skips deleted rows
+on a page. A selection must exist in full in the chosen version. Resolve
+conflicts and missing database-generated values before exporting local edits.
+
+`Tab` and `Shift-Tab` move focus. Use the arrows or `Space` to change an
+option, `PgUp` and `PgDn` to scroll details, and `Enter` to activate a
+button. The initial button is Cancel. Existing files are never overwritten.
+
+- CSV and TSV quote empty strings and literal `\N`. SQL NULL defaults to
+  unquoted `\N`. Some readers discard the distinction. Formula protection
+  optionally prefixes formula-like text with an apostrophe.
+- JSONL preserves SQL NULL as `null`. Blank or repeated column names use
+  ordered column/value pairs. Large integers and non-finite floats use strings.
+- Markdown includes a header and escapes table delimiters for display.
+
+Press `Esc` to hide progress, `F2` →
+`>Export Progress` to reopen it, or `c` in progress to request cancellation.
+
+### Editing PostgreSQL results
 
 In `TX AUTO`, a PostgreSQL result shows `EDITABLE` and a column count when
 the query selects writable fields and the complete primary key of their
@@ -707,7 +739,7 @@ cannot be parsed.
 | `e` | Edit selected cell when editing is available |
 | `Backspace` | Stage SQL `NULL` for the selected cell in an editable SQL relation |
 | `a` | Insert row when editing is available |
-| `V` | Enter Visual Line when editing is available |
+| `V` | Select rows for [copy or export](#copy-and-export-sql-results-and-table-data) in SQL tables |
 | `p` | Paste yanked rows as insert drafts when editing is available |
 | `u` | Undo row changes when editing is available |
 | `Ctrl-s` | Review relation changes before committing when editing is available |
@@ -829,7 +861,7 @@ the active document view or field editor; SQL NULL/DEFAULT controls are omitted.
 | `j/k` | Extend selected rows |
 | `y` | Yank selected rows |
 | `d` | Delete selected rows |
-| `V` | Cancel Visual Line |
+| `V` / `Esc` | Cancel Visual Line |
 
 In an editable SQL table, `V j y` copies two rows into that table's row
 register. Selecting upward keeps the same table order. The system clipboard

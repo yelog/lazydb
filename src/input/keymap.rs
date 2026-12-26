@@ -168,6 +168,53 @@ impl Keymap {
         if matches!(event.kind, KeyEventKind::Release) {
             return None;
         }
+        if let Some(Overlay::ResultExport(form)) = &app.overlay {
+            use crate::export::{ExportAction as E, Field};
+            self.pending = None;
+            if event.modifiers == KeyModifiers::CONTROL && event.code == KeyCode::Char('c') {
+                return Some(Action::Export(E::Back));
+            }
+            if event.kind == KeyEventKind::Repeat
+                && matches!(
+                    event.code,
+                    KeyCode::Enter | KeyCode::Tab | KeyCode::BackTab | KeyCode::Char(' ')
+                )
+            {
+                return None;
+            }
+            if form.focus == Field::Path
+                && let Some(edit) = map_single_line_text_input_edit(event)
+            {
+                return Some(Action::Export(E::Edit(edit)));
+            }
+            return Some(Action::Export(match event.code {
+                KeyCode::Esc => E::Back,
+                KeyCode::Enter if event.modifiers.is_empty() => E::Enter,
+                KeyCode::Tab | KeyCode::Down => E::Next(1),
+                KeyCode::BackTab | KeyCode::Up => E::Next(-1),
+                KeyCode::Left => E::Change(-1),
+                KeyCode::Right | KeyCode::Char(' ') => E::Change(1),
+                KeyCode::PageDown => E::Scroll(4),
+                KeyCode::PageUp => E::Scroll(-4),
+                _ => return None,
+            }));
+        }
+        if matches!(app.overlay, Some(Overlay::ExportProgress)) {
+            use crate::export::ExportAction as E;
+            self.pending = None;
+            if event.kind != KeyEventKind::Press {
+                return None;
+            }
+            return match (event.modifiers, event.code) {
+                (KeyModifiers::NONE, KeyCode::Esc | KeyCode::Enter) => {
+                    Some(Action::Export(E::Back))
+                }
+                (KeyModifiers::NONE | KeyModifiers::CONTROL, KeyCode::Char('c')) => {
+                    Some(Action::Export(E::CancelJob))
+                }
+                _ => None,
+            };
+        }
         // A second Ctrl-C while the confirmation is open must not fall
         // through to the global quit binding or confirm a rollback.
         if let Some(Overlay::ManualCancelConfirm { focus, .. }) = &app.overlay {
@@ -2641,6 +2688,31 @@ impl Keymap {
             return None;
         }
 
+        if matches!(event.code, KeyCode::Char('V' | 'Y') | KeyCode::Esc)
+            && (is_sql_grid_focus(app)
+                || (is_relation_data_focus(app) && !app.active_relation_is_mongodb()))
+            && is_grid_navigation_focus(app)
+            && (event.modifiers == KeyModifiers::NONE || event.modifiers == KeyModifiers::SHIFT)
+            && app.overlay.is_none()
+        {
+            let selected = app.selected_export_rows().is_some();
+            match event.code {
+                KeyCode::Esc | KeyCode::Char('V') if selected => {
+                    return (event.kind == KeyEventKind::Press)
+                        .then_some(Action::RelationEditCancel);
+                }
+                KeyCode::Char('V') => {
+                    return (event.kind == KeyEventKind::Press)
+                        .then_some(Action::RelationVisualLine);
+                }
+                KeyCode::Char('Y') if selected => {
+                    return Some(Action::CopyGridRow {
+                        include_headers: false,
+                    });
+                }
+                _ => {}
+            }
+        }
         if (is_sql_grid_focus(app)
             || is_read_only_grid_focus(app)
             || is_redis_table_grid_focus(app))
@@ -4658,6 +4730,13 @@ fn configured_command_action(command: &str, app: &App) -> Option<Action> {
 }
 
 pub fn map_paste(value: String, app: &App) -> Vec<Action> {
+    match &app.overlay {
+        Some(Overlay::ResultExport(f)) if f.focus == crate::export::Field::Path => {
+            return vec![Action::Export(crate::export::ExportAction::Paste(value))];
+        }
+        Some(Overlay::ResultExport(_) | Overlay::ExportProgress) => return Vec::new(),
+        _ => {}
+    }
     if let Some(Overlay::SaveFavorite(view)) = &app.overlay {
         return (view.pending.is_none() && view.review.is_none())
             .then_some(Action::Favorite(

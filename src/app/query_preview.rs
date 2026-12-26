@@ -54,6 +54,9 @@ impl App {
                 return false;
             }
             let mut grid = self.active_console().grid.clone();
+            // The previous selection belongs to the completed page. Keep it
+            // there for cancellation, never project it onto streamed rows.
+            grid.selection_anchor = None;
             grid.clamp(result.rows.len(), result.columns.len());
             grid.ensure_row_visible(result.rows.len());
             self.query_preview = Some(Box::new(QueryPreview { key, result, grid }));

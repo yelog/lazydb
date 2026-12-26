@@ -278,6 +278,7 @@ impl App {
         tab.completion = None;
         tab.completion_request = None;
         tab.last_execution = None;
+        tab.completed_source = None;
         tab.target_error = None;
         tab.semantic_diagnostics.clear();
         tab.derived = None;

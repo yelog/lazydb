@@ -14,6 +14,7 @@ mod query_result_edit;
 mod recovery;
 mod relation_edit;
 mod relations;
+mod result_export;
 mod transactions;
 
 use std::{
@@ -408,6 +409,8 @@ fn append_console_output_to_editor(
 }
 
 pub struct App {
+    pub(crate) export_job: Option<crate::export::Running>,
+    pub(crate) export_clipboard: crate::config::ClipboardConfig,
     pub project: ProjectContext,
     pub profiles: Vec<ConnectionProfile>,
     pub connection_groups: Vec<crate::profile::ConnectionGroup>,
@@ -1259,6 +1262,8 @@ impl App {
             pane_sizes: PaneSizePreferences::default(),
             pane_layout: PaneLayoutMetrics::default(),
             overlay: None,
+            export_job: None,
+            export_clipboard: Default::default(),
             data_operations: Default::default(),
             omni: None,
             help_panel_view: crate::config::HelpPanelView::Help,
@@ -2038,6 +2043,10 @@ impl App {
     }
 
     fn copy_grid_cell(&mut self) -> Vec<Command> {
+        if self.selected_export_rows().is_some() {
+            self.notify_info("Selection", "Use Y to copy selected rows to the clipboard");
+            return Vec::new();
+        }
         let Some((columns, row, _, _)) = self.active_record_snapshot() else {
             self.notify_warning("Clipboard", "Nothing to copy in the current Data view");
             return Vec::new();
@@ -2055,6 +2064,9 @@ impl App {
     }
 
     fn copy_grid_row(&mut self, include_headers: bool) -> Vec<Command> {
+        if self.selected_export_rows().is_some() {
+            return self.copy_selected_rows(include_headers);
+        }
         let Some((columns, row, _, _)) = self.active_record_snapshot() else {
             self.notify_warning("Clipboard", "Nothing to copy in the current Data view");
             return Vec::new();
@@ -3322,6 +3334,9 @@ impl App {
         }
         if omni.step == OmniStep::Root {
             for spec in COMMANDS {
+                if spec.id == CommandId::ExportProgress && self.export_job.is_none() {
+                    continue;
+                }
                 let context = if matches!(
                     spec.id,
                     CommandId::BackupDatabase
@@ -3331,7 +3346,9 @@ impl App {
                     omni.data_origin.clone()
                 } else if matches!(
                     spec.id,
-                    CommandId::RunStatement
+                    CommandId::CopyAs
+                        | CommandId::ExportResults
+                        | CommandId::RunStatement
                         | CommandId::RunBuffer
                         | CommandId::FormatSql
                         | CommandId::CloseTab
@@ -3565,7 +3582,7 @@ impl App {
             return true;
         };
         let busy = match &overlay {
-            Overlay::DataOperation => true,
+            Overlay::ResultExport(_) | Overlay::ExportProgress | Overlay::DataOperation => true,
             Overlay::ProfileManager => self
                 .profile_manager
                 .as_ref()
@@ -3903,6 +3920,20 @@ impl App {
             UserIntent::DataTasks => self.update(Action::DataOperation(
                 crate::model::data_ops::DataOperationAction::OpenTasks,
             )),
+            UserIntent::Export { file, tab_id } => {
+                if self
+                    .tabs
+                    .get(self.active_tab)
+                    .is_none_or(|t| t.id() != tab_id)
+                {
+                    self.notify_warning("Export", "The source tab changed");
+                    return Vec::new();
+                }
+                self.update(Action::Export(crate::export::ExportAction::Open { file }))
+            }
+            UserIntent::ExportProgress => {
+                self.update(Action::Export(crate::export::ExportAction::ShowProgress))
+            }
             UserIntent::OpenDashboard => self.update(Action::OpenDashboard),
             UserIntent::RunStatement { context } => {
                 if !self.activate_context_tab(&context) {
@@ -4212,6 +4243,19 @@ impl App {
     }
 
     pub fn update(&mut self, action: Action) -> Vec<Command> {
+        if let Action::Export(action) = action {
+            return self.update_export(action);
+        }
+        if self.export_job.is_some() && matches!(action, Action::Quit | Action::RestartForUpdate) {
+            if self.overlay.is_none() {
+                self.overlay = Some(Overlay::ExportProgress);
+            }
+            self.notify_warning(
+                "Export",
+                "Wait for export or cancel it in Export Progress before leaving",
+            );
+            return Vec::new();
+        }
         if self.pending_workspace_recovery.is_some()
             && matches!(action, Action::Quit | Action::RestartForUpdate)
         {
@@ -7830,7 +7874,8 @@ impl App {
                 }
                 Vec::new()
             }
-            Action::DataOperation(_)
+            Action::Export(_)
+            | Action::DataOperation(_)
             | Action::OmniConfirm
             | Action::ExecuteSemanticCommand { .. } => {
                 unreachable!("omni and semantic commands are handled before reducer dispatch")
@@ -18854,11 +18899,12 @@ impl App {
             }
             Action::RelationEditConfirm => self.relation_edit_confirm(),
             Action::RelationEditCancel => {
+                self.end_row_selection();
                 self.relation_edit_cancel();
                 Vec::new()
             }
             Action::RelationVisualLine => {
-                self.relation_visual_line();
+                self.begin_row_selection();
                 Vec::new()
             }
             Action::RelationDeleteCurrent => self.relation_delete_current(),
@@ -24861,6 +24907,14 @@ impl App {
         console.query.completion = None;
         console.query.error = None;
         let derived_generation = console.next_derived_generation();
+        if console
+            .derived
+            .as_ref()
+            .is_some_and(|d| d.outcome.is_some())
+        {
+            // Dropping a derived page immediately reveals the cached base result.
+            console.grid.selection_anchor = None;
+        }
         console.derived = Some(DerivedResultState {
             short_page_offsets: Default::default(),
             source: last,
@@ -27295,6 +27349,7 @@ mod tests {
                 Duration::ZERO,
             ));
             let original_grid = DataGridState {
+                selection_anchor: Some(78),
                 selected_row: 80,
                 row_offset: 77,
                 viewport_rows: 10,
@@ -27317,6 +27372,8 @@ mod tests {
                 &stream
             ));
             assert!(app.update_query_preview(key, &stream));
+            assert_eq!(app.selected_export_rows(), None);
+            assert_eq!(app.active_sql_grid().unwrap().selection_anchor, None);
             assert!(!app.update_query_preview(key, &stream));
             rows.row(vec![], vec![CellValue::Integer(43)]);
             assert!(app.update_query_preview(key, &stream));
@@ -27353,6 +27410,32 @@ mod tests {
             assert!(!app.update_query_preview(key, &stream));
             assert_eq!(app.active_grid_dimensions(), (90, 1));
             assert_eq!(app.active_console().grid, original_grid);
+            assert_eq!(app.selected_export_rows(), Some((78, 80)));
+            if cancel {
+                assert_eq!(
+                    app.active_console().query_status,
+                    QueryStatus::CancelRequested
+                );
+                assert!(
+                    app.update(Action::CopyGridRow {
+                        include_headers: false
+                    })
+                    .is_empty()
+                );
+                app.update(Action::QueryCancellationCompleted {
+                    tab_id,
+                    generation,
+                    connection,
+                    resolution: crate::model::workspace::QueryInterruption::Stopped,
+                    message: "cancelled".into(),
+                });
+                app.update(Action::SetResultView(ResultView::Data));
+            }
+            assert!(
+                matches!(&app.update(Action::CopyGridRow { include_headers: false })[..],
+                [Command::WriteClipboard(payload)] if payload.text == "78\n79\n80")
+            );
+            app.update(Action::RelationEditCancel);
             assert!(matches!(app.update(Action::CopyGridCell).as_slice(),
                 [Command::WriteClipboard(payload)] if payload.text == "80"));
         }

@@ -578,6 +578,25 @@ impl Runtime {
         self.background_tasks.retain(|task| !task.is_finished());
         self.profile_tasks.retain(|task| !task.is_finished());
         match command {
+            Command::Export(job) => {
+                use crate::export::ExportAction as Event;
+                let sender = self.event_sender.clone();
+                self.background_tasks.push(tokio::spawn(async move {
+                    let id = job.id;
+                    let progress = sender.clone();
+                    let result = tokio::task::spawn_blocking(move || {
+                        crate::export::file::write(*job, |rows, bytes| {
+                            let _ =
+                                progress.send(Action::Export(Event::Progress { id, rows, bytes }));
+                        })
+                    })
+                    .await
+                    .unwrap_or_else(|_| {
+                        Err("Export worker stopped. Verify the destination.".into())
+                    });
+                    let _ = sender.send(Action::Export(Event::Finished { id, result }));
+                }));
+            }
             Command::PlanDataOperation {
                 request_id,
                 spec,
