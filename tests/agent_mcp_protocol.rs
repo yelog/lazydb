@@ -454,3 +454,69 @@ fn tool_caller(child: &mut std::process::Child) -> impl FnMut(&str, Value) -> Op
         Some(serde_json::from_str::<Value>(result["content"][0]["text"].as_str().unwrap()).unwrap())
     }
 }
+
+#[test]
+fn mcp_default_connection_is_visible_and_explicit_overrides_are_request_local() {
+    use lazydb::{
+        persistence::profiles::ProfileStore,
+        profile::{ProfileAccess, import_connection_url},
+    };
+    let temp = TempDir::new().unwrap();
+    let root = temp.path();
+    std::fs::create_dir(root.join(".git")).unwrap();
+    let config = root.join("profiles.toml");
+    let profile = |name: &str| {
+        import_connection_url(":memory:", Some(name))
+            .unwrap()
+            .profile
+    };
+    let second = profile("second");
+    let id = second.id.to_string();
+    let mut hidden = profile("hidden");
+    hidden.access = ProfileAccess::Projects {
+        roots: vec![root.join("other")],
+    };
+    ProfileStore::new(config.clone())
+        .save(vec![profile("first"), second, hidden])
+        .unwrap();
+    let command = |selector: &str| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_lazydb"));
+        cmd.current_dir(root)
+            .env("LAZYDB_CONFIG_HOME", root)
+            .arg("--config")
+            .arg(&config)
+            .args(["mcp", "serve", "--connection", selector]);
+        cmd
+    };
+    let rejected = command("hidden").output().unwrap();
+    assert!(!rejected.status.success());
+    assert!(rejected.stdout.is_empty());
+    for selector in ["second", &id] {
+        let mut child = command(selector)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        initialize(&mut child);
+        {
+            let mut call = tool_caller(&mut child);
+            let context = call("get_context", json!({})).unwrap();
+            assert_eq!(context["selected_connection"], id);
+            assert_eq!(context["selection_source"], "server_default");
+            let by_name = call("get_context", json!({"connection":"second"})).unwrap();
+            assert_eq!(by_name["selection_source"], "explicit");
+            assert_eq!(context["connections"].as_array().unwrap().len(), 2);
+            assert!(call("get_context", json!({"connection":"hidden"})).is_none());
+            let explicit = call("query", json!({"connection":"first","sql":"SELECT 1"})).unwrap();
+            assert_eq!(explicit["target"]["connection"]["name"], "first");
+            assert_eq!(
+                call("query", json!({"sql":"SELECT 1"})).unwrap()["target"]["connection"]["id"],
+                id
+            );
+            assert!(call("execute_change", json!({"sql":"DELETE FROM users"})).is_none());
+        }
+        drop(child.stdin.take());
+        assert!(child.wait().unwrap().success());
+    }
+}

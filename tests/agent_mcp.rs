@@ -142,6 +142,7 @@ fn context_reports_server_policy_and_effective_write_capability() {
     let context: serde_json::Value =
         serde_json::from_str(&server.context_json(None).unwrap()).unwrap();
 
+    assert_eq!(context["selection_source"], "automatic");
     assert_eq!(context["server_write_policy"], "deny");
     assert_eq!(context["write_capability"]["allowed"], false);
     assert_eq!(

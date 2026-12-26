@@ -27,6 +27,7 @@ const CONNECTOR_SHUTDOWN_TIMEOUT: std::time::Duration = std::time::Duration::fro
 pub struct AgentService {
     project: AgentProjectContext,
     profiles: Vec<ConnectionProfile>,
+    default_connection: Option<String>,
     pub(super) connector: DatabaseConnector,
     pub(super) credential_resolver: CredentialResolver,
     pub(super) max_rows: usize,
@@ -93,6 +94,7 @@ impl AgentService {
         Self {
             project,
             profiles,
+            default_connection: None,
             connector: DatabaseConnector::new(),
             credential_resolver,
             max_rows: DEFAULT_MAX_ROWS,
@@ -181,9 +183,21 @@ impl AgentService {
         self.project.root()
     }
 
+    pub(super) fn set_default_connection(&mut self, selector: &str) -> Result<(), AgentError> {
+        // Pin the visible identity, so a later rename cannot redirect the session.
+        self.default_connection = Some(self.select(Some(selector))?.profile.id.to_string());
+        Ok(())
+    }
+
+    fn effective_selector<'a>(&'a self, selector: Option<&'a str>) -> Option<&'a str> {
+        selector
+            .filter(|s| !s.trim().is_empty())
+            .or(self.default_connection.as_deref())
+    }
+
     pub fn select(&self, selector: Option<&str>) -> Result<SelectedAgentProfile<'_>, AgentError> {
         let visible = self.visible_profiles();
-        select_profile(&visible, selector)
+        select_profile(&visible, self.effective_selector(selector))
     }
 
     pub fn connections(&self) -> Vec<AgentConnection> {
@@ -223,7 +237,8 @@ impl AgentService {
                 }
             })?;
             let visible = self.project.visible_profiles(&current.profiles);
-            let latest = select_profile(&visible, selector).inspect_err(|_| pool.invalidate())?;
+            let latest = select_profile(&visible, self.effective_selector(selector))
+                .inspect_err(|_| pool.invalidate())?;
             if latest.profile.id != original.profile.id {
                 pool.invalidate();
                 return Err(AgentError {

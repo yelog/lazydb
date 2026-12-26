@@ -20,6 +20,16 @@ storage order as a selection rule.
 Global connections are intentionally visible to agents. Visibility does not
 override `read_only`, database grants, or the MCP server write policy.
 
+To choose a default for one MCP session, start
+`lazydb mcp serve --project . --connection orders-dev`. The server resolves
+the name or UUID at startup. Tools that omit `connection` use that profile.
+An explicit `connection` overrides it for that request only. Other visible
+profiles remain available and each request follows the selected profile's
+write restrictions. Without a server default, the usual selection rules apply.
+MCP `get_context` reports the selected UUID and a `selection_source` of
+`explicit` (request), `server_default` (startup flag), or `automatic` (sole
+eligible profile).
+
 ## CLI
 
 Connections can be created without starting the TUI. Set the password in the

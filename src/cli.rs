@@ -424,6 +424,7 @@ pub enum McpCommand {
     Serve {
         #[arg(long)]
         project: Option<PathBuf>,
+        /// Default visible connection name or UUID for requests without a connection.
         #[arg(long)]
         connection: Option<String>,
         #[arg(long, value_enum, default_value_t = crate::agent::policy::WritePolicy::Deny)]

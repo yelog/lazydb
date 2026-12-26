@@ -26,6 +26,7 @@ use crate::{
 
 use super::{
     policy::{WriteCapability, WritePolicy, write_capability},
+    selection::SelectionReason,
     service::AgentService,
 };
 
@@ -232,6 +233,7 @@ struct McpDataOperationPlan<'a> {
 struct McpContext<'a> {
     #[serde(flatten)]
     context: crate::agent::types::AgentContext,
+    selection_source: &'static str,
     server_write_policy: &'static str,
     write_capability: McpWriteCapability,
     data_operation_dirs: &'a DataOperationDirs,
@@ -320,6 +322,11 @@ impl AgentMcpServer {
         };
         serde_json::to_string(&McpContext {
             context,
+            selection_source: match selected.reason {
+                SelectionReason::SoleProject | SelectionReason::SoleGlobal => "automatic",
+                _ if connection.is_some_and(|s| !s.trim().is_empty()) => "explicit",
+                _ => "server_default",
+            },
             server_write_policy: self.policy.as_str(),
             write_capability,
             data_operation_dirs: &self.data_dirs,
@@ -781,9 +788,9 @@ pub async fn run_with_data_dirs(
         project,
         std::env::var_os("CLAUDE_PROJECT_DIR").map(PathBuf::from),
     );
-    let service = AgentService::load(project.as_deref(), config)?;
+    let mut service = AgentService::load(project.as_deref(), config)?;
     if let Some(selector) = connection.as_deref() {
-        service.select(Some(selector))?;
+        service.set_default_connection(selector)?;
     }
     let dirs = dirs.resolve(service.project_root())?;
     AgentMcpServer::configured(service, policy, dirs)
