@@ -58,6 +58,30 @@ use std::{
 };
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
+fn wrap_cells(value: &str, width: usize) -> Vec<String> {
+    if width == 0 {
+        return Vec::new();
+    }
+    let mut chunks = Vec::new();
+    let mut chunk = String::new();
+    let mut used = 0;
+    for character in value.chars() {
+        let character_width = character.width().unwrap_or(0);
+        if used > 0 && used + character_width > width {
+            chunks.push(std::mem::take(&mut chunk));
+            used = 0;
+        }
+        if character_width <= width {
+            chunk.push(character);
+            used += character_width;
+        }
+    }
+    if !chunk.is_empty() {
+        chunks.push(chunk);
+    }
+    chunks
+}
+
 fn truncate_to_cells(value: &str, width: usize) -> String {
     let mut used = 0;
     value
@@ -411,6 +435,7 @@ pub struct UiState {
     pub principal_access_viewport: Option<(Uuid, usize, Rect)>,
     pub help_viewport_rows: Option<usize>,
     pub omni_viewport_rows: Option<usize>,
+    pub(crate) execution_preview_offset: Option<usize>,
     pub redis_keys_viewport_rows: Option<(Uuid, usize)>,
     pub redis_preview_viewport_rows: Option<(Uuid, usize, usize)>,
     pub redis_editor_viewport: Option<(Uuid, crate::model::editor::EditorViewport)>,
@@ -603,6 +628,7 @@ impl UiState {
             principal_access_viewport: None,
             help_viewport_rows: None,
             omni_viewport_rows: None,
+            execution_preview_offset: None,
             redis_keys_viewport_rows: None,
             redis_preview_viewport_rows: None,
             redis_editor_viewport: None,
@@ -1232,6 +1258,7 @@ fn render_with_state_at(
     state.principal_access_viewport = None;
     state.help_viewport_rows = None;
     state.omni_viewport_rows = None;
+    state.execution_preview_offset = None;
     state.redis_keys_viewport_rows = None;
     state.redis_preview_viewport_rows = None;
     if !is_redis_browser || layout.relation.is_none() {

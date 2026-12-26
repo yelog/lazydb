@@ -11,7 +11,7 @@ use ratatui::{
 };
 use unicode_width::UnicodeWidthChar;
 
-use super::{HitRegion, HitTarget, Theme, UiState};
+use super::{HitRegion, HitTarget, Theme, UiState, wrap_cells};
 
 const SEPARATOR: &str = "   ";
 
@@ -422,30 +422,6 @@ pub(super) fn lines(
         lines.push(current);
     }
     lines
-}
-
-fn wrap_cells(value: &str, width: usize) -> Vec<String> {
-    if width == 0 {
-        return Vec::new();
-    }
-    let mut chunks = Vec::new();
-    let mut chunk = String::new();
-    let mut used = 0;
-    for character in value.chars() {
-        let character_width = character.width().unwrap_or(0);
-        if used > 0 && used + character_width > width {
-            chunks.push(std::mem::take(&mut chunk));
-            used = 0;
-        }
-        if character_width <= width {
-            chunk.push(character);
-            used += character_width;
-        }
-    }
-    if !chunk.is_empty() {
-        chunks.push(chunk);
-    }
-    chunks
 }
 
 fn packed_count(hints: &[ShortcutHint<'_>], width: usize) -> usize {

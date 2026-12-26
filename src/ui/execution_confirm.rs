@@ -4,6 +4,7 @@ use crate::{
         transaction::{TransactionMode, TransactionState},
         workspace::ExecutionConfirmFocus,
     },
+    security::sanitize_terminal_text,
     sql::{ExecutionDraft, SqlDialect, SqlRisk},
 };
 use ratatui::{
@@ -11,7 +12,7 @@ use ratatui::{
     layout::{Constraint, Direction, Layout, Rect},
     style::{Modifier, Style},
     text::{Line, Span},
-    widgets::{Paragraph, Wrap},
+    widgets::Paragraph,
 };
 
 use super::{HitRegion, HitTarget, UiState, centered, dialog, sql_preview, theme::Theme};
@@ -20,7 +21,7 @@ use super::{HitRegion, HitTarget, UiState, centered, dialog, sql_preview, theme:
 struct Summary {
     title: String,
     scope: String,
-    reason: String,
+    target: Vec<String>,
     risks: String,
     transaction: String,
     warning: Option<String>,
@@ -34,10 +35,11 @@ fn is_search_rest(draft: &ExecutionDraft, app: &App) -> bool {
 
 fn summary(draft: &ExecutionDraft, app: &App) -> Summary {
     let native_rest = is_search_rest(draft, app);
-    let product = app
+    let profile = app
         .profiles
         .iter()
-        .find(|profile| profile.id == draft.target.profile_id)
+        .find(|profile| profile.id == draft.target.profile_id);
+    let product = profile
         .map(|profile| crate::db::descriptor::descriptor(profile.kind).display_name)
         .unwrap_or("Search REST");
     let scope = match draft.scope {
@@ -69,41 +71,33 @@ fn summary(draft: &ExecutionDraft, app: &App) -> Summary {
     }
     let transaction = match (draft.transaction_mode, draft.transaction_state) {
         (TransactionMode::Auto, TransactionState::Idle) => {
-            "Auto-commit; data changes are not protected by a pending manual transaction".into()
+            "Auto-commit (no manual rollback)".into()
         }
-        (TransactionMode::Manual, TransactionState::Idle) => {
-            "Manual transaction; execution will start a transaction".into()
-        }
+        (TransactionMode::Manual, TransactionState::Idle) => "Start a manual transaction".into(),
         (TransactionMode::Manual, TransactionState::Active) => {
-            "Existing transaction; execution joins the current transaction".into()
+            "Join the current transaction".into()
         }
-        _ => format!(
-            "Transaction state: {:?}/{:?}",
-            draft.transaction_mode, draft.transaction_state
-        ),
+        _ => format!("{:?}/{:?}", draft.transaction_mode, draft.transaction_state),
     };
     let warning = (draft.dialect == SqlDialect::MySql
         && draft.transaction_mode == TransactionMode::Manual
         && draft.risks.contains(&SqlRisk::Ddl))
-    .then(|| "MySQL DDL may implicitly commit before and after execution".into());
-    let connection = app
-        .profiles
-        .iter()
-        .find(|profile| profile.id == draft.target.profile_id)
-        .map(|profile| profile.name.clone())
-        .unwrap_or_else(|| "unavailable connection".into());
-    let target = if draft.target.schema.as_deref() == Some(draft.target.database.as_str()) {
-        format!(
-            "Connection: {connection}   Database: {}",
-            draft.target.database
-        )
+    .then(|| "MySQL DDL can implicitly commit changes".into());
+    let connection = profile.map_or("unavailable connection", |profile| profile.name.as_str());
+    let mut target = vec![format!("Connection: {connection}")];
+    if native_rest {
+        target.push(format!(
+            "Review the REST request before sending it to {product}."
+        ));
     } else {
-        format!(
-            "Connection: {connection}   Database: {}   Default schema: {}",
-            draft.target.database,
-            draft.target.schema.as_deref().unwrap_or("none")
-        )
-    };
+        target.push(format!("Database: {}", draft.target.database));
+        if draft.target.schema.as_deref() != Some(draft.target.database.as_str()) {
+            target.push(format!(
+                "Default schema: {}",
+                draft.target.schema.as_deref().unwrap_or("none")
+            ));
+        }
+    }
     let title = if native_rest {
         "Execute REST request?".into()
     } else if has_unknown || draft.statement_count == 0 {
@@ -116,24 +110,26 @@ fn summary(draft: &ExecutionDraft, app: &App) -> Summary {
         )
     };
     Summary {
-        title,
+        title: match profile {
+            Some(profile) => format!(
+                "[{}] {title}",
+                super::profiles::environment_name(profile.environment)
+            ),
+            None => title,
+        },
         scope: if native_rest {
-            format!("Connection: {connection}\nScope: One complete REST request")
+            "Scope: One complete REST request".into()
         } else {
-            format!("{target}\nScope: {scope}")
+            format!("Scope: {scope}")
         },
-        reason: if native_rest {
-            format!("Review the REST request before sending it to {product}.")
-        } else {
-            "Review the selected SQL before execution.".into()
-        },
+        target,
         risks: if counts.is_empty() {
             "Effects could not be fully determined".into()
         } else {
             counts.join("; ")
         },
         transaction: if native_rest {
-            format!("Unavailable; {product} requests cannot be rolled back here")
+            "REST cannot be rolled back here".into()
         } else {
             transaction
         },
@@ -158,55 +154,72 @@ pub(crate) fn render(
         area.height.saturating_sub(2).clamp(8, 32),
     );
     let frame_inner = dialog::render_frame(frame, popup, " EXECUTION CONFIRMATION ", theme);
-    let inner_width = frame_inner.width.saturating_sub(2) as usize;
-    let info = summary(draft, app);
-    let mut summary_lines = vec![
-        Line::from(Span::styled(info.title, theme.title(true))),
-        Line::raw(info.reason),
-    ];
-    summary_lines.extend(info.scope.lines().map(Line::raw));
-    summary_lines.push(Line::from(Span::styled(
-        format!("Risk: {}", info.risks),
-        Style::new().fg(theme.warning),
-    )));
-    summary_lines.push(Line::raw(format!("Transaction: {}", info.transaction)));
-    if let Some(warning) = info.warning {
-        summary_lines.push(Line::from(Span::styled(
-            warning,
-            Style::new().fg(theme.warning).add_modifier(Modifier::BOLD),
-        )));
-    }
-    let preview = sql_preview::lines(
-        &draft.sql,
-        draft.dialect,
-        inner_width.saturating_sub(7),
-        theme,
-    );
     let inner = frame_inner.inner(ratatui::layout::Margin {
-        vertical: 1,
+        vertical: u16::from(frame_inner.height >= 15),
         horizontal: 1,
     });
-    let summary_height = (summary_lines.len() as u16).min(inner.height.saturating_sub(4));
+    let width = usize::from(inner.width);
+    let info = summary(draft, app);
+    // Layout must count terminal rows, including hard wraps of long paths.
+    // Keep the safety information fixed even if the target itself needs scrolling.
+    let mut summary_lines = vec![Line::styled(info.title, theme.title(true))];
+    let risk_style = Style::new().fg(theme.warning);
+    summary_lines.extend(
+        super::wrap_cells(&format!("Risk: {}", info.risks), width)
+            .into_iter()
+            .map(|text| Line::styled(text, risk_style)),
+    );
+    summary_lines.push(Line::raw(format!("Transaction: {}", info.transaction)));
+    if let Some(warning) = info.warning {
+        summary_lines.push(Line::styled(
+            warning,
+            risk_style.add_modifier(Modifier::BOLD),
+        ));
+    }
+    summary_lines.push(Line::raw(info.scope));
+    // Reserve the actions, the preview heading, and at least one content row.
+    let fixed_rows = usize::from(inner.height.saturating_sub(5));
+    let summary_height = summary_lines.len().min(fixed_rows) as u16;
+    let mut preview = summary_lines.split_off(usize::from(summary_height));
+    // Pin each complete field that fits, so scrolling a large database path
+    // never hides a short connection name or leaves a misleading partial name.
+    for field in info.target {
+        let field = sanitize_terminal_text(&field)
+            .replace('\n', "<LF>")
+            .replace('\t', "    ");
+        let lines = super::wrap_cells(&field, width);
+        if preview.is_empty() && summary_lines.len() + lines.len() <= fixed_rows {
+            summary_lines.extend(lines.into_iter().map(Line::raw));
+        } else {
+            preview.extend(lines.into_iter().map(Line::raw));
+        }
+    }
+    let has_target = !preview.is_empty();
+    preview.extend(sql_preview::lines(
+        &draft.sql,
+        draft.dialect,
+        width.saturating_sub(7),
+        theme,
+    ));
     let sections = Layout::new(
         Direction::Vertical,
         [
-            Constraint::Length(summary_height),
-            Constraint::Min(1),
+            Constraint::Length(summary_lines.len() as u16),
+            Constraint::Min(2),
             Constraint::Length(3),
         ],
     )
     .split(inner);
-    let available = sections[1].height as usize;
+    let available = usize::from(sections[1].height.saturating_sub(1));
     let start = offset.min(preview.len().saturating_sub(available));
+    state.execution_preview_offset = Some(start);
     let end = (start + available).min(preview.len());
     let shown = preview[start..end].to_vec();
-    frame.render_widget(
-        Paragraph::new(summary_lines).wrap(Wrap { trim: false }),
-        sections[0],
-    );
+    frame.render_widget(Paragraph::new(summary_lines), sections[0]);
     let mut preview_lines = vec![Line::from(Span::styled(
         format!(
-            "{} preview  Lines {}-{} of {}",
+            "{}{} preview  Lines {}-{} of {}",
+            if has_target { "Target + " } else { "" },
             if is_search_rest(draft, app) {
                 "REST"
             } else {
@@ -219,10 +232,7 @@ pub(crate) fn render(
         Style::new().fg(theme.muted),
     ))];
     preview_lines.extend(shown);
-    frame.render_widget(
-        Paragraph::new(preview_lines).wrap(Wrap { trim: false }),
-        sections[1],
-    );
+    frame.render_widget(Paragraph::new(preview_lines), sections[1]);
     let actions = dialog::render_actions(
         frame,
         Rect::new(sections[2].x, sections[2].y, sections[2].width, 2),

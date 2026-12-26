@@ -6724,6 +6724,45 @@ fn execution_confirmation_preview_is_sanitized_and_shows_scope() {
 }
 
 #[test]
+fn execution_confirmation_keeps_production_risk_and_transaction_visible_for_long_targets() {
+    let mut app = fixture();
+    app.profiles[0].environment = Environment::Production;
+    app.update(Action::ReplaceEditor(
+        "UPDATE order_items SET price = 30;".into(),
+    ));
+    app.update(Action::RunActiveSql);
+    let Some(Overlay::ExecutionConfirm { draft, .. }) = &mut app.overlay else {
+        panic!("expected a write confirmation")
+    };
+    draft.target.database = format!("/tmp/{}/orders.db", "长路径/".repeat(16));
+    for (width, height) in [(160, 45), (100, 28), (80, 24), (56, 16)] {
+        let output = render(&app, width, height);
+        for label in [
+            "PRODUCTION",
+            "Connection: orbital-lab",
+            "Database:",
+            "Risk:",
+            "Transaction: Auto-commit",
+            "[ > Cancel ]",
+        ] {
+            assert!(
+                output.contains(label),
+                "missing {label} at {width}x{height}: {output}"
+            );
+        }
+    }
+    app.update(Action::ScrollExecutionConfirmation { rows: 100 });
+    let bottom = render(&app, 56, 16);
+    assert!(
+        bottom.contains("UPDATE order_items SET price = 30;"),
+        "{bottom}"
+    );
+    assert!(bottom.contains("Transaction: Auto-commit"), "{bottom}");
+    assert!(bottom.contains("Risk: 1 data-changing"), "{bottom}");
+    assert!(bottom.contains("Connection: orbital-lab"), "{bottom}");
+}
+
+#[test]
 fn completion_candidate_label_aligns_with_identifier_start() {
     let mut app = fixture();
     app.focus = Focus::Editor;

@@ -174,6 +174,14 @@ fn sync_principal_access_viewport(app: &mut App, runtime: &mut Runtime, state: &
 }
 
 fn sync_panel_viewports(app: &mut App, runtime: &mut Runtime, state: &UiState) {
+    // PageDown and terminal resizes can overshoot the last page. Base the
+    // next key on the offset actually drawn, including wrapped target names.
+    if let Some(offset) = state.execution_preview_offset
+        && let Some(crate::model::workspace::Overlay::ExecutionConfirm { preview_offset, .. }) =
+            app.overlay.as_mut()
+    {
+        *preview_offset = offset;
+    }
     if let Some(rows) = state.help_viewport_rows
         && matches!(app.overlay, Some(crate::model::workspace::Overlay::Help(_)))
         && app
@@ -256,7 +264,7 @@ fn sync_ddl_viewport(app: &mut App, runtime: &mut Runtime, state: &UiState) {
 }
 
 #[cfg(test)]
-mod ddl_viewport_sync_tests {
+mod viewport_sync_tests {
     use super::*;
     use crate::{
         db::principal::{PrincipalEntry, PrincipalId, PrincipalKind, PrincipalScope},
@@ -280,6 +288,58 @@ mod ddl_viewport_sync_tests {
         sync::Arc,
     };
     use tokio::sync::mpsc;
+
+    #[tokio::test]
+    async fn execution_preview_moves_up_immediately_after_scrolling_past_the_end() {
+        let profile = import_connection_url("sqlite::memory:", Some("preview"))
+            .unwrap()
+            .profile;
+        let mut app = App::new(vec![profile.clone()]);
+        app.update(Action::NewConsole);
+        app.update(Action::ConnectionSucceeded {
+            profile_id: profile.id,
+            generation: 1,
+            server: crate::db::ServerInfo {
+                kind: profile.kind,
+                version: "3.50".into(),
+                database: ":memory:".into(),
+                current_user: None,
+            },
+            mutation_capabilities: Default::default(),
+        });
+        app.update(Action::ReplaceEditor("DELETE FROM orders;".into()));
+        app.update(Action::RunActiveSql);
+        let Some(crate::model::workspace::Overlay::ExecutionConfirm { draft, .. }) =
+            app.overlay.as_mut()
+        else {
+            panic!("expected confirmation");
+        };
+        draft.target.database = "long path/".repeat(32);
+        let temp = tempfile::tempdir().unwrap();
+        let (sender, _receiver) = mpsc::unbounded_channel();
+        let mut runtime = Runtime::new(
+            vec![profile],
+            HashSet::new(),
+            HashMap::new(),
+            None,
+            ProfileStore::new(temp.path().join("connections.toml")),
+            Arc::new(NativeSecretStore),
+            sender,
+        );
+        let mut terminal = Terminal::new(TestBackend::new(56, 16)).unwrap();
+        let mut state = UiState::new();
+        let mut scroll = |rows| {
+            app.update(Action::ScrollExecutionConfirmation { rows });
+            terminal
+                .draw(|f| ui::render_with_state(f, &app, &mut state))
+                .unwrap();
+            sync_panel_viewports(&mut app, &mut runtime, &state);
+            state.execution_preview_offset.unwrap()
+        };
+        let bottom = scroll(100);
+        assert!(bottom > 0 && bottom < 100);
+        assert_eq!(scroll(-1), bottom - 1);
+    }
 
     #[tokio::test]
     async fn ddl_resize_redraws_the_synchronized_scroll_window_before_returning() {

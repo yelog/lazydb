@@ -1026,6 +1026,9 @@ last and stops, and `Esc`/`q` quits substitution.
 
 ### Execution Confirmation
 
+The dialog shows the target environment, risk, and transaction mode above
+the SQL preview. If a long target does not fit, it scrolls with the preview.
+
 `Enter` activates the focused action; the dialog opens with Cancel focused, so
 the first Enter cancels. `Esc`/`n`/`q` cancels; Tab/Shift-Tab/Left/Right changes
 the focused choice. Up/Down scrolls the read-only SQL preview and PageUp/

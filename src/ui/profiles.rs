@@ -1685,7 +1685,7 @@ fn ssl_name(mode: SslMode) -> &'static str {
     }
 }
 
-fn environment_name(environment: Environment) -> &'static str {
+pub(super) fn environment_name(environment: Environment) -> &'static str {
     match environment {
         Environment::Development => "DEVELOPMENT",
         Environment::Staging => "STAGING",
