@@ -788,6 +788,7 @@ pub fn map_mouse(event: MouseEvent, ui: &UiState, app: &App) -> Option<Action> {
             {
                 return match target {
                     HitTarget::RecordViewToggleMode => Some(Action::ToggleRecordViewMode),
+                    HitTarget::RecordViewClose => Some(Action::CloseRecordView),
                     HitTarget::RecordViewCopyCell => Some(Action::CopyRecordViewCell),
                     HitTarget::RecordViewCopyRow => Some(Action::CopyRecordViewRow {
                         include_headers: false,

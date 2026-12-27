@@ -35,7 +35,7 @@ impl RecordViewState {
             self.selected_field.saturating_add(delta as usize)
         }
         .min(field_count - 1);
-        self.reveal_selection(field_count, viewport_rows);
+        self.field_offset = self.visible_offset(field_count, viewport_rows);
     }
 
     pub fn jump_first(&mut self) {
@@ -52,7 +52,7 @@ impl RecordViewState {
             return;
         }
         self.selected_field = field_count - 1;
-        self.reveal_selection(field_count, viewport_rows);
+        self.field_offset = self.visible_offset(field_count, viewport_rows);
     }
 
     pub fn clamp(&mut self, field_count: usize, viewport_rows: usize) {
@@ -62,21 +62,18 @@ impl RecordViewState {
             return;
         }
         self.selected_field = self.selected_field.min(field_count - 1);
-        self.reveal_selection(field_count, viewport_rows);
+        self.field_offset = self.visible_offset(field_count, viewport_rows);
     }
 
-    fn reveal_selection(&mut self, field_count: usize, viewport_rows: usize) {
+    /// The first frame after opening or resizing precedes the viewport update.
+    pub(crate) fn visible_offset(&self, field_count: usize, viewport_rows: usize) -> usize {
         if viewport_rows == 0 {
-            return;
+            return self.field_offset;
         }
-        let visible_fields = viewport_rows.min(field_count);
-        let max_offset = field_count.saturating_sub(visible_fields);
-        self.field_offset = self.field_offset.min(max_offset);
-        if self.selected_field < self.field_offset {
-            self.field_offset = self.selected_field;
-        } else if self.selected_field >= self.field_offset.saturating_add(visible_fields) {
-            self.field_offset = self.selected_field + 1 - visible_fields;
-        }
+        let selected = self.selected_field.min(field_count.saturating_sub(1));
+        let first = (selected + 1).saturating_sub(viewport_rows);
+        let last = selected.min(field_count.saturating_sub(viewport_rows));
+        self.field_offset.clamp(first, last)
     }
 }
 

@@ -2454,10 +2454,24 @@ impl App {
             self.overlay = Some(Overlay::RecordView(
                 crate::model::record_view::RecordViewState {
                     mode,
+                    selected_field: self.active_grid_column().min(columns - 1),
                     ..Default::default()
                 },
             ));
         }
+    }
+
+    fn close_record_view(&mut self) {
+        let Some(Overlay::RecordView(view)) = &self.overlay else {
+            return;
+        };
+        if view.mode == crate::config::RecordViewMode::Fields
+            && let Some((row, ..)) = self.active_grid_navigation_state()
+        {
+            self.select_grid(row, view.selected_field);
+        }
+        self.clear_overlay_record_view_json_session();
+        self.overlay = None;
     }
 
     fn switch_record_view_mode(
@@ -8335,17 +8349,11 @@ impl App {
             Action::RecordViewMoveRow(delta) => {
                 if matches!(self.overlay, Some(Overlay::RecordView(_))) {
                     self.move_grid(delta, 0);
-                    if let Some(Overlay::RecordView(view)) = self.overlay.as_mut() {
-                        view.jump_first();
-                    }
                 }
                 Vec::new()
             }
             Action::CloseRecordView => {
-                if matches!(self.overlay, Some(Overlay::RecordView(_))) {
-                    self.clear_overlay_record_view_json_session();
-                    self.overlay = None;
-                }
+                self.close_record_view();
                 Vec::new()
             }
             Action::OpenTextDetail(request) => {
@@ -8596,8 +8604,7 @@ impl App {
                     return Vec::new();
                 }
                 if matches!(self.overlay, Some(Overlay::RecordView(_))) {
-                    self.clear_overlay_record_view_json_session();
-                    self.overlay = None;
+                    self.close_record_view();
                     return Vec::new();
                 }
                 if matches!(self.overlay, Some(Overlay::SqlHistory(_))) {

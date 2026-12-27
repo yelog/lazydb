@@ -1027,6 +1027,10 @@ and does not change the saved preference.
 
 ### Fields
 
+Fields opens at the selected grid column. Use `h` and `l` to compare the
+same field across records on this page. The field stays in view without
+fetching data. Closing Fields returns to the last row and column inspected.
+
 | Keys | Behavior |
 | --- | --- |
 | `j/k`, Up/Down | Move through fields |

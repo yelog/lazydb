@@ -20,6 +20,7 @@ use crate::{
 use super::{
     HitRegion, HitTarget, UiState, centered, panel_block,
     read_only_sql::{ReadOnlySqlEditor, text_viewport},
+    shortcut_hints::{self, ShortcutHint},
     theme::Theme,
 };
 
@@ -34,24 +35,6 @@ fn register_toggle_hit(state: &mut UiState, popup: Rect, label: &str) {
         ),
         target: HitTarget::RecordViewToggleMode,
     });
-}
-
-fn push_footer_button(
-    state: &mut UiState,
-    footer: Rect,
-    x: &mut u16,
-    label: &str,
-    target: HitTarget,
-) {
-    let available = footer.right().saturating_sub(*x);
-    let width = label.cell_width().min(available);
-    if width > 0 {
-        state.hit_regions.push(HitRegion {
-            area: Rect::new(*x, footer.y, width, 1),
-            target,
-        });
-    }
-    *x = (*x).saturating_add(label.cell_width()).saturating_add(2);
 }
 
 pub(crate) fn render(
@@ -161,10 +144,11 @@ fn render_fields(
     if let Some(tab) = app.tabs.get(app.active_tab) {
         state.record_view_fields = Some((tab.id(), body.height as usize));
     }
+    let offset = view.visible_offset(columns.len(), body.height as usize);
     let items = columns
         .iter()
         .enumerate()
-        .skip(view.field_offset)
+        .skip(offset)
         .take(body.height as usize)
         .map(|(index, column)| {
             let value = values.get(index).unwrap_or(&CellValue::Null);
@@ -187,39 +171,45 @@ fn render_fields(
     let list = List::new(items)
         .style(Style::new().bg(theme.surface_raised))
         .highlight_style(Style::new().bg(theme.selection));
-    let selected = view.selected_field.checked_sub(view.field_offset);
+    let selected = view.selected_field.checked_sub(offset);
     let mut list_state = ListState::default().with_selected(selected);
     frame.render_stateful_widget(list, body, &mut list_state);
 
-    frame.render_widget(
-        Paragraph::new(
-            "y copy cell   Y copy row   Enter view value   f JSON   J row JSON   Esc close",
-        )
-        .style(Style::new().fg(theme.muted).bg(theme.surface_raised)),
-        footer,
+    let mut hints = vec![
+        ShortcutHint::new("h/l", "row"),
+        ShortcutHint::new("j/k", "field"),
+        ShortcutHint::new("Enter", "view"),
+        ShortcutHint::new("y", "copy"),
+        ShortcutHint::new("Y", "copy row"),
+        ShortcutHint::new("f", "JSON"),
+        ShortcutHint::new("J", "row JSON"),
+    ];
+    shortcut_hints::fit_with_trailing(
+        &mut hints,
+        Some(ShortcutHint::new("Esc", "close")),
+        footer.width,
     );
-    let mut x = footer.x;
-    push_footer_button(
-        state,
+    let layout = shortcut_hints::single_line_layout(
+        &hints,
         footer,
-        &mut x,
-        "y copy cell",
-        HitTarget::RecordViewCopyCell,
+        theme,
+        theme.surface_raised,
+        Alignment::Left,
     );
-    push_footer_button(
-        state,
-        footer,
-        &mut x,
-        "Y copy row",
-        HitTarget::RecordViewCopyRow,
-    );
-    push_footer_button(
-        state,
-        footer,
-        &mut x,
-        "Enter view value",
-        HitTarget::RecordViewViewValue,
-    );
+    for placement in layout.placements {
+        let target = match hints[placement.index].key.as_ref() {
+            "Enter" => HitTarget::RecordViewViewValue,
+            "y" => HitTarget::RecordViewCopyCell,
+            "Y" => HitTarget::RecordViewCopyRow,
+            "Esc" => HitTarget::RecordViewClose,
+            _ => continue,
+        };
+        state.hit_regions.push(HitRegion {
+            area: placement.area,
+            target,
+        });
+    }
+    frame.render_widget(Paragraph::new(layout.line), footer);
 }
 
 #[allow(clippy::too_many_arguments)]
