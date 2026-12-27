@@ -31,6 +31,7 @@ use super::{
 };
 
 mod data_tasks;
+mod http;
 use data_tasks::McpDataTasks;
 
 /// Archive directories explicitly authorized when the MCP server starts.
@@ -795,6 +796,28 @@ impl rmcp::ServerHandler for AgentMcpServer {
         ServerInfo::new(ServerCapabilities::builder().enable_tools().build())
             .with_server_info(Implementation::new("lazydb", env!("CARGO_PKG_VERSION")))
     }
+}
+
+/// Serve an isolated, read-only database. Filter the router itself so clients
+/// cannot invoke a hidden tool by name, including tools added in the future.
+pub async fn run_http(project: Option<&Path>, listen: std::net::SocketAddr) -> anyhow::Result<()> {
+    let token = super::env::read_secret("LAZYDB_MCP_TOKEN")?.ok_or_else(|| {
+        anyhow::anyhow!("set LAZYDB_MCP_TOKEN or LAZYDB_MCP_TOKEN_FILE for HTTP MCP")
+    })?;
+    let service = super::env::load_service(project)?;
+    let mut server = AgentMcpServer::new(service, WritePolicy::Deny);
+    server.tool_router.map.retain(|name, _| {
+        matches!(
+            name.as_ref(),
+            "get_context"
+                | "list_connections"
+                | "search_schema"
+                | "describe_object"
+                | "get_relationships"
+                | "query"
+        )
+    });
+    http::serve(server, listen, token).await
 }
 
 pub async fn run(

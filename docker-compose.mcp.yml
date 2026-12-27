@@ -1,0 +1,29 @@
+# Point LAZYDB_DB_URL at an existing database reachable from this container.
+# Start with docker compose -f docker-compose.mcp.yml up -d --wait
+# Set LAZYDB_MCP_IMAGE to select a different tag, digest or local build.
+services:
+  lazydb-mcp:
+    image: ${LAZYDB_MCP_IMAGE:-ghcr.io/yelog/lazydb-mcp:latest}
+    ports:
+      - "127.0.0.1:${LAZYDB_MCP_PORT:-8080}:8080"
+    environment:
+      LAZYDB_DB_URL: ${LAZYDB_DB_URL:?Set a database URL without a password}
+      LAZYDB_DB_NAME: ${LAZYDB_DB_NAME:-db}
+      LAZYDB_DB_ENVIRONMENT: ${LAZYDB_DB_ENVIRONMENT:-production}
+      LAZYDB_DB_PASSWORD_FILE: /run/secrets/db_password
+      LAZYDB_MCP_TOKEN_FILE: /run/secrets/mcp_token
+      LAZYDB_MCP_ALLOWED_HOSTS:
+      LAZYDB_MCP_ALLOWED_ORIGINS:
+    secrets:
+      - db_password
+      - mcp_token
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+
+# Compose reads these two values from the host and mounts them as files.
+secrets:
+  db_password:
+    environment: LAZYDB_DB_PASSWORD
+  mcp_token:
+    environment: LAZYDB_MCP_TOKEN

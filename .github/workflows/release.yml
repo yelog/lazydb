@@ -30,6 +30,7 @@ jobs:
     outputs:
       tag: ${{ steps.release.outputs.tag }}
       version: ${{ steps.release.outputs.version }}
+      revision: ${{ steps.release.outputs.revision }}
       channel: ${{ steps.release.outputs.channel }}
       prerelease: ${{ steps.release.outputs.prerelease }}
     steps:
@@ -54,6 +55,9 @@ jobs:
           {
             echo "tag=$tag"
             echo "version=$version"
+            # Resolve main only once for manual recovery. Both image labels
+            # and the release archives must refer to the same source commit.
+            echo "revision=$(git rev-parse HEAD)"
             echo "channel=$channel"
             echo "prerelease=$prerelease"
           } >> "$GITHUB_OUTPUT"
@@ -67,7 +71,7 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
-          ref: ${{ github.event_name == 'workflow_dispatch' && 'main' || needs.plan.outputs.tag }}
+          ref: ${{ needs.plan.outputs.revision }}
       - run: rustup toolchain install 1.94.0 --profile minimal --component rustfmt --component clippy --no-self-update
       - name: Prepare pinned DuckDB runtime for quality tests
         shell: bash
@@ -119,7 +123,7 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
-          ref: ${{ github.event_name == 'workflow_dispatch' && 'main' || needs.plan.outputs.tag }}
+          ref: ${{ needs.plan.outputs.revision }}
       - name: Install Rust on the host
         if: runner.os != 'Linux'
         run: rustup toolchain install 1.94.0 --target "${{ matrix.target }}" --profile minimal --no-self-update
@@ -268,7 +272,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-          ref: ${{ github.event_name == 'workflow_dispatch' && 'main' || needs.plan.outputs.tag }}
+          ref: ${{ needs.plan.outputs.revision }}
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with: { pattern: 'release-*-unknown-linux-gnu', path: dist, merge-multiple: true }
       - name: Install nFPM
@@ -305,7 +309,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-          ref: ${{ github.event_name == 'workflow_dispatch' && 'main' || needs.plan.outputs.tag }}
+          ref: ${{ needs.plan.outputs.revision }}
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with: { name: 'release-${{ matrix.target }}', path: dist }
       - name: Run final archive smoke
@@ -318,6 +322,18 @@ jobs:
           evidence="dist/lazydb_${VERSION}_${TARGET}.runtime-evidence.json"
           sh scripts/release/smoke-linux-runtime.sh "$archive" "$report" "$VERSION" "$TARGET" "$evidence"
           sh scripts/release/test-linux-runtime-smoke.sh
+      - name: Build and smoke-test the native MCP image
+        timeout-minutes: 10
+        env:
+          VERSION: ${{ needs.plan.outputs.version }}
+          TARGET: ${{ matrix.target }}
+        run: bash scripts/release/build-mcp-image.sh "dist/lazydb_${VERSION}_${TARGET}.tar.xz" "$VERSION" "$TARGET" "$RUNNER_TEMP"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v4.4.3
+        with:
+          name: mcp-image-${{ matrix.target }}
+          path: ${{ runner.temp }}/lazydb-mcp-*.tar
+          if-no-files-found: error
+          retention-days: 30
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v4.4.3
         with: { name: 'runtime-${{ matrix.target }}', path: 'dist/*.runtime-evidence.json', if-no-files-found: error }
 
@@ -334,7 +350,7 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
-          ref: ${{ github.event_name == 'workflow_dispatch' && 'main' || needs.plan.outputs.tag }}
+          ref: ${{ needs.plan.outputs.revision }}
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with: { pattern: 'release-*', path: dist, merge-multiple: true }
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
@@ -385,6 +401,40 @@ jobs:
             gh release edit "$TAG" --prerelease=false --draft=false
           fi
           gh release view "$TAG" --json url,assets
+
+  mcp-image:
+    needs: [plan, publish]
+    # Beta skips the native package job, but still publishes an MCP image.
+    if: ${{ !cancelled() && github.repository == 'yelog/lazydb' && needs.publish.result == 'success' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      packages: write
+    concurrency:
+      group: mcp-image-${{ needs.plan.outputs.channel }}
+      # Keep every version waiting for its turn to update the channel.
+      queue: max
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          ref: ${{ needs.plan.outputs.revision }}
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: mcp-image-*
+          path: ${{ runner.temp }}/mcp-images
+          merge-multiple: true
+      - name: Publish and verify the multi-platform MCP image
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.plan.outputs.version }}
+          CHANNEL: ${{ needs.plan.outputs.channel }}
+          IMAGE: ghcr.io/yelog/lazydb-mcp
+        run: |
+          printf '%s' "$GH_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+          trap 'docker logout ghcr.io' EXIT
+          bash scripts/release/publish-mcp-image.sh "$RUNNER_TEMP/mcp-images" "$IMAGE" "$VERSION" "$CHANNEL"
 
   homebrew:
     needs: [plan, publish]

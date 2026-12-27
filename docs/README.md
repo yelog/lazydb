@@ -52,6 +52,7 @@ driver-specific setup and workflows:
 | Task | Guide |
 | --- | --- |
 | Configure Claude Code, Codex, or OpenCode through MCP or use the JSON CLI | [Coding-agent database access](coding-agent-access.md) |
+| Serve a read-only database over Streamable HTTP with Docker Compose | [HTTP MCP server](mcp-http.md) |
 | Run LazyDB inside Neovim | [Neovim setup](sql-language-server.md#neovim-integration) · [lazydb.nvim](https://github.com/yelog/lazydb.nvim) |
 | Use SQL/MyBatis completion and syntax diagnostics | [SQL language server](sql-language-server.md) |
 

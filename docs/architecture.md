@@ -217,7 +217,7 @@ destination data.
 Coding-agent access uses a headless boundary above `DatabaseConnection`:
 
 ```text
-JSON CLI / stdio MCP
+JSON CLI / stdio MCP / Streamable HTTP MCP
         |
     AgentService
     - project visibility
@@ -229,10 +229,11 @@ JSON CLI / stdio MCP
  DatabaseConnection
 ```
 
-Agent sessions do not reuse TUI active pools or transaction workers. Global and
-current-project profiles are visible to agents; profiles assigned only to other
-projects are not exposed. MCP client permissions control tool visibility and
-approval, while LazyDB profile policy and database grants remain authoritative.
+Agent sessions do not reuse TUI active pools or transaction workers. The CLI
+and stdio server use global and current-project profiles. HTTP constructs one
+in-memory profile and binds its password to that profile ID. The HTTP router
+exposes only read tools and checks the bearer token on every MCP request.
+Database grants remain authoritative for all three interfaces.
 
 `ProfileStore` atomically persists versioned connection metadata and authenticated
 local credential ciphertext in TOML. Profiles

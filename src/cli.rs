@@ -433,9 +433,22 @@ pub enum MongoAgentCommand {
     },
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
+pub enum McpTransport {
+    Stdio,
+    Http,
+}
+
 #[derive(Debug, Subcommand)]
 pub enum McpCommand {
+    /// Serve saved profiles over stdio or one read-only environment connection over HTTP.
     Serve {
+        /// HTTP requires LAZYDB_DB_URL, a database password and LAZYDB_MCP_TOKEN.
+        #[arg(long, value_enum, default_value = "stdio")]
+        transport: McpTransport,
+        /// HTTP listen address (defaults to 127.0.0.1:8080).
+        #[arg(long)]
+        listen: Option<std::net::SocketAddr>,
         #[arg(long)]
         project: Option<PathBuf>,
         /// Default visible connection name or UUID for requests without a connection.

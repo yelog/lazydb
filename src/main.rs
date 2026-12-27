@@ -65,6 +65,8 @@ async fn main() -> Result<()> {
             }
             Command::Mcp { command } => match command {
                 lazydb::cli::McpCommand::Serve {
+                    transport,
+                    listen,
                     project,
                     connection,
                     write_policy,
@@ -72,6 +74,25 @@ async fn main() -> Result<()> {
                     restore_dir,
                     copy_dir,
                 } => {
+                    if transport == lazydb::cli::McpTransport::Http {
+                        anyhow::ensure!(
+                            config.is_none()
+                                && profile.is_none()
+                                && url.is_none()
+                                && connection.is_none(),
+                            "HTTP MCP uses only LAZYDB_DB_URL, without --config, --profile, --url or --connection"
+                        );
+                        anyhow::ensure!(
+                            write_policy == lazydb::agent::policy::WritePolicy::Deny
+                                && backup_dir.is_none()
+                                && restore_dir.is_none()
+                                && copy_dir.is_none(),
+                            "HTTP MCP is read-only and does not support data operations"
+                        );
+                        let listen = listen.unwrap_or_else(|| ([127, 0, 0, 1], 8080).into());
+                        return lazydb::agent::mcp::run_http(project.as_deref(), listen).await;
+                    }
+                    anyhow::ensure!(listen.is_none(), "--listen requires --transport http");
                     let dirs = lazydb::agent::mcp::DataOperationDirs {
                         backup: backup_dir,
                         restore: restore_dir,

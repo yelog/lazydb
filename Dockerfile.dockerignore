@@ -1,0 +1,9 @@
+# Only send build inputs. Keep .env, local Cargo settings and secrets out.
+**
+!Cargo.toml
+!Cargo.lock
+!crates/
+!crates/libduckdb-sys-runtime/**
+!config/default.toml
+!src/
+!src/**

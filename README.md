@@ -144,6 +144,13 @@ are denied by default; database grants remain the authorization boundary.
 See [coding-agent access](docs/coding-agent-access.md) for setup, permissions,
 the JSON CLI, and troubleshooting.
 
+For a shared read-only endpoint, [run MCP over Streamable HTTP](docs/mcp-http.md)
+with Docker Compose or `lazydb mcp serve --transport http`. Each instance serves
+one database configured through environment variables and requires a bearer token.
+The [Compose example](docker-compose.mcp.yml) defaults to
+`ghcr.io/yelog/lazydb-mcp:latest` for Linux on AMD64 and ARM64.
+You can also [build the image locally](docs/mcp-http.md#build-the-image-locally).
+
 ### Neovim and SQL Language Server
 
 Use [`yelog/lazydb.nvim`](https://github.com/yelog/lazydb.nvim) to run LazyDB in a

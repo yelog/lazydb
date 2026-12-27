@@ -15,6 +15,7 @@ categories = ["command-line-utilities", "database"]
 anyhow = "1.0"
 arboard = { version = "3.6", default-features = false }
 async-trait = "0.1"
+axum = { version = "0.8", default-features = false, features = ["http1", "tokio"] }
 base64 = "0.22"
 chrono = { version = "0.4", features = ["serde"] }
 chacha20poly1305 = "0.10"
@@ -37,7 +38,7 @@ reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"
 redis = { version = "=1.5.0", default-features = false, features = ["connection-manager", "tokio-rustls-comp"] }
 mongodb = { version = "=3.8.2", default-features = false, features = ["rustls-tls", "dns-resolver", "compat-3-0-0", "socks5-proxy"] }
 sha2 = "0.10"
-rmcp = { version = "3.1.4", default-features = false, features = ["client", "server", "macros", "transport-io", "transport-child-process"] }
+rmcp = { version = "3.1.4", default-features = false, features = ["client", "server", "macros", "transport-io", "transport-child-process", "transport-streamable-http-server"] }
 secrecy = { version = "0.10", features = ["serde"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = { version = "1.0", features = ["preserve_order"] }
@@ -46,11 +47,12 @@ sqlformat = "0.5"
 sqlparser = { version = "0.62", features = ["visitor"] }
 sqlx = { version = "0.9.1", default-features = false, features = ["runtime-tokio", "tls-rustls-ring-native-roots", "postgres", "mysql", "sqlite", "uuid", "chrono", "bigdecimal", "ipnet", "json"] }
 sqlx-core = "0.9.1"
+subtle = "2.6"
 tachyonfx = { version = "0.25.1", default-features = false, features = ["std"] }
 thiserror = "2.0"
 tiberius = { version = "0.12.3", default-features = false, features = ["tds73", "rustls", "chrono"] }
 tempfile = "3.20"
-tokio = { version = "1.47", features = ["fs", "macros", "process", "rt-multi-thread", "signal", "sync", "time"] }
+tokio = { version = "1.47", features = ["fs", "macros", "net", "process", "rt-multi-thread", "signal", "sync", "time"] }
 tokio-util = { version = "0.7", features = ["compat", "rt"] }
 tower-lsp-server = "0.23"
 toml = "0.9"

@@ -89,6 +89,9 @@ script hash. A compiler or build-environment change gets a separate cache.
 
 Native architecture checks, image digest validation, archive inspection, runtime
 policy, runtime smoke tests, and macOS dependency checks remain release gates.
+The native Linux jobs also build and smoke-test the [MCP images](releasing.md#mcp-container-image)
+from the verified binaries. Their `mcp-image-*` artifacts go only to the
+GHCR publication job. They stay out of the release asset and checksum lists.
 
 ## Capacity and measurement
 
@@ -150,6 +153,7 @@ native compilation remains a bottleneck.
 ```sh
 actionlint .github/workflows/ci.yml .github/workflows/release.yml
 shellcheck scripts/release/build-linux.sh scripts/release/test-distribution.sh
+shellcheck scripts/release/build-mcp-image.sh scripts/release/publish-mcp-image.sh scripts/release/test-mcp-image.sh
 shellcheck scripts/ci/rust-cache-command.sh
 python3 -B scripts/release/test-build-linux.py -v
 python3 -B scripts/ci/test-rust-cache-command.py -v
@@ -160,4 +164,6 @@ git diff --check
 The wrapper suite uses a fake Docker executable and temporary paths, including
 paths with spaces, and runs without a daemon or a full Rust build. Run the real
 container build and mandatory ELF integration on native Linux. The full local
-distribution suite needs Python 3.10 or newer; the Ubuntu CI runners provide it.
+distribution suite needs Python 3.10 or newer and `jq`. Its MCP publication tests
+use stand-ins for Docker and the GitHub CLI to check release tags, channel
+promotion, older retries and missing platforms without publishing anything.

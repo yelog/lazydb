@@ -1,8 +1,9 @@
 # Coding Agent Database Access
 
-LazyDB exposes project-aware database capabilities through a JSON CLI and a
-local stdio MCP server. Both interfaces resolve connections from the current
-canonical Git project.
+The JSON CLI and the default local stdio MCP server resolve saved connections
+from the current canonical Git project. This guide covers those interfaces.
+For a single read-only database configured through environment variables,
+see the [HTTP MCP server and Docker guide](mcp-http.md).
 
 ## Visibility And Selection
 

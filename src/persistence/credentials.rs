@@ -2,6 +2,7 @@ use std::sync::Arc;
 
 use secrecy::SecretString;
 use thiserror::Error;
+use uuid::Uuid;
 
 use super::{
     local_credentials::LocalCredentialStore,
@@ -26,34 +27,64 @@ pub enum CredentialResolutionError {
 }
 
 #[derive(Clone)]
-pub struct CredentialResolver {
-    secret_store: Arc<dyn SecretStore>,
-    local_store: LocalCredentialStore,
+pub struct CredentialResolver(CredentialSource);
+
+#[derive(Clone)]
+enum CredentialSource {
+    Stored {
+        secret_store: Arc<dyn SecretStore>,
+        local_store: LocalCredentialStore,
+    },
+    Session {
+        profile_id: Uuid,
+        password: SecretString,
+    },
 }
 
 impl CredentialResolver {
     pub fn new(secret_store: Arc<dyn SecretStore>, local_store: LocalCredentialStore) -> Self {
-        Self {
+        Self(CredentialSource::Stored {
             secret_store,
             local_store,
-        }
+        })
+    }
+
+    pub(crate) fn for_session(profile_id: Uuid, password: SecretString) -> Self {
+        Self(CredentialSource::Session {
+            profile_id,
+            password,
+        })
     }
 
     pub async fn resolve_headless(
         &self,
         profile: &ConnectionProfile,
     ) -> Result<Option<SecretString>, CredentialResolutionError> {
+        let (secret_store, local_store) = match &self.0 {
+            CredentialSource::Session {
+                profile_id,
+                password,
+            } => {
+                if *profile_id != profile.id {
+                    return Err(CredentialResolutionError::InvalidReference);
+                }
+                return Ok(Some(password.clone()));
+            }
+            CredentialSource::Stored {
+                secret_store,
+                local_store,
+            } => (secret_store, local_store),
+        };
         match &profile.credential_policy {
             CredentialPolicy::None => Ok(None),
             CredentialPolicy::Prompt => Err(CredentialResolutionError::InteractionRequired),
-            CredentialPolicy::LocalEncrypted(credential) => self
-                .local_store
+            CredentialPolicy::LocalEncrypted(credential) => local_store
                 .decrypt(profile.id, credential)
                 .map(Some)
                 .map_err(|_| CredentialResolutionError::Decryption),
             CredentialPolicy::System(_) | CredentialPolicy::Keyring(_) => {
                 validate_secret_reference(profile)?;
-                match self.secret_store.get(profile.id).await {
+                match secret_store.get(profile.id).await {
                     Ok(Some(password)) => Ok(Some(password)),
                     Ok(None) | Err(SecretStoreError::Missing) => {
                         Err(CredentialResolutionError::Missing)
