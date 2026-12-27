@@ -93,16 +93,20 @@ def follow_while_loading(tui, query):
     """) == "t", "blocked constraint read", timeout=5)
     tui.send(b"gf")
     tui.wait(lambda: tui.contains("Loading relation metadata"), "pending gf", timeout=5)
-    require(tui.contains("source-row") and not tui.contains('"id" = 42'),
+    require(tui.contains("source-row") and not tui.contains("matched-row"),
             "gf must stay on the source until metadata arrives")
 
     require(query("ROLLBACK; SELECT 'released';") == "released", "catalog unlock")
     # No further input. The original keypress must drive the filtered preview.
     def filtered_parent():
         screen = " ".join(tui.screen.text().split())
+        # Relationship parameters are bound separately from the editable WHERE.
+        # Check the mapping and the actual row even if the SQL footer is clipped.
+        matched = any("42" in line and "matched-row" in line
+                      for line in tui.screen.text().splitlines())
         return ('SQL: SELECT "public"."fk_parent"' in screen
-                and 'WHERE "id" = 42' in screen
-                and "matched-row" in screen and "1-1 of 1" in screen
+                and "FK · public.fk_child (parent_id) → (id)" in screen
+                and matched and "1-1 of 1" in screen
                 and "other-row" not in screen and "source-row" not in screen)
 
     tui.wait(filtered_parent, "automatic filtered parent preview", timeout=10)
