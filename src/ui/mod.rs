@@ -303,6 +303,7 @@ pub enum HitTarget {
     OpenTextDetail(crate::model::text_detail::TextDetailRequest),
     NotificationHistoryRow(usize),
     SqlHistoryRow(usize),
+    SqlHistoryGroup(usize),
     RelationFirstPage,
     RelationPreviousPage,
     RelationPageSize,

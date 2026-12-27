@@ -1347,6 +1347,7 @@ mod tests {
                     cursor: None,
                     status: None,
                     transaction_outcome: None,
+                    profile_id: None,
                     database: None,
                 })
                 .await
@@ -1446,6 +1447,7 @@ mod tests {
                 cursor: None,
                 status: None,
                 transaction_outcome: None,
+                profile_id: None,
                 database: None,
             })
             .await

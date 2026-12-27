@@ -42,6 +42,8 @@ pub struct HistoryPageRequest {
     pub search: Option<String>,
     pub status: Option<HistoryExecutionStatus>,
     pub transaction_outcome: Option<HistoryTransactionOutcome>,
+    /// Match a saved connection by identity, even after renaming or reconnecting.
+    pub profile_id: Option<Uuid>,
     pub database: Option<String>,
 }
 
@@ -242,7 +244,7 @@ impl HistoryStore {
         &self,
         request: HistoryPageRequest,
     ) -> Result<HistoryPage, HistoryStoreError> {
-        let limit = request.limit.clamp(1, 500) as i64;
+        let limit = request.limit.clamp(1, 500) as usize;
         let cursor = request.cursor;
         let mut query = QueryBuilder::<Sqlite>::new(
             "SELECT execution_id, operation_id, transaction_id, sql, source_sql, status, certainty,
@@ -267,6 +269,11 @@ impl HistoryStore {
                 .push(" AND transaction_outcome = ")
                 .push_bind(transaction_outcome_name(outcome));
         }
+        if let Some(profile_id) = request.profile_id {
+            query
+                .push(" AND profile_id = ")
+                .push_bind(profile_id.to_string());
+        }
         if let Some(database) = request.database {
             query.push(" AND database_name = ").push_bind(database);
         }
@@ -281,17 +288,20 @@ impl HistoryStore {
                 .push(")")
                 .push(")");
         }
-        let rows = query
+        // One lookahead row keeps the "more" hint accurate for full last pages.
+        let mut rows = query
             .push(" ORDER BY requested_at DESC, execution_id DESC LIMIT ")
-            .push_bind(limit)
+            .push_bind((limit + 1) as i64)
             .build()
             .fetch_all(&self.pool)
             .await?;
+        let has_more = rows.len() > limit;
+        rows.truncate(limit);
         let items = rows
             .into_iter()
             .map(row_to_history)
             .collect::<Result<Vec<_>, _>>()?;
-        let next_cursor = items.last().map(|row| HistoryCursor {
+        let next_cursor = items.last().filter(|_| has_more).map(|row| HistoryCursor {
             requested_at: row.requested_at,
             execution_id: row.execution_id,
         });

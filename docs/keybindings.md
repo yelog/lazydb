@@ -273,16 +273,36 @@ source filename without its directory. Sending never launches a
 session, changes the original editor or runs SQL. Use `Space d` to select a
 target before running. Check F6 after an interrupted delivery.
 
-In `F7` execution history, `/` starts a literal search, including `%`, `_`
-and backslashes. Press `Enter` to return to the filtered list. The list,
-search, and `y` use the same text. **Original SQL** uses the saved source.
-**Archived SQL** preserves the stored statement in full, including any
-pagination or count wrapper. A successful copy reports its source.
+### Reusing execution history
 
-From the list, press `Enter` to inspect the individual execution and `Esc`
-to return to the same row. Page and count statements have separate records.
-`Ctrl-o` opens the selected SQL in a new, disconnected draft. It leaves
-the current editor intact and never runs the statement. Plain `o` still
+`F7` starts with all connections. The list shows the saved profile name when
+space permits. Details include the current profile name and driver alongside
+the database recorded at execution. Profiles with identical names have short
+IDs. A missing profile stays identifiable by its ID.
+
+| In the history list | Action |
+| --- | --- |
+| `Ctrl-p` | Switch between all connections and the source tab's connection, or the highlighted connection when opening from Explorer. With no source connection, use the selected history row. |
+| `/` | Search literally, including `%`, `_` and backslashes. Press `Enter` to return to the filtered list. |
+| `f` / `t` | Cycle through execution statuses or transaction outcomes. |
+| `Ctrl-u` | Reset all history filters and the search text. |
+| `PgDn` | Load the next page with the same filters when more matches are available. |
+
+Click the scope, search field, filters or footer shortcuts for the same actions.
+Changing scope reads local history only. Cleanup still covers all connections.
+
+The list groups loaded count and page statements that share an operation, target and original
+SQL. Running the same SQL again creates a separate entry. Press `Tab` or
+click `[+]` to see individual steps. Press `Tab` again to collapse them.
+
+On a group, `y`, `Ctrl-o` and `Ctrl-b` use the original SQL. On a step, they
+use the statement that actually ran, including any pagination or count wrapper.
+Press `Enter` to inspect details and `Esc` to return to the same row.
+Closing the history list with `Esc` restores the pane you came from.
+`Ctrl-o` works in both the list and details. It opens the selected SQL in a
+new, disconnected draft. When details show the latest execution of a group,
+the draft uses the original SQL. Expand the group to reuse a specific step.
+This leaves the current editor intact and never runs the statement. Plain `o` still
 starts a search. MongoDB history exposes only a command summary. MongoDB
 and REST entries cannot open as SQL drafts.
 

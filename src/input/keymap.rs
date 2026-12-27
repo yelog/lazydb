@@ -714,6 +714,17 @@ impl Keymap {
                     _ => None,
                 };
             }
+            if view.mode != SqlHistoryMode::Search
+                && event.code == KeyCode::Char('o')
+                && event.modifiers == KeyModifiers::CONTROL
+                && event.kind == KeyEventKind::Press
+                && view
+                    .selected_item()
+                    .and_then(|item| item.draft_sql(view.selected_detail))
+                    .is_some()
+            {
+                return Some(Action::SqlHistoryOpenDraft);
+            }
             if view.mode == SqlHistoryMode::Sql {
                 return match event.code {
                     KeyCode::Esc => Some(Action::SqlHistoryBackToBrowse),
@@ -742,10 +753,24 @@ impl Keymap {
                         crate::model::favorites::FavoriteAction::OpenSave,
                     ))
                 }
-                KeyCode::Char('o') if event.modifiers == KeyModifiers::CONTROL => {
-                    Some(Action::SqlHistoryOpenDraft)
+                KeyCode::Char('u')
+                    if event.modifiers == KeyModifiers::CONTROL
+                        && event.kind == KeyEventKind::Press
+                        && view.has_filters() =>
+                {
+                    Some(Action::SqlHistoryResetFilters)
+                }
+                KeyCode::Char('p')
+                    if event.modifiers == KeyModifiers::CONTROL
+                        && event.kind == KeyEventKind::Press
+                        && view.scope_target().is_some() =>
+                {
+                    Some(Action::SqlHistoryToggleProfile)
                 }
                 KeyCode::Char('y') => Some(Action::SqlHistoryCopy),
+                KeyCode::Tab if event.modifiers.is_empty() && event.kind == KeyEventKind::Press => {
+                    Some(Action::SqlHistoryToggleGroup(None))
+                }
                 KeyCode::Enter => Some(Action::SqlHistoryOpenDetail),
                 KeyCode::Char('f') => Some(Action::SqlHistoryCycleStatus),
                 KeyCode::Char('t') => Some(Action::SqlHistoryCycleTransaction),

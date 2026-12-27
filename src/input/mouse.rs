@@ -185,6 +185,39 @@ pub fn map_mouse(event: MouseEvent, ui: &UiState, app: &App) -> Option<Action> {
             _ => return None,
         }
     }
+    if app.omni.is_none()
+        && let Some(Overlay::SqlHistory(view)) = &app.overlay
+    {
+        if view.cleanup_pending || view.cleanup.is_some() {
+            return None;
+        }
+        if event.kind == MouseEventKind::Down(MouseButton::Left)
+            && let Some(HitTarget::Shortcut(keys)) = ui.target_at(event.column, event.row)
+        {
+            return crate::input::keymap::map_shortcut(keys, app);
+        }
+        if view.mode == crate::model::sql_history_view::SqlHistoryMode::Browse {
+            if view.error.is_some() {
+                return None;
+            }
+            return match event.kind {
+                MouseEventKind::Down(MouseButton::Left) => {
+                    match ui.target_at(event.column, event.row) {
+                        Some(HitTarget::SqlHistoryRow(index)) => {
+                            Some(Action::SqlHistorySelect(*index))
+                        }
+                        Some(HitTarget::SqlHistoryGroup(index)) => {
+                            Some(Action::SqlHistoryToggleGroup(Some(*index)))
+                        }
+                        _ => None,
+                    }
+                }
+                MouseEventKind::ScrollUp => Some(Action::SqlHistoryMove(-1)),
+                MouseEventKind::ScrollDown => Some(Action::SqlHistoryMove(1)),
+                _ => None,
+            };
+        }
+    }
     if app.overlay == Some(Overlay::CsvImport) {
         use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
         let key = match event.kind {
@@ -998,7 +1031,7 @@ pub fn map_mouse(event: MouseEvent, ui: &UiState, app: &App) -> Option<Action> {
                 HitTarget::NotificationHistoryRow(index) => {
                     Some(Action::NotificationHistorySelect(index))
                 }
-                HitTarget::SqlHistoryRow(index) => Some(Action::SqlHistorySelect(index)),
+                HitTarget::SqlHistoryRow(_) | HitTarget::SqlHistoryGroup(_) => None,
                 HitTarget::ExplorerRow(id) => {
                     if ui.track_explorer_click(&id, Instant::now()) {
                         Some(Action::ExplorerPrimary)
@@ -1873,6 +1906,7 @@ fn focus_at(ui: &UiState, column: u16, row: u16) -> Option<Focus> {
         | HitTarget::DataQueryInput(_)
         | HitTarget::RelationColumnResize { .. }
         | HitTarget::SqlHistoryRow(_)
+        | HitTarget::SqlHistoryGroup(_)
         | HitTarget::GridScrollbarThumb { .. }
         | HitTarget::GridScrollbarPage { .. } => Some(Focus::Results),
         HitTarget::ExplorerScrollbarPage { .. } | HitTarget::ExplorerScrollbarThumb { .. } => {

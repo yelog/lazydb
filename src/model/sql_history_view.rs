@@ -1,6 +1,29 @@
+use std::collections::{HashMap, HashSet};
+
 use uuid::Uuid;
 
-use super::{sql_history::ExecutionHistory, text_input::TextInput};
+use super::{
+    sql_history::{ExecutionHistory, HistoryLanguage},
+    text_input::TextInput,
+    workspace::Focus,
+};
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum HistoryRowKind {
+    Single,
+    Group {
+        count: usize,
+        expanded: bool,
+        mixed_outcomes: bool,
+    },
+    Detail,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct HistoryRow {
+    pub index: usize,
+    pub kind: HistoryRowKind,
+}
 
 /// Which part of the SQL History overlay currently owns keyboard input.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -25,10 +48,19 @@ pub struct SqlHistoryRequest {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SqlHistoryState {
     pub overlay_id: Uuid,
+    pub origin_focus: Option<Focus>,
+    /// Capture the target before moving focus to F7. No live session is required.
+    pub origin_profile: Option<Uuid>,
+    pub profile_filter: Option<Uuid>,
     pub cleanup_pending: bool,
-    pub cleanup: Option<crate::persistence::sql_history::CleanupPreview>,
+    // Only the cleanup confirmation needs this plan. Keep it out of every
+    // workspace overlay's inline storage.
+    pub cleanup: Option<Box<crate::persistence::sql_history::CleanupPreview>>,
     pub mode: SqlHistoryMode,
     pub selected_execution: Option<Uuid>,
+    /// A group and its newest statement share an execution id.
+    pub selected_detail: bool,
+    pub expanded_operations: HashSet<Uuid>,
     pub list_offset: usize,
     pub search: TextInput,
     pub status_filter: Option<crate::model::sql_history::HistoryExecutionStatus>,
@@ -56,10 +88,15 @@ impl SqlHistoryState {
     pub fn new() -> Self {
         Self {
             overlay_id: Uuid::new_v4(),
+            origin_focus: None,
+            origin_profile: None,
+            profile_filter: None,
             cleanup_pending: false,
             cleanup: None,
             mode: SqlHistoryMode::Browse,
             selected_execution: None,
+            selected_detail: false,
+            expanded_operations: HashSet::new(),
             list_offset: 0,
             search: TextInput::default(),
             status_filter: None,
@@ -78,6 +115,20 @@ impl SqlHistoryState {
         }
     }
 
+    pub(crate) fn scope_target(&self) -> Option<Uuid> {
+        self.profile_filter
+            .or(self.origin_profile)
+            .or_else(|| self.selected_item()?.profile_id)
+    }
+
+    pub(crate) fn has_filters(&self) -> bool {
+        self.profile_filter.is_some()
+            || self.database_filter.is_some()
+            || self.status_filter.is_some()
+            || self.transaction_filter.is_some()
+            || !self.search.value().is_empty()
+    }
+
     pub fn selected_item(&self) -> Option<&ExecutionHistory> {
         // A failed next page retains the earlier rows, but only the error is visible.
         if self.error.is_some() {
@@ -87,51 +138,182 @@ impl SqlHistoryState {
         self.items.iter().find(|item| item.execution_id == id)
     }
 
+    /// Keep the store's cursor and ordering intact. Only loaded, matching SQL
+    /// executions with a common operation and an explicit source can be folded.
+    pub(crate) fn rows(&self) -> Vec<HistoryRow> {
+        let mut groups: HashMap<Uuid, Vec<usize>> = HashMap::new();
+        let group_id = |item: &ExecutionHistory| {
+            (!item.operation_id.is_nil()
+                && !item.metadata_only
+                && item.language == HistoryLanguage::Sql
+                && item
+                    .source_sql
+                    .as_deref()
+                    .is_some_and(|sql| !sql.trim().is_empty()))
+            .then_some(item.operation_id)
+        };
+        for (index, item) in self.items.iter().enumerate() {
+            if let Some(id) = group_id(item) {
+                groups.entry(id).or_default().push(index);
+            }
+        }
+        groups.retain(|_, members| {
+            let first = &self.items[members[0]];
+            members.len() > 1
+                && members[1..].iter().all(|&index| {
+                    let item = &self.items[index];
+                    item.profile_id == first.profile_id
+                        && item.database == first.database
+                        && item.schema == first.schema
+                        && item.transaction_id == first.transaction_id
+                        && item.source_sql == first.source_sql
+                })
+        });
+        let mut rows = Vec::with_capacity(self.items.len());
+        for (index, item) in self.items.iter().enumerate() {
+            let Some(members) = group_id(item).and_then(|id| groups.get(&id)) else {
+                rows.push(HistoryRow {
+                    index,
+                    kind: HistoryRowKind::Single,
+                });
+                continue;
+            };
+            if index != members[0] {
+                continue;
+            }
+            // A last-page request runs COUNT before the page. The store breaks
+            // timestamp ties by UUID, which does not encode execution order.
+            let reordered;
+            let members = match members.as_slice() {
+                &[first, second]
+                    if item.requested_at == self.items[second].requested_at
+                        && item.is_count_step()
+                        && self.items[second].is_page_step() =>
+                {
+                    reordered = [second, first];
+                    &reordered[..]
+                }
+                members => members,
+            };
+            let index = members[0];
+            let item = &self.items[index];
+            let expanded = self.expanded_operations.contains(&item.operation_id);
+            rows.push(HistoryRow {
+                index,
+                kind: HistoryRowKind::Group {
+                    count: members.len(),
+                    expanded,
+                    mixed_outcomes: members[1..].iter().any(|&member| {
+                        let step = &self.items[member];
+                        step.status != item.status || step.certainty != item.certainty
+                    }),
+                },
+            });
+            if expanded {
+                rows.extend(members.iter().map(|&index| HistoryRow {
+                    index,
+                    kind: HistoryRowKind::Detail,
+                }));
+            }
+        }
+        rows
+    }
+
     pub fn visible_ids(&self) -> impl Iterator<Item = Uuid> + '_ {
-        self.items.iter().map(|item| item.execution_id)
+        self.rows()
+            .into_iter()
+            .map(|row| self.items[row.index].execution_id)
+    }
+
+    pub(crate) fn is_selected(&self, row: HistoryRow) -> bool {
+        self.selected_execution == Some(self.items[row.index].execution_id)
+            && self.selected_detail == (row.kind == HistoryRowKind::Detail)
     }
 
     pub fn select_index(&mut self, index: usize) -> bool {
-        let Some(item) = self.items.get(index) else {
+        let Some(&row) = self.rows().get(index) else {
             return false;
         };
-        let changed = self.selected_execution != Some(item.execution_id);
-        self.selected_execution = Some(item.execution_id);
-        if changed {
+        self.select_row(row);
+        true
+    }
+
+    fn select_row(&mut self, row: HistoryRow) {
+        if !self.is_selected(row) {
+            self.selected_execution = Some(self.items[row.index].execution_id);
+            self.selected_detail = row.kind == HistoryRowKind::Detail;
             self.sql_offset = 0;
             self.loaded_execution_id = None;
             self.mongo_detail_text = None;
         }
-        true
+    }
+
+    pub(crate) fn toggle_group(&mut self, index: Option<usize>) {
+        if self.error.is_some() || self.mode != SqlHistoryMode::Browse {
+            return;
+        }
+        let rows = self.rows();
+        let Some(row) = index.map_or_else(
+            || rows.iter().find(|&&row| self.is_selected(row)),
+            |index| rows.get(index),
+        ) else {
+            return;
+        };
+        if row.kind == HistoryRowKind::Single {
+            return;
+        }
+        let operation = self.items[row.index].operation_id;
+        let Some(&header) = rows.iter().find(|row| {
+            matches!(row.kind, HistoryRowKind::Group { .. })
+                && self.items[row.index].operation_id == operation
+        }) else {
+            return;
+        };
+        if !self.expanded_operations.remove(&operation) {
+            self.expanded_operations.insert(operation);
+        }
+        self.select_row(header);
     }
 
     pub fn move_selection(&mut self, delta: isize) -> bool {
-        if self.items.is_empty() {
+        let rows = self.rows();
+        if rows.is_empty() {
             self.selected_execution = None;
+            self.selected_detail = false;
             return false;
         }
-        let current = self
-            .selected_execution
-            .and_then(|id| self.items.iter().position(|item| item.execution_id == id))
+        let current = rows
+            .iter()
+            .position(|&row| self.is_selected(row))
             .unwrap_or(0);
         let next = if delta == isize::MIN {
             0
         } else if delta == isize::MAX {
-            self.items.len() - 1
+            rows.len() - 1
         } else {
-            (current as isize + delta).rem_euclid(self.items.len() as isize) as usize
+            (current as isize + delta).rem_euclid(rows.len() as isize) as usize
         };
-        self.select_index(next)
+        self.select_row(rows[next]);
+        true
     }
 
     pub fn reconcile_selection(&mut self) {
-        if self
-            .selected_execution
-            .is_some_and(|id| self.items.iter().any(|item| item.execution_id == id))
-        {
+        let rows = self.rows();
+        if rows.iter().any(|&row| self.is_selected(row)) {
             return;
         }
-        self.selected_execution = self.items.first().map(|item| item.execution_id);
+        // Appending the page step can turn a selected COUNT into a hidden member.
+        if let Some(selected) = self.selected_item()
+            && let Some(&header) = rows.iter().find(|row| {
+                matches!(row.kind, HistoryRowKind::Group { .. })
+                    && self.items[row.index].operation_id == selected.operation_id
+            })
+        {
+            self.select_row(header);
+            return;
+        }
+        self.selected_execution = rows.first().map(|row| self.items[row.index].execution_id);
+        self.selected_detail = false;
         self.list_offset = 0;
         self.sql_offset = 0;
         self.loaded_execution_id = None;
@@ -146,6 +328,8 @@ impl SqlHistoryState {
         self.in_flight = None;
         self.items.clear();
         self.selected_execution = None;
+        self.selected_detail = false;
+        self.expanded_operations.clear();
         self.list_offset = 0;
         self.sql_offset = 0;
         self.loaded_execution_id = None;
@@ -301,5 +485,109 @@ mod tests {
         assert!(state.complete(&page, vec![item(first, "one"), item(second, "two")], None));
         assert_eq!(state.items.len(), 2);
         assert_eq!(state.selected_execution, Some(first));
+    }
+
+    #[test]
+    fn equal_timestamp_count_then_page_uses_the_page_as_the_latest_step() {
+        use crate::persistence::sql_history::HistoryCursor;
+
+        let mut count = item(Uuid::from_u128(3), "SELECT COUNT(*) FROM (SELECT 1)");
+        count.source_sql = Some("SELECT 1".into());
+        let mut page = count.clone();
+        page.execution_id = Uuid::from_u128(2);
+        page.sql = "SELECT * FROM (SELECT 1) LIMIT 10".into();
+        let mut state = SqlHistoryState::new();
+        state.items = vec![item(Uuid::from_u128(4), "SELECT 2"), count.clone()];
+        state.select_index(1);
+        let next = state.request(Some(HistoryCursor {
+            requested_at: count.requested_at,
+            execution_id: count.execution_id,
+        }));
+        assert!(state.complete(&next, vec![page.clone()], None));
+        assert_eq!(state.selected_execution, Some(page.execution_id));
+        assert_eq!(state.items[1].execution_id, count.execution_id);
+        state.toggle_group(None);
+        assert!(state.move_selection(1));
+        assert_eq!(state.selected_item().unwrap().sql, page.sql);
+        assert!(state.move_selection(1));
+        assert_eq!(state.selected_item().unwrap().sql, count.sql);
+    }
+
+    #[test]
+    fn generated_steps_fold_across_history_pages_without_merging_reruns() {
+        use crate::persistence::sql_history::HistoryCursor;
+
+        let mut page = item(Uuid::new_v4(), "SELECT * FROM (SELECT 1) LIMIT 10");
+        page.source_sql = Some("SELECT 1".into());
+        let mut count = item(Uuid::new_v4(), "SELECT COUNT(*) FROM (SELECT 1)");
+        count.source_sql = page.source_sql.clone();
+        count.operation_id = page.operation_id;
+        let mut rerun = page.clone();
+        rerun.execution_id = Uuid::new_v4();
+        rerun.operation_id = Uuid::new_v4();
+        let mut state = SqlHistoryState::new();
+        state.begin_query();
+        let first = state.request(None);
+        let cursor = HistoryCursor {
+            requested_at: 0,
+            execution_id: rerun.execution_id,
+        };
+        state.complete(
+            &first,
+            vec![page.clone(), rerun.clone()],
+            Some(cursor.clone()),
+        );
+        state.select_index(1);
+        let next = state.request(Some(cursor));
+        state.complete(&next, vec![count.clone()], None);
+        assert_eq!(state.items.len(), 3);
+        assert_eq!(
+            state.visible_ids().collect::<Vec<_>>(),
+            [page.execution_id, rerun.execution_id]
+        );
+        assert_eq!(state.selected_execution, Some(rerun.execution_id));
+        state.toggle_group(Some(0));
+        assert!(state.select_index(2));
+        assert_eq!(state.selected_execution, Some(count.execution_id));
+        assert!(state.selected_detail);
+        state.toggle_group(None);
+        assert_eq!(state.selected_execution, Some(page.execution_id));
+        assert!(!state.selected_detail);
+        state.toggle_group(None);
+        state.begin_query();
+        assert!(state.expanded_operations.is_empty());
+    }
+
+    #[test]
+    fn ambiguous_old_redacted_and_non_sql_records_stay_separate() {
+        let mut first = item(Uuid::new_v4(), "page");
+        first.source_sql = Some("SELECT 1".into());
+        let mut second = first.clone();
+        second.execution_id = Uuid::new_v4();
+        for edit in [
+            (|row: &mut ExecutionHistory| row.profile_id = Some(Uuid::new_v4()))
+                as fn(&mut ExecutionHistory),
+            |row| row.source_sql = None,
+            |row| row.source_sql = Some("SELECT 2".into()),
+            |row| row.transaction_id = Some(Uuid::new_v4()),
+            |row| row.metadata_only = true,
+            |row| row.language = HistoryLanguage::Rest,
+            |row| row.language = HistoryLanguage::Mongo,
+        ] {
+            let mut different = second.clone();
+            edit(&mut different);
+            let state = SqlHistoryState {
+                items: vec![first.clone(), different],
+                ..Default::default()
+            };
+            assert_eq!(state.visible_ids().count(), 2);
+        }
+        first.operation_id = Uuid::nil();
+        second.operation_id = Uuid::nil();
+        let state = SqlHistoryState {
+            items: vec![first, second],
+            ..Default::default()
+        };
+        assert_eq!(state.visible_ids().count(), 2);
     }
 }

@@ -1,7 +1,9 @@
 use chrono::{DateTime, Local};
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::{
     Frame,
-    layout::{Constraint, Layout, Rect},
+    buffer::CellWidth,
+    layout::{Alignment, Constraint, Layout, Rect},
     style::{Modifier, Style},
     text::{Line, Span},
     widgets::{Block, Borders, Clear, Paragraph},
@@ -16,10 +18,15 @@ use crate::{
             ExecutionHistory, HistoryExecutionStatus, HistoryLanguage, HistoryResultCertainty,
             error_category_name,
         },
-        sql_history_view::{SqlHistoryMode, SqlHistoryState},
+        sql_history_view::{HistoryRow, HistoryRowKind, SqlHistoryMode, SqlHistoryState},
     },
     sql::SqlStatementKind,
-    ui::{HitRegion, HitTarget, render_text_input, sql_preview, theme::Theme},
+    ui::{
+        HitRegion, HitTarget, render_text_input,
+        shortcut_hints::{self, ShortcutHint},
+        sql_preview,
+        theme::Theme,
+    },
 };
 
 pub(crate) fn render(
@@ -30,6 +37,9 @@ pub(crate) fn render(
     theme: Theme,
     state: &mut super::UiState,
 ) {
+    // The history overlay owns its shortcuts. Underlying workspace buttons
+    // must not dispatch a different command in the history keymap.
+    state.hit_regions.clear();
     let popup = super::centered(
         area,
         area.width.saturating_sub(4).min(150),
@@ -93,7 +103,7 @@ pub(crate) fn render(
         .sql_history_kind_cache
         .begin(view.overlay_id, view.query_generation);
 
-    let header_height = 1;
+    let header_height = if inner.height >= 8 { 2 } else { 1 };
     let footer_height = 1;
     let content = Layout::vertical([
         Constraint::Length(header_height),
@@ -101,51 +111,127 @@ pub(crate) fn render(
         Constraint::Length(footer_height),
     ])
     .split(inner);
-    render_header(frame, content[0], view, theme, state);
-    render_content(frame, content[1], app, view, theme, state);
-    let actions: &[(&str, &str)] = match view.mode {
-        SqlHistoryMode::Sql => &[("Esc", "back"), ("↑↓", "scroll")],
-        SqlHistoryMode::Search => &[("Enter", "browse"), ("Esc", "back")],
-        SqlHistoryMode::Browse if view.error.is_some() => &[("r", "retry"), ("Esc", "close")],
-        SqlHistoryMode::Browse => &[
-            ("Enter", "details"),
-            ("Ctrl-d", "cleanup"),
-            ("y", "copy"),
-            ("Ctrl-o", "new draft"),
-            ("Ctrl-b", "favorite"),
-            ("/", "search"),
-            ("Esc", "close"),
-            ("PgDn", "more"),
-        ],
-    };
-    let footer = actions
+    render_header(frame, content[0], app, view, theme, state);
+    let rows = view.rows();
+    render_content(frame, content[1], app, view, &rows, theme, state);
+    let toggle = match rows
         .iter()
-        .filter(|(key, _)| {
-            if *key == "y" && view.selected_item().is_some_and(|item| item.metadata_only) {
-                return false;
+        .find(|&&row| view.is_selected(row))
+        .map(|row| row.kind)
+    {
+        Some(HistoryRowKind::Group {
+            expanded: false, ..
+        }) => "expand",
+        Some(HistoryRowKind::Group { .. } | HistoryRowKind::Detail) => "collapse",
+        _ => "",
+    };
+    let mut hints = Vec::new();
+    let selected = view.selected_item();
+    let reusable = selected.filter(|item| item.draft_sql(view.selected_detail).is_some());
+    let escape = match view.mode {
+        SqlHistoryMode::Sql => {
+            if let Some(item) = reusable {
+                hints.push(ctrl(
+                    'o',
+                    if item.source_sql.is_some() && !view.selected_detail {
+                        "draft original"
+                    } else {
+                        "new draft"
+                    },
+                ));
             }
-            !matches!(*key, "Ctrl-o" | "Ctrl-b")
-                || view
-                    .selected_item()
-                    .and_then(ExecutionHistory::draft_sql)
-                    .is_some()
-        })
-        .flat_map(|(key, label)| {
-            [
-                Span::styled(format!(" {key} "), Style::new().fg(theme.action)),
-                Span::raw(format!("{label} ")),
-            ]
-        })
-        .collect::<Vec<_>>();
-    frame.render_widget(
-        Paragraph::new(Line::from(footer)).style(Style::new().fg(theme.muted)),
-        content[2],
+            hints.push(ShortcutHint::new("↑↓", "scroll"));
+            "back"
+        }
+        SqlHistoryMode::Search => {
+            hints.push(key(KeyCode::Enter, "Enter", "browse"));
+            "back"
+        }
+        SqlHistoryMode::Browse if view.error.is_some() => {
+            hints.push(key(KeyCode::Char('r'), "r", "retry"));
+            "close"
+        }
+        SqlHistoryMode::Browse => {
+            if let Some(item) = selected {
+                if !toggle.is_empty() {
+                    hints.push(key(KeyCode::Tab, "Tab", toggle));
+                }
+                if reusable.is_some() {
+                    hints.push(ctrl('o', "new draft"));
+                }
+                hints.push(key(KeyCode::Enter, "Enter", "details"));
+                if !item.metadata_only {
+                    hints.push(key(KeyCode::Char('y'), "y", "copy"));
+                }
+                if reusable.is_some() && !view.loading {
+                    hints.push(ctrl('b', "favorite"));
+                }
+            }
+            if header_height == 1 && view.has_filters() {
+                hints.push(ctrl('u', "reset"));
+            }
+            hints.push(key(KeyCode::Char('/'), "/", "search"));
+            if view.next_cursor.is_some() && !view.loading {
+                hints.push(key(KeyCode::PageDown, "PgDn", "more"));
+            }
+            hints.push(ctrl('d', "cleanup"));
+            "close"
+        }
+    };
+    shortcut_hints::fit_with_trailing(
+        &mut hints,
+        Some(key(KeyCode::Esc, "Esc", escape)),
+        content[2].width,
     );
+    shortcut_hints::render_interactive(
+        frame,
+        content[2],
+        &hints,
+        theme,
+        theme.surface_raised,
+        Alignment::Left,
+        state,
+    );
+}
+
+fn key(code: KeyCode, key: &'static str, label: &'static str) -> ShortcutHint<'static> {
+    ShortcutHint::with_keys(key, label, [KeyEvent::new(code, KeyModifiers::NONE)])
+}
+
+fn ctrl(ch: char, label: &'static str) -> ShortcutHint<'static> {
+    ShortcutHint::with_keys(
+        format!("Ctrl-{ch}"),
+        label,
+        [KeyEvent::new(KeyCode::Char(ch), KeyModifiers::CONTROL)],
+    )
+}
+
+fn profile_name(app: &App, id: uuid::Uuid, width: u16) -> String {
+    if let Some(profile) = app.profiles.iter().find(|p| p.id == id) {
+        super::target_label::connection(profile, &app.profiles, width)
+    } else {
+        super::target_label::middle(&format!("Missing #{:08x}", id.as_fields().0), width)
+    }
+}
+
+fn recorded_location(app: &App, item: &ExecutionHistory) -> String {
+    if item.metadata_only {
+        return String::new();
+    }
+    let driver = item
+        .profile_id
+        .and_then(|id| app.profiles.iter().find(|p| p.id == id));
+    super::target_label::location(
+        driver.map(|p| p.kind),
+        item.database.as_deref().unwrap_or_default(),
+        item.schema.as_deref(),
+    )
 }
 
 fn render_header(
     frame: &mut Frame<'_>,
     area: Rect,
+    app: &App,
     view: &SqlHistoryState,
     theme: Theme,
     state: &mut super::UiState,
@@ -156,13 +242,90 @@ fn render_header(
     let transaction = view
         .transaction_filter
         .map_or("all", |value| format_transaction(value));
-    let header = Layout::horizontal([
-        Constraint::Min(12),
-        Constraint::Length((status.len() + transaction.len() + 24).min(area.width as usize) as u16),
-    ])
-    .split(area);
-    let search_area = header[0];
-    let filters_area = header[1];
+    let browsing = view.mode == SqlHistoryMode::Browse && view.error.is_none();
+    let search_area = Rect::new(area.x, area.y, area.width, 1);
+    if area.height > 1 {
+        let filter = |key: char, value: &str| {
+            if browsing {
+                ShortcutHint::with_keys(
+                    key.to_string(),
+                    value.to_owned(),
+                    [KeyEvent::new(KeyCode::Char(key), KeyModifiers::NONE)],
+                )
+            } else {
+                ShortcutHint::new(key.to_string(), value.to_owned())
+            }
+        };
+        let reset = browsing && view.has_filters();
+        let mut filters = if reset && area.width < 56 {
+            vec![filter('f', status), filter('t', transaction)]
+        } else {
+            vec![
+                filter('f', &format!("status {status}")),
+                filter('t', &format!("txn {transaction}")),
+            ]
+        };
+        if reset {
+            filters.push(ctrl('u', "reset"));
+        }
+        shortcut_hints::render_interactive(
+            frame,
+            Rect::new(area.x + 1, area.y + 1, area.width.saturating_sub(1), 1),
+            &filters,
+            theme,
+            theme.surface_raised,
+            Alignment::Left,
+            state,
+        );
+    }
+    let scope_width = if view.scope_target().is_some() {
+        (area.width / 2)
+            .clamp(30, 62)
+            .min(area.width.saturating_sub(12))
+    } else {
+        0
+    };
+    let [search_area, scope_area] =
+        Layout::horizontal([Constraint::Min(12), Constraint::Length(scope_width)])
+            .areas(search_area);
+    if let Some(profile) = view.scope_target() {
+        let (prefix, suffix) = if view.profile_filter.is_some() {
+            ("Only ", if browsing { " · Ctrl-p All" } else { "" })
+        } else {
+            (
+                if browsing {
+                    "All · Ctrl-p "
+                } else {
+                    "All connections"
+                },
+                "",
+            )
+        };
+        let name = if browsing || view.profile_filter.is_some() {
+            profile_name(
+                app,
+                profile,
+                scope_width.saturating_sub(prefix.cell_width() + suffix.cell_width()),
+            )
+        } else {
+            String::new()
+        };
+        frame.render_widget(
+            Paragraph::new(format!("{prefix}{name}{suffix}"))
+                .alignment(Alignment::Right)
+                .style(Style::new().fg(if browsing { theme.action } else { theme.muted })),
+            scope_area,
+        );
+        if browsing {
+            state.hit_regions.push(HitRegion {
+                area: scope_area,
+                target: HitTarget::Shortcut(vec![KeyEvent::new(
+                    KeyCode::Char('p'),
+                    KeyModifiers::CONTROL,
+                )]),
+            });
+        }
+    }
     if view.mode == SqlHistoryMode::Search {
         render_text_input(
             frame,
@@ -174,7 +337,7 @@ fn render_header(
         );
     } else {
         let query = if view.search.value().is_empty() {
-            "Search: all SQL".to_owned()
+            "/ Search history".to_owned()
         } else {
             format!(
                 "Search: {}",
@@ -189,13 +352,15 @@ fn render_header(
             search_area,
         );
     }
-    frame.render_widget(
-        Paragraph::new(Span::styled(
-            format!("status: {status}  transaction: {transaction}"),
-            Style::new().fg(theme.muted),
-        )),
-        filters_area,
-    );
+    if browsing {
+        state.hit_regions.push(HitRegion {
+            area: search_area,
+            target: HitTarget::Shortcut(vec![KeyEvent::new(
+                KeyCode::Char('/'),
+                KeyModifiers::NONE,
+            )]),
+        });
+    }
 }
 
 fn render_content(
@@ -203,6 +368,7 @@ fn render_content(
     area: Rect,
     app: &App,
     view: &SqlHistoryState,
+    rows: &[HistoryRow],
     theme: Theme,
     state: &mut super::UiState,
 ) {
@@ -217,15 +383,15 @@ fn render_content(
     }
     if area.width < 92 {
         return if view.mode == SqlHistoryMode::Sql {
-            render_detail(frame, area, app, view, theme, state)
+            render_detail(frame, area, app, view, rows, theme, state)
         } else {
-            render_list(frame, area, app, view, theme, state)
+            render_list(frame, area, app, view, rows, theme, state)
         };
     }
     let split =
         Layout::horizontal([Constraint::Percentage(60), Constraint::Percentage(40)]).split(area);
-    render_list(frame, split[0], app, view, theme, state);
-    render_detail(frame, split[1], app, view, theme, state);
+    render_list(frame, split[0], app, view, rows, theme, state);
+    render_detail(frame, split[1], app, view, rows, theme, state);
 }
 
 fn render_list(
@@ -233,40 +399,56 @@ fn render_list(
     area: Rect,
     app: &App,
     view: &SqlHistoryState,
+    rows: &[HistoryRow],
     theme: Theme,
     state: &mut super::UiState,
 ) {
     let block = Block::default()
         .borders(Borders::ALL)
         .border_style(Style::new().fg(theme.border))
-        .title(" SQL / MONGO ");
+        .title(" SQL / MONGO / REST ");
     let inner = block.inner(area);
     frame.render_widget(block, area);
-    const TYPE_WIDTH: u16 = 6;
-    let has_type_column = inner.width > TYPE_WIDTH;
-    let content_x = inner
-        .x
-        .saturating_add(if has_type_column { TYPE_WIDTH } else { 0 });
-    let content_width = inner
-        .width
-        .saturating_sub(if has_type_column { TYPE_WIDTH } else { 0 });
+    let type_width = if view
+        .items
+        .iter()
+        .any(|item| item.language != HistoryLanguage::Sql)
+    {
+        8
+    } else {
+        6
+    };
+    let type_width = if inner.width > type_width {
+        type_width
+    } else {
+        0
+    };
+    let content_x = inner.x.saturating_add(type_width);
+    let content_width = inner.width.saturating_sub(type_width);
     let mut visible_ids = HashSet::new();
     let mut y = inner.y;
     // Reserve room for the selected execution even with three-line previews.
-    let selected = view
-        .items
+    let selected = rows
         .iter()
-        .position(|item| Some(item.execution_id) == view.selected_execution)
+        .position(|&row| view.is_selected(row))
         .unwrap_or_default();
     let offset = view
         .list_offset
         .min(selected)
         .max(selected.saturating_sub(inner.height.saturating_sub(2) as usize / 4));
-    for (index, item) in view.items.iter().enumerate().skip(offset) {
+    for (index, &row) in rows.iter().enumerate().skip(offset) {
         if y >= inner.bottom() {
             break;
         }
-        let selected = view.selected_execution == Some(item.execution_id);
+        let item = &view.items[row.index];
+        let selected = view.is_selected(row);
+        let detail = row.kind == HistoryRowKind::Detail;
+        let sql = item.row_sql(detail);
+        let preview_id = if matches!(row.kind, HistoryRowKind::Group { .. }) {
+            item.operation_id
+        } else {
+            item.execution_id
+        };
         let remaining = inner.bottom().saturating_sub(y);
         if remaining < 2 {
             break;
@@ -274,12 +456,8 @@ fn render_list(
         let dialect = app.sql_history_dialect(item.profile_id);
         let kind = (!item.metadata_only
             && item.language == crate::model::sql_history::HistoryLanguage::Sql)
-            .then(|| {
-                state
-                    .sql_history_kind_cache
-                    .kind(item.execution_id, item.display_sql(), dialect)
-            });
-        visible_ids.insert(item.execution_id);
+            .then(|| state.sql_history_kind_cache.kind(preview_id, sql, dialect));
+        visible_ids.insert(preview_id);
         let preview_height = remaining.saturating_sub(1).min(3);
         let lines = if item.metadata_only {
             vec![Line::raw("Metadata only · SQL not recorded")]
@@ -299,28 +477,44 @@ fn render_list(
                 .map(|line| Line::raw(crate::security::sanitize_terminal_text(line)))
                 .collect()
         } else {
-            sql_preview::lines_without_line_numbers(
-                item.display_sql(),
-                dialect,
-                content_width as usize,
-                theme,
-            )
+            sql_preview::lines_without_line_numbers(sql, dialect, content_width as usize, theme)
         };
         let shown = lines
             .into_iter()
             .take(preview_height as usize)
             .collect::<Vec<_>>();
-        let metadata = Line::from(Span::styled(
-            format!(
-                "{}{} · {} · {} · {}",
-                if selected { "> " } else { "  " },
-                item.source_label(),
-                execution_status(item),
-                format_timestamp(item.requested_at),
-                item.database.as_deref().unwrap_or("—")
-            ),
-            Style::new().fg(theme.muted),
-        ));
+        let source = match row.kind {
+            HistoryRowKind::Group { count, .. } => format!("Original SQL · {count} steps"),
+            _ => item.source_label(detail).to_owned(),
+        };
+        let status = match row.kind {
+            HistoryRowKind::Group {
+                mixed_outcomes: true,
+                ..
+            } => "mixed outcomes",
+            _ => execution_status(item),
+        };
+        let marker = if selected { "> " } else { "  " };
+        let mut meta = format!("{marker}{source} · {status}");
+        if let Some(id) = item.profile_id {
+            let available = content_width.saturating_sub(meta.cell_width() + 3);
+            if available >= 9 {
+                meta.push_str(" · ");
+                meta.push_str(&profile_name(app, id, available.min(24)));
+            }
+        }
+        let location = recorded_location(app, item);
+        let available = content_width.saturating_sub(meta.cell_width() + 3);
+        if !location.is_empty() && available >= location.cell_width().min(8) {
+            meta.push_str(" · ");
+            meta.push_str(&super::target_label::middle(&location, available));
+        }
+        let time = format_timestamp(item.requested_at);
+        if meta.cell_width() + 3 + time.cell_width() <= content_width {
+            meta.push_str(" · ");
+            meta.push_str(&time);
+        }
+        let metadata = Line::from(Span::styled(meta, Style::new().fg(theme.muted)));
         let row_height = shown.len().max(1) as u16 + 1;
         if y.saturating_add(row_height) > inner.bottom() {
             break;
@@ -336,7 +530,7 @@ fn render_list(
             theme.surface_raised
         });
         frame.render_widget(Paragraph::new(" ").style(row_style), row_area);
-        if has_type_column {
+        if type_width != 0 {
             frame.render_widget(
                 Paragraph::new(Span::styled(
                     if item.language == crate::model::sql_history::HistoryLanguage::Mongo {
@@ -353,7 +547,25 @@ fn render_list(
                     },
                 ))
                 .style(row_style),
-                Rect::new(inner.x, y, TYPE_WIDTH, 1),
+                Rect::new(inner.x, y, type_width, 1),
+            );
+            let marker = Rect::new(inner.x, y + row_height - 1, type_width, 1);
+            let symbol = match row.kind {
+                HistoryRowKind::Group { expanded, .. } => {
+                    if view.mode == SqlHistoryMode::Browse {
+                        state.hit_regions.push(HitRegion {
+                            area: marker,
+                            target: HitTarget::SqlHistoryGroup(index),
+                        });
+                    }
+                    if expanded { " [-]" } else { " [+]" }
+                }
+                HistoryRowKind::Detail => "   ↳",
+                HistoryRowKind::Single => "",
+            };
+            frame.render_widget(
+                Paragraph::new(symbol).style(row_style.fg(theme.action)),
+                marker,
             );
         }
         for (line_index, line) in shown.into_iter().enumerate() {
@@ -382,7 +594,14 @@ fn render_list(
     if view.loading && view.items.is_empty() {
         frame.render_widget(Paragraph::new(" Loading…"), inner);
     } else if view.items.is_empty() && view.error.is_none() {
-        frame.render_widget(Paragraph::new(" No execution history"), inner);
+        let message = if view.has_filters() && view.mode == SqlHistoryMode::Search {
+            " No matches · edit search or press Enter"
+        } else if view.has_filters() {
+            " No matches · Ctrl-u reset filters"
+        } else {
+            " No execution history"
+        };
+        frame.render_widget(Paragraph::new(message), inner);
     }
 }
 
@@ -415,13 +634,23 @@ fn render_detail(
     area: Rect,
     app: &App,
     view: &SqlHistoryState,
+    rows: &[HistoryRow],
     theme: Theme,
     state: &mut super::UiState,
 ) {
+    // A group retains the newest execution for the detail pane. Its status
+    // and elapsed time describe only that step.
+    let grouped = rows
+        .iter()
+        .any(|&row| view.is_selected(row) && matches!(row.kind, HistoryRowKind::Group { .. }));
     let block = Block::default()
         .borders(Borders::ALL)
         .border_style(Style::new().fg(theme.border))
-        .title(" DETAILS ");
+        .title(if grouped {
+            " LATEST STEP "
+        } else {
+            " DETAILS "
+        });
     let inner = block.inner(area);
     frame.render_widget(block, area);
     let Some(item) = view.selected_item() else {
@@ -445,8 +674,29 @@ fn render_detail(
             Style::new().fg(theme.warning),
         ));
     }
+    let profile = item
+        .profile_id
+        .and_then(|id| app.profiles.iter().find(|p| p.id == id));
+    let driver = profile.map_or(String::new(), |p| {
+        format!(
+            " · {}",
+            crate::db::descriptor::descriptor(p.kind).display_name
+        )
+    });
+    let target = item.profile_id.map_or_else(
+        || "—".to_owned(),
+        |id| {
+            profile_name(
+                app,
+                id,
+                inner.width.saturating_sub(11 + driver.cell_width()),
+            )
+        },
+    );
+    let location = recorded_location(app, item);
     let info = vec![
         status,
+        Line::from(format!("Profile    {target}{driver}")),
         Line::from(format!(
             "Txn        {}",
             format_transaction(item.transaction_outcome)
@@ -462,11 +712,11 @@ fn render_detail(
         )),
         Line::from(format!(
             "Database   {}",
-            item.database.as_deref().unwrap_or("—")
-        )),
-        Line::from(format!(
-            "Schema     {}",
-            item.schema.as_deref().unwrap_or("—")
+            if location.is_empty() {
+                "—".into()
+            } else {
+                super::target_label::middle(&location, inner.width.saturating_sub(11))
+            }
         )),
         Line::from(format!(
             "Rows       {}",

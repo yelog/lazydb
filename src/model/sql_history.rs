@@ -114,11 +114,33 @@ impl ExecutionHistory {
         self.source_sql.as_deref().unwrap_or(&self.sql)
     }
 
-    pub(crate) fn source_label(&self) -> &'static str {
+    pub(crate) fn row_sql(&self, detail: bool) -> &str {
+        if detail && !self.metadata_only {
+            &self.sql
+        } else {
+            self.display_sql()
+        }
+    }
+
+    pub(crate) fn is_count_step(&self) -> bool {
+        self.sql
+            .split_ascii_whitespace()
+            .nth(1)
+            .is_some_and(|projection| projection.eq_ignore_ascii_case("COUNT(*)"))
+    }
+
+    pub(crate) fn is_page_step(&self) -> bool {
+        self.sql.split_ascii_whitespace().nth(1) == Some("*")
+    }
+
+    pub(crate) fn source_label(&self, detail: bool) -> &'static str {
         if self.metadata_only {
             return "Metadata only";
         }
         match self.language {
+            HistoryLanguage::Sql if detail && self.is_count_step() => "Count SQL",
+            HistoryLanguage::Sql if detail && self.is_page_step() => "Page SQL",
+            HistoryLanguage::Sql if detail => "Executed SQL",
             HistoryLanguage::Sql if self.source_sql.is_some() => "Original SQL",
             HistoryLanguage::Sql => "Archived SQL",
             HistoryLanguage::Rest => "REST request",
@@ -126,9 +148,9 @@ impl ExecutionHistory {
         }
     }
 
-    pub(crate) fn draft_sql(&self) -> Option<&str> {
-        (self.language == HistoryLanguage::Sql && !self.display_sql().trim().is_empty())
-            .then(|| self.display_sql())
+    pub(crate) fn draft_sql(&self, detail: bool) -> Option<&str> {
+        let sql = self.row_sql(detail);
+        (self.language == HistoryLanguage::Sql && !sql.trim().is_empty()).then_some(sql)
     }
 }
 

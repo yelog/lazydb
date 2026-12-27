@@ -166,7 +166,9 @@ impl App {
         match &self.overlay {
             Some(Overlay::SqlHistory(view)) => {
                 let Some(item) = view.selected_item().filter(|i| {
-                    view.mode == SqlHistoryMode::Browse && !view.loading && i.draft_sql().is_some()
+                    view.mode == SqlHistoryMode::Browse
+                        && !view.loading
+                        && i.draft_sql(view.selected_detail).is_some()
                 }) else {
                     self.notify_warning(
                         "SQL favorites",
@@ -174,12 +176,12 @@ impl App {
                     );
                     return vec![];
                 };
-                save.source = if item.source_sql.is_some() {
-                    "Original SQL"
-                } else {
+                save.source = if item.source_sql.is_none() {
                     "Archived SQL · may include pagination"
+                } else {
+                    item.source_label(view.selected_detail)
                 };
-                save.statement = item.draft_sql().map(str::to_owned);
+                save.statement = item.draft_sql(view.selected_detail).map(str::to_owned);
                 if let Some(Overlay::SqlHistory(view)) = self.overlay.take() {
                     save.history = Some(view);
                 }

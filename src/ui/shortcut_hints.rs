@@ -454,6 +454,27 @@ fn visible_width(hints: &[ShortcutHint<'_>], count: usize) -> usize {
         + count.saturating_sub(1) * SEPARATOR.len()
 }
 
+/// Keep whole actions, in priority order, reserving room for a trailing
+/// shortcut. A long custom binding should not hide shorter actions after it.
+pub(super) fn fit_with_trailing<'a>(
+    hints: &mut Vec<ShortcutHint<'a>>,
+    trailing: Option<ShortcutHint<'a>>,
+    width: u16,
+) {
+    let mut remaining = usize::from(width);
+    let mut fits = |hint: &ShortcutHint<'_>| {
+        let item = visible_width(std::slice::from_ref(hint), 1);
+        if item > remaining {
+            return false;
+        }
+        remaining = remaining.saturating_sub(item + SEPARATOR.len());
+        true
+    };
+    let trailing = trailing.filter(&mut fits);
+    hints.retain(fits);
+    hints.extend(trailing);
+}
+
 fn separator_span(theme: Theme, background: Color) -> Span<'static> {
     Span::styled(SEPARATOR, Style::new().fg(theme.muted).bg(background))
 }

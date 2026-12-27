@@ -1017,6 +1017,7 @@ impl App {
                 search: (!view.search.value().is_empty()).then(|| view.search.value().to_owned()),
                 status: view.status_filter,
                 transaction_outcome: view.transaction_filter,
+                profile_id: view.profile_filter,
                 database: view.database_filter.clone(),
             },
         }]
@@ -6437,23 +6438,21 @@ impl App {
                 // prompt are readable. Copy feedback can still appear here.
                 self.notifications.dismiss_all_live();
                 let mut view = crate::model::sql_history_view::SqlHistoryState::new();
-                let overlay_id = view.overlay_id;
-                let generation = view.begin_query();
-                view.request(None);
+                view.origin_focus = Some(self.focus);
+                view.origin_profile = if self.focus == Focus::Explorer {
+                    self.explorer
+                        .normalized
+                        .selected
+                        .as_ref()
+                        .and_then(|node| node.profile_id())
+                } else {
+                    self.tabs
+                        .get(self.active_tab)
+                        .and_then(WorkspaceTab::profile_id)
+                };
                 self.overlay = Some(Overlay::SqlHistory(view));
                 self.focus = Focus::Results;
-                vec![Command::LoadSqlHistory {
-                    overlay_id,
-                    generation,
-                    request: crate::persistence::sql_history::HistoryPageRequest {
-                        limit: 100,
-                        cursor: None,
-                        search: None,
-                        status: None,
-                        transaction_outcome: None,
-                        database: None,
-                    },
-                }]
+                self.load_sql_history_overlay(false)
             }
             Action::SqlHistoryOpenDetail => {
                 if matches!(&self.overlay, Some(Overlay::SqlHistory(view)) if view.selected_item().is_some())
@@ -6477,7 +6476,7 @@ impl App {
                     && let Some(item) = view.selected_item().filter(|item| !item.metadata_only)
                 {
                     return vec![Command::WriteClipboard(ClipboardPayload {
-                        description: item.source_label().into(),
+                        description: item.source_label(view.selected_detail).into(),
                         text: if item.language == crate::model::sql_history::HistoryLanguage::Mongo
                         {
                             format!(
@@ -6486,7 +6485,7 @@ impl App {
                                 item.mongo_command.as_deref().unwrap_or("command")
                             )
                         } else {
-                            item.display_sql().to_owned()
+                            item.row_sql(view.selected_detail).to_owned()
                         },
                         sensitive: false,
                     })];
@@ -6500,7 +6499,7 @@ impl App {
                 let Some(item) = view.selected_item() else {
                     return Vec::new();
                 };
-                let Some(sql) = item.draft_sql() else {
+                let Some(sql) = item.draft_sql(view.selected_detail) else {
                     self.notify_warning(
                         "History",
                         "Only a saved SQL statement can open as a draft",
@@ -6508,7 +6507,7 @@ impl App {
                     return Vec::new();
                 };
                 let sql = sql.to_owned();
-                let source = item.source_label();
+                let source = item.source_label(view.selected_detail);
                 self.editor.close_console(view.editor_session_id);
                 self.overlay = None;
                 self.open_detached_sql_draft(self.next_console_name(), &sql);
@@ -6523,6 +6522,13 @@ impl App {
                     view.select_index(index);
                     self.sync_sql_history_editor();
                     return Vec::new();
+                }
+                Vec::new()
+            }
+            Action::SqlHistoryToggleGroup(index) => {
+                if let Some(Overlay::SqlHistory(view)) = self.overlay.as_mut() {
+                    view.toggle_group(index);
+                    self.sync_sql_history_editor();
                 }
                 Vec::new()
             }
@@ -6591,6 +6597,31 @@ impl App {
                 }
                 Vec::new()
             }
+            Action::SqlHistoryToggleProfile | Action::SqlHistoryResetFilters => {
+                if let Some(Overlay::SqlHistory(view)) = self.overlay.as_mut()
+                    && view.mode == crate::model::sql_history_view::SqlHistoryMode::Browse
+                    && !view.cleanup_pending
+                    && view.cleanup.is_none()
+                    && view.error.is_none()
+                {
+                    if matches!(action, Action::SqlHistoryResetFilters) {
+                        if !view.has_filters() {
+                            return Vec::new();
+                        }
+                        view.profile_filter = None;
+                        view.database_filter = None;
+                        view.status_filter = None;
+                        view.transaction_filter = None;
+                        view.search.clear();
+                    } else if let Some(profile) = view.scope_target() {
+                        view.profile_filter = view.profile_filter.is_none().then_some(profile);
+                    } else {
+                        return Vec::new();
+                    }
+                    return self.load_sql_history_overlay(false);
+                }
+                Vec::new()
+            }
             Action::SqlHistoryCycleStatus | Action::SqlHistoryCycleTransaction => {
                 if let Some(Overlay::SqlHistory(view)) = self.overlay.as_mut() {
                     if matches!(action, Action::SqlHistoryCycleStatus) {
@@ -6643,7 +6674,7 @@ impl App {
                         else {
                             return vec![];
                         };
-                        CleanupRequest::Confirm(preview)
+                        CleanupRequest::Confirm(*preview)
                     }
                     _ => {
                         view.cleanup = None;
@@ -6666,7 +6697,7 @@ impl App {
                     view.cleanup_pending = false;
                     current = true;
                     if let Ok(CleanupResult::Review(plan)) = result {
-                        view.cleanup = Some(plan);
+                        view.cleanup = Some(Box::new(plan));
                         return vec![];
                     }
                 }
@@ -8484,6 +8515,9 @@ impl App {
                 if matches!(self.overlay, Some(Overlay::SqlHistory(_))) {
                     if let Some(Overlay::SqlHistory(view)) = self.overlay.take() {
                         self.editor.close_console(view.editor_session_id);
+                        if let Some(focus) = view.origin_focus {
+                            self.focus = focus;
+                        }
                     }
                     return Vec::new();
                 }

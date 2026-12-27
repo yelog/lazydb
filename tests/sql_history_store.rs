@@ -80,10 +80,11 @@ async fn mongo_history_stores_only_command_summary_and_survives_sql_history_pagi
         .await
         .unwrap();
     let id = Uuid::new_v4();
+    let profile = Uuid::new_v4();
     store
         .insert_mongo_summary(&lazydb::model::sql_history::MongoCommandHistory {
             execution_id: id,
-            profile_id: Uuid::new_v4(),
+            profile_id: profile,
             database: "app".into(),
             command_name: "find".into(),
             status: HistoryExecutionStatus::Running,
@@ -113,6 +114,24 @@ async fn mongo_history_stores_only_command_summary_and_survives_sql_history_pagi
     assert_eq!(detail.source_sql, None);
     assert!(!detail.sql.contains("filter"));
     assert_eq!(detail.returned_rows, Some(3));
+    let mut other = history(Uuid::new_v4(), "SELECT 'find'");
+    other.profile_id = Some(Uuid::new_v4());
+    other.database = Some("app".into());
+    store.insert(other).await.unwrap();
+    let page = store
+        .page(HistoryPageRequest {
+            limit: 10,
+            cursor: None,
+            search: Some("find".into()),
+            status: None,
+            transaction_outcome: None,
+            profile_id: Some(profile),
+            database: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(page.items, [detail]);
+    assert!(page.next_cursor.is_none());
 }
 
 #[tokio::test]
@@ -141,6 +160,7 @@ async fn history_search_treats_like_metacharacters_and_backslashes_as_literal_te
                 search: Some(term.to_owned()),
                 status: None,
                 transaction_outcome: None,
+                profile_id: None,
                 database: None,
             })
             .await
@@ -170,6 +190,7 @@ async fn page_uses_a_stable_cursor_when_timestamps_are_equal() {
             search: None,
             status: None,
             transaction_outcome: None,
+            profile_id: None,
             database: None,
         })
         .await
@@ -184,11 +205,13 @@ async fn page_uses_a_stable_cursor_when_timestamps_are_equal() {
             search: None,
             status: None,
             transaction_outcome: None,
+            profile_id: None,
             database: None,
         })
         .await
         .unwrap();
     assert_eq!(second.items.len(), 1);
+    assert!(second.next_cursor.is_none());
     assert!(first.items.iter().all(|item| {
         second
             .items
@@ -214,6 +237,7 @@ async fn invalid_cursor_column_returns_an_error_and_keeps_the_row_for_repair() {
         search: None,
         status: None,
         transaction_outcome: None,
+        profile_id: None,
         database: None,
     };
     sqlx::query("UPDATE history_executions SET requested_at = 'invalid'")
@@ -226,7 +250,8 @@ async fn invalid_cursor_column_returns_an_error_and_keeps_the_row_for_repair() {
         .await
         .unwrap();
     let restored = store.page(page).await.unwrap();
-    assert_eq!(restored.next_cursor.unwrap().execution_id, id);
+    assert!(restored.next_cursor.is_none());
+    assert_eq!(restored.items[0].execution_id, id);
     assert_eq!(restored.items[0].sql, "SELECT 1");
 }
 
@@ -323,11 +348,69 @@ async fn page_filters_by_status_transaction_outcome_and_database() {
             search: None,
             status: Some(HistoryExecutionStatus::Succeeded),
             transaction_outcome: Some(HistoryTransactionOutcome::Committed),
+            profile_id: None,
             database: Some("app".into()),
         })
         .await
         .unwrap();
     assert_eq!(page.items, vec![success]);
+}
+
+#[tokio::test]
+async fn profile_filter_applies_before_paging_and_combines_with_other_filters() {
+    let temp = TempDir::new().unwrap();
+    let store = HistoryStore::open(temp.path().join("history.sqlite3"))
+        .await
+        .unwrap();
+    let profile = Uuid::new_v4();
+    let other = Uuid::new_v4();
+    // Equal timestamps, same database and overlapping targets on every page.
+    // The two matching entries contain the search text only in their source.
+    for n in 1..=9 {
+        let mut item = history(Uuid::from_u128(n), "SELECT 1");
+        item.source_sql = Some("SELECT * FROM orders_2025".into());
+        item.profile_id = Some(profile);
+        item.database = Some("app".into());
+        item.status = HistoryExecutionStatus::Succeeded;
+        item.transaction_outcome = HistoryTransactionOutcome::Committed;
+        match n {
+            1 | 4 => {}
+            2 | 8 => item.profile_id = Some(other),
+            3 => item.profile_id = None, // Legacy entry, no profile information.
+            5 => item.source_sql = Some("SELECT * FROM ordersX2025".into()),
+            6 => item.status = HistoryExecutionStatus::Failed,
+            7 => item.transaction_outcome = HistoryTransactionOutcome::RolledBack,
+            9 => item.database = Some("audit".into()),
+            _ => unreachable!(),
+        }
+        store.insert(item).await.unwrap();
+    }
+    let mut request = HistoryPageRequest {
+        limit: 1,
+        cursor: None,
+        search: Some("orders_2025".into()),
+        status: Some(HistoryExecutionStatus::Succeeded),
+        transaction_outcome: Some(HistoryTransactionOutcome::Committed),
+        profile_id: Some(profile),
+        database: Some("app".into()),
+    };
+    let first = store.page(request.clone()).await.unwrap();
+    assert_eq!(first.items.len(), 1);
+    assert_eq!(first.items[0].execution_id, Uuid::from_u128(4));
+    assert!(first.next_cursor.is_some());
+    request.cursor = first.next_cursor;
+    let second = store.page(request.clone()).await.unwrap();
+    assert_eq!(second.items.len(), 1);
+    assert_eq!(second.items[0].execution_id, Uuid::from_u128(1));
+    assert!(second.next_cursor.is_none());
+
+    request.cursor = None;
+    request.limit = 10;
+    request.profile_id = None;
+    let all = store.page(request).await.unwrap();
+    assert_eq!(all.items.len(), 5);
+    assert!(all.items.iter().any(|item| item.profile_id.is_none()));
+    assert!(all.next_cursor.is_none());
 }
 
 #[tokio::test]
@@ -339,6 +422,8 @@ async fn metadata_only_redacts_before_storage_and_excludes_text_search() {
     let marker = "PRIVACY_METADATA_MARKER_18247";
     let mut row = history(Uuid::new_v4(), marker);
     let id = row.execution_id;
+    let profile = Uuid::new_v4();
+    row.profile_id = Some(profile);
     row.metadata_only = true;
     row.source_sql = Some(marker.into());
     row.database = Some(marker.into());
@@ -351,18 +436,18 @@ async fn metadata_only_redacts_before_storage_and_excludes_text_search() {
     assert_eq!(result.schema, None);
     assert_eq!(result.source_sql, None);
     assert_eq!(result.error_category, None);
-    let page = store
-        .page(HistoryPageRequest {
-            limit: 10,
-            cursor: None,
-            search: Some(marker.into()),
-            status: None,
-            transaction_outcome: None,
-            database: None,
-        })
-        .await
-        .unwrap();
-    assert!(page.items.is_empty());
+    let mut request = HistoryPageRequest {
+        limit: 10,
+        cursor: None,
+        search: None,
+        status: None,
+        transaction_outcome: None,
+        profile_id: Some(profile),
+        database: None,
+    };
+    assert_eq!(store.page(request.clone()).await.unwrap().items, [result]);
+    request.search = Some(marker.into());
+    assert!(store.page(request).await.unwrap().items.is_empty());
     for file in std::fs::read_dir(temp.path()).unwrap() {
         let bytes = std::fs::read(file.unwrap().path()).unwrap();
         assert!(
