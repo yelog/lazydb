@@ -470,7 +470,22 @@ pub(crate) fn render(
         area
     };
     let connection = connection_status(app, theme);
-    let brand = if area.width < 80 && connection.is_none() {
+    let tasks = app.data_operations.runs.len();
+    let task_label;
+    let brand = if tasks > 0
+        && app.overlay.is_none()
+        && app.omni.is_none()
+        && !state.terminal_selection_mode
+    {
+        task_label = format!(" TASKS {tasks} ");
+        state.hit_regions.push(HitRegion {
+            area: Rect::new(area.x, area.y, task_label.cell_width().min(area.width), 1),
+            target: HitTarget::DataOperation(Box::new(
+                crate::model::data_ops::DataOperationAction::OpenTasks,
+            )),
+        });
+        task_label.as_str()
+    } else if area.width < 80 && connection.is_none() {
         ""
     } else {
         " LAZYDB "

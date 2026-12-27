@@ -1017,6 +1017,15 @@ pub fn map_mouse(event: MouseEvent, ui: &UiState, app: &App) -> Option<Action> {
             }
             match target {
                 HitTarget::Shortcut(_) => None,
+                HitTarget::DataOperation(action)
+                    if matches!(
+                        *action,
+                        crate::model::data_ops::DataOperationAction::OpenTasks
+                    ) && app.overlay.is_none()
+                        && app.omni.is_none() =>
+                {
+                    Some(Action::DataOperation(*action))
+                }
                 HitTarget::DataOperation(_) | HitTarget::CsvKey(_) => None,
                 HitTarget::Focus(focus) => Some(Action::Focus(focus)),
                 HitTarget::Tab(index) => Some(Action::ActivateTab(index)),

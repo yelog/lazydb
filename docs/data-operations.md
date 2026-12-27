@@ -102,8 +102,11 @@ SQLite file. Review the resolved plan, native tools, steps, and warnings before
 execution. Existing destination databases/files and existing backup output
 files are never overwritten.
 
-Tasks run while the LazyDB process is open. The task view exposes progress,
-results, cancellation, and rerun. Rerun opens a fresh draft: choose a new
+Tasks run while the LazyDB process is open. `Esc` hides the task window
+and leaves active tasks running. Click **TASKS** in the footer or open
+**Data Tasks** from `F2` to check progress. To stop a task started here,
+select it and press `c` once. Wait for the final outcome after requesting
+cancellation. Rerun opens a fresh draft. Choose a new
 archive path or destination where the previous task already created one.
 An ordinary quit request opens Data Tasks while work is active. Wait for it
 to finish, or explicitly cancel the task and wait for cancellation before

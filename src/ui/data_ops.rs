@@ -65,19 +65,12 @@ pub(super) fn render(
     let mut hints;
     if tasks {
         let selected = app.data_operations.selected_record();
-        let can_cancel = selected.is_some_and(|record| {
-            !record.status.is_terminal()
-                && app.data_operations.runs.contains_key(&record.id)
-                && !app.data_operations.cancelling.contains(&record.id)
-        });
-        actions.push(("Close", A::Close, true, false));
-        actions.push((
-            "Rerun Draft",
-            A::RerunTask,
-            selected.is_some_and(|record| record.status.is_terminal()),
-            false,
-        ));
-        actions.push(("Cancel Task", A::CancelTask, can_cancel, false));
+        let active = !app.data_operations.runs.is_empty();
+        let can_cancel = app.data_operations.cancellable_selection().is_some();
+        let can_rerun = selected.is_some_and(|record| record.status.is_terminal());
+        actions.push((if active { "Hide" } else { "Close" }, A::Close, true, false));
+        actions.push(("Rerun Draft", A::RerunTask, can_rerun, false));
+        actions.push(("Cancel Task", A::CancelTask, can_cancel, true));
         actions.push((
             "Refresh",
             A::RefreshTasks,
@@ -86,13 +79,19 @@ pub(super) fn render(
         ));
         focused = None;
         hints = vec![
-            ShortcutHint::new("Esc", "close"),
+            ShortcutHint::new("Esc", if active { "hide" } else { "close" }),
             ShortcutHint::new("↑/↓", "select"),
-            ShortcutHint::new("r", "new draft"),
-            ShortcutHint::new("c", "cancel task"),
-            ShortcutHint::new("R", "refresh"),
-            ShortcutHint::new("PgUp/PgDn", "details"),
         ];
+        if can_cancel {
+            hints.push(ShortcutHint::new("c", "cancel task"));
+        }
+        if can_rerun {
+            hints.push(ShortcutHint::new("r", "new draft"));
+        }
+        if app.data_operations.history_request.is_none() {
+            hints.push(ShortcutHint::new("R", "refresh"));
+        }
+        hints.push(ShortcutHint::new("PgUp/PgDn", "details"));
     } else if draft.unwrap().plan.is_some() {
         actions.push(("Edit Draft", A::Back, true, false));
         actions.push((
@@ -482,12 +481,22 @@ fn render_tasks(
     }
     let data = &app.data_operations;
     if !data.runs.is_empty() {
-        let guidance = "Before quitting: wait for tasks to finish, or cancel with c and wait.";
-        let rows = (guidance.len() as u16)
-            .div_ceil(area.width)
-            .min(area.height);
+        let guidance = if data.cancellable_selection().is_some() {
+            "To quit, wait for tasks to finish, or cancel with c."
+        } else if data
+            .selected_record()
+            .is_some_and(|record| data.cancelling.contains(&record.id))
+        {
+            "Cancel requested. Wait for the final status."
+        } else {
+            "Select a task running here to cancel it."
+        };
+        let notice = "Esc hides this window. Tasks keep running.";
+        let rows = ((notice.len() as u16).div_ceil(area.width)
+            + (guidance.len() as u16).div_ceil(area.width))
+        .min(area.height);
         frame.render_widget(
-            Paragraph::new(guidance)
+            Paragraph::new(vec![Line::raw(notice), Line::raw(guidance)])
                 .wrap(Wrap { trim: false })
                 .style(Style::new().fg(theme.warning)),
             Rect::new(area.x, area.y, area.width, rows),

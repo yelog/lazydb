@@ -481,14 +481,8 @@ impl App {
                 Vec::new()
             }
             A::CancelTask if self.overlay == Some(Overlay::DataTasks) => {
-                let Some(record) = self.data_operations.selected_record() else {
-                    return Vec::new();
-                };
-                let job_id = record.id;
-                if record.status.is_terminal() {
-                    return Vec::new();
-                }
-                let Some(request_id) = self.data_operations.runs.get(&job_id).copied() else {
+                let Some((job_id, request_id)) = self.data_operations.cancellable_selection()
+                else {
                     return Vec::new();
                 };
                 self.data_operations.cancelling.insert(job_id);

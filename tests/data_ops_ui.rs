@@ -793,6 +793,105 @@ fn progress_stays_bound_to_its_request_and_keeps_the_workspace_usable() {
 }
 
 #[test]
+fn hiding_a_running_backup_keeps_it_accessible_and_cancel_is_sent_only_once() {
+    let source = profile("postgres://user@localhost/source_db");
+    let mut app = App::new(vec![source.clone()]);
+    open(&mut app, DataOperation::Backup, &source);
+    fill(&mut app, DataField::Artifact, "/tmp/backup.dump");
+    let reviewed = accept_plan(&mut app);
+    let commands = send(&mut app, A::Execute);
+    let [Command::RunDataOperation { request_id, .. }] = commands.as_slice() else {
+        panic!("expected backup task");
+    };
+    let render = |app: &App, width| {
+        let mut terminal = Terminal::new(TestBackend::new(width, 20)).unwrap();
+        let mut state = UiState::new();
+        terminal
+            .draw(|frame| ui::render_with_state(frame, app, &mut state))
+            .unwrap();
+        let text = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect::<String>();
+        (text, state)
+    };
+    let click = |app: &App, state: &UiState, action: A| {
+        let target = HitTarget::DataOperation(Box::new(action));
+        let button = state
+            .hit_regions
+            .iter()
+            .find(|r| r.target == target)
+            .unwrap();
+        map_mouse(
+            MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: button.area.x,
+                row: button.area.y,
+                modifiers: KeyModifiers::NONE,
+            },
+            state,
+            app,
+        )
+        .unwrap()
+    };
+    for width in [56, 80, 120, 160] {
+        let (text, state) = render(&app, width);
+        assert!(
+            text.contains("Tasks keep running") && text.contains("c cancel task"),
+            "{text}"
+        );
+        assert_eq!(
+            click(&app, &state, A::Close),
+            Action::DataOperation(A::Close)
+        );
+    }
+    let esc = Keymap::default()
+        .map(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), &app)
+        .unwrap();
+    assert!(app.update(esc).is_empty());
+    assert!(app.overlay.is_none());
+    assert_eq!(app.data_operations.runs.get(&reviewed.id), Some(request_id));
+    assert!(app.data_operations.cancelling.is_empty());
+
+    let (text, state) = render(&app, 56);
+    assert!(text.contains("TASKS 1"), "{text}");
+    let reopen = click(&app, &state, A::OpenTasks);
+    assert!(matches!(
+        app.update(reopen).as_slice(),
+        [Command::LoadDataTasks { .. }]
+    ));
+    let (_, state) = render(&app, 56);
+    let cancel = click(&app, &state, A::CancelTask);
+    assert!(
+        matches!(app.update(cancel).as_slice(), [Command::CancelDataOperation { request_id: id }] if id == request_id)
+    );
+    assert!(send(&mut app, A::CancelTask).is_empty());
+    let (text, state) = render(&app, 56);
+    assert!(
+        text.contains("Cancel requested") && !text.contains("c cancel task"),
+        "{text}"
+    );
+    assert!(
+        !state
+            .hit_regions
+            .iter()
+            .any(|r| r.target == HitTarget::DataOperation(Box::new(A::CancelTask)))
+    );
+    send(&mut app, A::Close);
+    send(
+        &mut app,
+        A::JobUpdated {
+            request_id: *request_id,
+            record: Box::new(record(reviewed, DataJobStatus::Cancelled)),
+        },
+    );
+    assert!(!render(&app, 56).0.contains("TASKS 1"));
+}
+
+#[test]
 fn normal_quit_opens_local_active_tasks_without_cancelling_or_saving_for_exit() {
     for status in [
         DataJobStatus::Queued,

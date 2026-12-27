@@ -287,6 +287,15 @@ impl DataOperationsState {
         self.records.get(self.selected)
     }
 
+    /// Only this process can cancel its jobs, and only once per request.
+    pub(crate) fn cancellable_selection(&self) -> Option<(Uuid, Uuid)> {
+        let record = self.selected_record()?;
+        if record.status.is_terminal() || self.cancelling.contains(&record.id) {
+            return None;
+        }
+        Some((record.id, *self.runs.get(&record.id)?))
+    }
+
     pub fn merge_record(&mut self, record: DataJobRecord) {
         let selected = self.selected_record().map(|record| record.id);
         if let Some(existing) = self.records.iter_mut().find(|entry| entry.id == record.id) {

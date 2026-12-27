@@ -1253,7 +1253,9 @@ native clients, and verification.
 | Task history | `c` | Cancel the selected task running in this process |
 | Task history | `R` | Refresh persistent task history |
 
-Closing the task overlay leaves its running tasks active. A quit request
+While a local task is active, `Esc` hides the task overlay. Click **TASKS**
+in the footer to reopen it. Press `c` once to request cancellation of the
+selected local task and wait for its final status. A quit request
 opens Data Tasks while tasks are running. Wait for completion, or cancel
 explicitly and wait for cancellation before quitting again. Tasks do not
 detach into a daemon.
