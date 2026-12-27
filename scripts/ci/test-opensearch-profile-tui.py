@@ -117,14 +117,7 @@ def run(args, report):
             require(not (root / "connections.toml").exists(), "empty profile configuration")
             tui.send(b"\r")
             tui.wait(lambda: tui.contains("NEW CONNECTION"), "new connection form")
-            tui.send(b"\x1b[Z")
-            tui.send(b"\x1b[C")  # Category -> non-relational.
-            tui.tabs(1)
-            for _ in range(8):
-                if tui.contains("OpenSearch PROFILE"):
-                    break
-                tui.send(b"\x1b[C")
-            require(tui.contains("OpenSearch PROFILE"), "OpenSearch driver selection")
+            tui.select_search_driver("OpenSearch")
             require(not tui.contains("API Key"), "OpenSearch has no API key mode")
             tui.tabs(1)
             tui.fill(name)
@@ -156,7 +149,7 @@ def run(args, report):
             # Server-backed Explorer search locates this exact index among plugin indices.
             tui.send(b"f")
             tui.send(index.encode())
-            tui.wait(lambda: tui.contains("1 results"), "Explorer index search")
+            tui.wait(lambda: tui.contains("1 ↑↓  Enter locate"), "Explorer index search")
             tui.send(b"\r")
             tui.send(b"\x1b")
             tui.send(b"l")
@@ -183,9 +176,11 @@ def run(args, report):
                 tui.send(b"$")  # Title follows metadata and nested source columns.
                 tui.wait(lambda: tui.contains("OpenSearch profile preview"),
                          "preview document value after terminal resize")
+            tui.send(b"0")  # Record view opens at the selected grid column.
             tui.send(b"\r")
-            tui.wait(lambda: tui.contains("Enter view value"), "record inspector")
-            tui.send(b"jjj")  # Record view starts at _index; select complete _source.
+            tui.wait(lambda: tui.contains("RECORD VIEW") and tui.contains("Enter view"),
+                     "record inspector")
+            tui.send(b"jjj")  # Move from _index to the complete _source.
             tui.send(b"\r")
             tui.wait(lambda: tui.contains('"author"') and tui.contains('"payload"')
                      and tui.contains("Example"), "nested full source remains inspectable")

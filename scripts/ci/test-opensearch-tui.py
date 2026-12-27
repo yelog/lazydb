@@ -2,8 +2,8 @@
 """Real OpenSearch REST/NDJSON, confirmation, read-only and terminal acceptance.
 
 Python 3.9+ stdlib, POSIX PTY and a built LazyDB binary suffice. Run separately
-against the isolated None/HTTP and Basic/HTTPS fixtures. Uses repository ES PTY
-primitives without changing the ES scripts. Diagnostics contain fixed labels only.
+against the isolated None/HTTP and Basic/HTTPS fixtures. Uses the shared search PTY
+helpers. Diagnostics contain fixed labels only.
 """
 
 import argparse
@@ -11,14 +11,8 @@ import base64
 import importlib.util
 import json
 import os
-import fcntl
-import pty
-import struct
-import subprocess
-import termios
 from pathlib import Path
 import signal
-import sqlite3
 import ssl
 import sys
 import tempfile
@@ -32,31 +26,6 @@ _spec = importlib.util.spec_from_file_location(
 _helpers = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(_helpers)
 require, SmokeFailure = _helpers.require, _helpers.SmokeFailure
-
-
-class Tui(_helpers.Tui):
-    """Console fixture follows the existing ES LAZYDB_PASSWORD startup pattern."""
-
-    def __init__(self, binary, root, secrets, password):
-        self.secrets, self.root = secrets, root
-        self.transcript = bytearray()
-        self.screen = _helpers.Screen()
-        self.master, slave = pty.openpty()
-        self.original_termios = termios.tcgetattr(slave)
-        self.proc = None
-        try:
-            fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 45, 160, 0, 0))
-            env = {key: value for key, value in os.environ.items() if not key.startswith("LAZYDB_")}
-            env.update(LAZYDB_CONFIG_HOME=str(root), TERM="xterm-256color", NO_COLOR="1")
-            if password:
-                env["LAZYDB_PASSWORD"] = password
-            self.proc = subprocess.Popen([str(binary), "--profile", "opensearch-tui", "--mouse", "off", "--color", "never"],
-                stdin=slave, stdout=slave, stderr=slave, env=env, start_new_session=True)
-        except BaseException:
-            os.close(self.master)
-            raise
-        finally:
-            os.close(slave)
 
 
 def run(args, report):
@@ -110,69 +79,46 @@ def run(args, report):
                 lines.append("ca_cert_path = " + json.dumps(str(Path(args.ca_cert).resolve())))
             (root / "connections.toml").write_text("\n".join(lines) + "\n")
             # The profile-form script separately verifies restart without secret env.
-            tui = Tui(binary, root, secrets, password)
+            tui = _helpers.Tui(binary, root, secrets, "opensearch-tui", password=password)
             successful = False
-
-            def history(sql):
-                path = root / "sql-history.sqlite3"
-                if not path.exists():
-                    return None
-                try:
-                    with sqlite3.connect(path) as db:
-                        return db.execute("select status, language from history_executions where sql=? order by requested_at desc limit 1", (sql,)).fetchone()
-                except sqlite3.Error:
-                    return None
-
-            def request(sql):
-                tui.send(b"\x1b[17~")
-                tui.wait(lambda: tui.contains("CONSOLES"), "console manager")
-                tui.send(b"a")
-                tui.wait(lambda: tui.contains("INSERT"), "new REST console")
-                tui.send(b"\x1b[200~" + sql.encode() + b"\x1b[201~")
-                tui.wait(lambda: tui.contains(sql.splitlines()[0]), "REST request paste")
-                tui.send(b"\x1b")
-                tui.wait(lambda: tui.contains("NORMAL"), "REST Normal mode")
-                tui.send(b"\x1b[15~")
-
             try:
                 report["phase"] = f"connect read_only={read_only}"
                 tui.ready()
-                tui.send(b"\r")
-                tui.wait(lambda: tui.contains("●"), "OpenSearch connection")
+                tui.connect()
                 read = "GET /_cluster/health"
-                request(read)
-                tui.wait(lambda: history(read) == ("succeeded", "rest"), "REST query and history")
+                tui.request(read)
+                tui.wait(lambda: tui.history_matches(read, "succeeded"), "REST query and history")
                 require(tui.contains("REST CONSOLE"), "REST interaction model")
                 write = f'PUT /{index}/_doc/1?refresh=wait_for\n{{"title":"OpenSearch TUI"}}'
                 report["phase"] = f"write policy read_only={read_only}"
-                request(write)
+                tui.request(write)
                 if read_only:
-                    tui.wait(lambda: tui.contains("read-only"), "read-only denial")
+                    tui.wait(lambda: tui.contains("connection is read-only"), "read-only denial")
                     require(not tui.contains("Execute REST request?"), "no confirmation for denied write")
-                    require(history(write) is None, "denied write absent from history")
+                    require(tui.history_matches(write, None), "denied write absent from history")
                     require(api("HEAD", "/" + index)[0] == 404, "read-only request never dispatched")
                 else:
                     tui.wait(lambda: tui.contains("Execute REST request?"), "REST write confirmation")
                     require(api("HEAD", "/" + index)[0] == 404, "confirmation precedes mutation")
-                    require(history(write) is None, "confirmation precedes history dispatch")
+                    require(tui.history_matches(write, None), "confirmation precedes history dispatch")
                     tui.send(b"\t\r")
-                    tui.wait(lambda: history(write) == ("succeeded", "rest"), "confirmed write history")
+                    tui.wait(lambda: tui.history_matches(write, "succeeded"), "confirmed write history")
                     require(api("GET", f"/{index}/_doc/1")[1]["_source"]["title"] == "OpenSearch TUI",
                             "confirmed server document")
                     report["phase"] = "bulk and msearch NDJSON"
                     bulk = (f'POST /{index}/_bulk?refresh=wait_for\n'
                             '{"create":{"_id":"1"}}\n{"title":"conflict"}\n'
                             '{"index":{"_id":"2"}}\n{"title":"partial success"}')
-                    request(bulk)
+                    tui.request(bulk)
                     tui.wait(lambda: tui.contains("Execute REST request?"), "bulk confirmation")
                     tui.send(b"\t\r")
-                    tui.wait(lambda: history(bulk) == ("failed", "rest"), "partial bulk failed history")
+                    tui.wait(lambda: tui.history_matches(bulk, "failed"), "partial bulk failed history")
                     tui.wait(lambda: "bulk:1of2" in tui.screen.text().replace(" ", ""), "bulk failure summary")
                     require(api("GET", f"/{index}/_doc/2")[1]["_source"]["title"] == "partial success",
                             "successful bulk item committed")
                     multi = f'POST /{index}/_msearch\n{{}}\n{{"size":0}}\n{{"index":"{index}-missing"}}\n{{"size":0}}'
-                    request(multi)
-                    tui.wait(lambda: history(multi) == ("failed", "rest"), "partial msearch failed history")
+                    tui.request(multi)
+                    tui.wait(lambda: tui.history_matches(multi, "failed"), "partial msearch failed history")
                     tui.wait(lambda: "msearch:1of2" in tui.screen.text().replace(" ", ""), "msearch failure summary")
                 successful = True
                 report["passed"].append(f"read_only={read_only}")

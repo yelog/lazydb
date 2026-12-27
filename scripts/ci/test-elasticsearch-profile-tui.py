@@ -115,7 +115,7 @@ class Screen:
 
 
 class Tui:
-    def __init__(self, binary, root, secrets, profile=None):
+    def __init__(self, binary, root, secrets, profile=None, *, password=None):
         self.secrets = secrets
         self.root = root
         self.transcript = bytearray()
@@ -126,11 +126,13 @@ class Tui:
         try:
             fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 45, 160, 0, 0))
             env = os.environ.copy()
-            # Neither startup nor a credential prompt may obtain a test secret from env.
+            # Never inherit test credentials. Only console tests supply a password.
             for key in list(env):
                 if key.startswith("LAZYDB_") or key in ("TLS_URL", "TLS_CERT"):
                     env.pop(key)
             env.update(LAZYDB_CONFIG_HOME=str(root), TERM="xterm-256color", NO_COLOR="1")
+            if password:
+                env["LAZYDB_PASSWORD"] = password
             command = [str(binary), "--mouse", "off", "--color", "never"]
             if profile:
                 command += ["--profile", profile]
@@ -188,6 +190,17 @@ class Tui:
         for _ in range(count):
             self.send(b"\t")
 
+    def select_search_driver(self, name):
+        self.send(b"\x1b[Z")  # Driver -> category.
+        self.send(b"\x1b[C")  # Non-relational drivers.
+        self.tabs(1)
+        # All driver names can be visible. Only the selected driver heads the form.
+        for _ in range(8):
+            if self.contains(f"{name} [DEV] RW"):
+                return
+            self.send(b"\x1b[C")
+        raise SmokeFailure(name + " driver selection")
+
     def fill(self, text):
         self.send(b"\x05\x15")  # Ctrl-E then Ctrl-U clears the whole current field.
         if text:
@@ -210,6 +223,21 @@ class Tui:
         self.send(b"\r")
         self.wait(lambda: self.contains("●"), "saved profile reconnect")
 
+    def history_matches(self, sql, status):
+        """A missing record only counts when the history query itself succeeds."""
+        path = self.root / "sql-history.sqlite3"
+        if not path.exists():
+            return False
+        try:
+            with sqlite3.connect(path) as db:
+                row = db.execute(
+                    "select status, language from history_executions "
+                    "where sql=? order by requested_at desc limit 1", (sql,)
+                ).fetchone()
+        except sqlite3.Error:
+            return False
+        return row is None if status is None else row == (status, "rest")
+
     def history_count(self, sql):
         path = self.root / "sql-history.sqlite3"
         if not path.exists():
@@ -221,18 +249,22 @@ class Tui:
         except sqlite3.Error:
             return 0
 
-    def read(self):
-        sql = "GET /_cluster/health"
-        before = self.history_count(sql)
+    def request(self, sql):
         self.send(b"\x1b[17~")  # F6, add a real REST console, paste, Normal, F5.
-        self.wait(lambda: self.contains("CONSOLES"), "console manager")
+        # The empty workspace also shows a mixed-case "Consoles" shortcut.
+        self.wait(lambda: " CONSOLES " in self.screen.text(), "console manager")
         self.send(b"a")
         self.wait(lambda: self.contains("INSERT"), "new REST console")
         self.send(b"\x1b[200~" + sql.encode() + b"\x1b[201~")
-        self.wait(lambda: self.contains(sql), "REST read paste")
+        self.wait(lambda: self.contains(sql.splitlines()[0]), "REST request paste")
         self.send(b"\x1b")
         self.wait(lambda: self.contains("NORMAL"), "REST Normal mode")
         self.send(b"\x1b[15~")
+
+    def read(self):
+        sql = "GET /_cluster/health"
+        before = self.history_count(sql)
+        self.request(sql)
         self.wait(lambda: self.history_count(sql) > before, "persisted credential REST read")
 
     def no_secrets(self):
@@ -446,16 +478,7 @@ def run(args, report):
                 require(not (root / "connections.toml").exists(), "empty profile configuration")
                 tui.send(b"\r")
                 tui.wait(lambda: tui.contains("NEW CONNECTION"), "new connection form")
-                # Select by visible identity so adding another driver cannot
-                # silently redirect this acceptance flow to a different product.
-                tui.send(b"\x1b[Z")
-                tui.send(b"\x1b[C")
-                tui.tabs(1)
-                for _ in range(8):
-                    if tui.contains("Elasticsearch PROFILE"):
-                        break
-                    tui.send(b"\x1b[C")
-                require(tui.contains("Elasticsearch PROFILE"), "Elasticsearch driver selection")
+                tui.select_search_driver("Elasticsearch")
                 tui.tabs(1)
                 tui.fill(name)
                 tui.tabs(1)
