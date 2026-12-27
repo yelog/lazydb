@@ -115,50 +115,30 @@ async fn mock_catalog_pages_bind_database_scope_and_advance_keyset() {
                 && body.contains("ORDER BY lower(name)")
             {
                 "name\tnative_kind\tcomment\nString\tString\tString\nlookup\tDICTIONARY\t\n"
-            } else if body.contains("name ILIKE")
-                && body.contains("lookup")
-                && !body.contains("UNION ALL")
-            {
-                "database\tname\tengine\tcomment\nString\tString\tString\tString\nanalytics\tlookup\tDictionary\t\n"
-            } else if body.contains("UNION ALL SELECT currentDatabase()")
-                && body.contains("name ILIKE")
-                && body.contains("LIMIT 11")
-                && body.contains("my\\\\_func")
-            {
-                assert!(body.contains("currentDatabase()"));
-                assert!(body.contains("LIMIT 11"));
-                "database\tname\tnative_kind\tcomment\nString\tString\tString\tString\nanalytics\tmy_func\tSQLUserDefined\t\n"
+            } else if body.contains("name ILIKE") {
+                assert!(!body.contains(" ESCAPE "));
+                assert!(body.contains("database = 'analytics'"));
+                assert!(body.contains("engine != 'Dictionary'"));
+                if body.contains("LIMIT 2") {
+                    assert!(!body.contains("UNION ALL"));
+                    "database\tname\tnative_kind\tcomment\nString\tString\tString\tString\nanalytics\tFoo\tMergeTree\t\nanalytics\tfoo\tMergeTree\t\n"
+                } else {
+                    assert!(body.contains("LIMIT 11"));
+                    assert!(body.contains("currentDatabase() AS database"));
+                    assert!(body.contains("FROM system.dictionaries"));
+                    if body.contains("lookup") {
+                        "database\tname\tnative_kind\tcomment\nString\tString\tString\tString\nanalytics\tlookup\tDICTIONARY\t\n"
+                    } else {
+                        assert!(body.contains("my\\\\_func"));
+                        "database\tname\tnative_kind\tcomment\nString\tString\tString\tString\nanalytics\tmy_func\tSQLUserDefined\t\n"
+                    }
+                }
             } else if body.contains("origin = 'SQLUserDefined'") && !body.contains("UNION ALL") {
                 "name\tnative_kind\tcomment\nString\tString\tString\nmy_func\tSQLUserDefined\t\n"
             } else if body.contains("FROM system.functions")
                 && body.contains("ORDER BY lower(name)")
             {
                 "name\tnative_kind\tcomment\nString\tString\tString\nabs\tFUNCTION\t\n"
-            } else if body.contains("UNION ALL SELECT database, name, 'DICTIONARY'")
-                && body.contains("name ILIKE")
-                && body.contains("LIMIT 2")
-            {
-                assert!(
-                    body.contains("database = 'analytics'"),
-                    "search scope missing from SQL: {body}"
-                );
-                assert!(body.contains("LIMIT 2"), "search lookahead missing: {body}");
-                if body.contains("lookup") {
-                    "database\tname\tnative_kind\tcomment\nString\tString\tString\tString\nanalytics\tlookup\tDICTIONARY\t\n"
-                } else {
-                    "database\tname\tnative_kind\tcomment\nString\tString\tString\tString\nanalytics\tFoo\tMergeTree\t\nanalytics\tfoo\tMergeTree\t\n"
-                }
-            } else if body.contains("UNION ALL SELECT database, name, 'DICTIONARY'")
-                && body.contains("name ILIKE")
-                && body.contains("LIMIT 11")
-            {
-                if body.contains("lookup") {
-                    "database\tname\tnative_kind\tcomment\nString\tString\tString\tString\nanalytics\tlookup\tDICTIONARY\t\n"
-                } else if body.contains("my\\\\_func") {
-                    "database\tname\tnative_kind\tcomment\nString\tString\tString\tString\nanalytics\tmy_func\tSQLUserDefined\t\n"
-                } else {
-                    "database\tname\tnative_kind\tcomment\nString\tString\tString\tString\nanalytics\tFoo\tMergeTree\t\nanalytics\tfoo\tMergeTree\t\n"
-                }
             } else if body.contains("lower(name) >") {
                 "name\tengine\tcomment\nString\tString\tString\nfoo\tMergeTree\t\n"
             } else if body.contains("FROM system.tables") && !body.contains("UNION ALL") {

@@ -568,7 +568,18 @@ impl ClickHouseAdapter {
                 .replace('%', "\\%")
                 .replace('_', "\\_")
         );
-        let mut sql = "SELECT database, name, native_kind, comment FROM (SELECT database, name, engine AS native_kind, comment FROM system.tables UNION ALL SELECT database, name, 'DICTIONARY' AS native_kind, '' AS comment FROM system.dictionaries UNION ALL SELECT database, name, 'SQLUserDefined' AS native_kind, '' AS comment FROM system.functions WHERE is_aggregate = 0 AND origin = 'SQLUserDefined') WHERE (name ILIKE ? ESCAPE '\\\\' OR comment ILIKE ? ESCAPE '\\\\')".to_owned();
+        // ClickHouse ILIKE already uses backslash as its escape character.
+        // SQL UDFs are server-wide and system.functions has no database column.
+        let mut sql = "SELECT database, name, native_kind, comment FROM (\
+            SELECT database, name, engine AS native_kind, comment FROM system.tables \
+            WHERE engine != 'Dictionary' AND name NOT LIKE '.inner%'"
+            .to_owned();
+        if request.object_scope == crate::db::catalog::CatalogSearchObjectScope::AllObjects {
+            sql.push_str(" UNION ALL SELECT database, name, 'DICTIONARY' AS native_kind, '' AS comment FROM system.dictionaries \
+                UNION ALL SELECT currentDatabase() AS database, name, 'SQLUserDefined' AS native_kind, '' AS comment \
+                FROM system.functions WHERE is_aggregate = 0 AND origin = 'SQLUserDefined'");
+        }
+        sql.push_str(") WHERE (name ILIKE ? OR comment ILIKE ?)");
         let mut params = vec![pattern.as_str(), pattern.as_str()];
         let mut selected_params = Vec::new();
         match &request.scope.databases {
@@ -608,9 +619,6 @@ impl ClickHouseAdapter {
                 params.extend(selected_params.iter().map(String::as_str));
             }
             crate::profile::CatalogSelection::All => {}
-        }
-        if request.object_scope == crate::db::catalog::CatalogSearchObjectScope::RelationsOnly {
-            sql.push_str(" AND native_kind IN ('MergeTree', 'ReplacingMergeTree', 'SummingMergeTree', 'AggregatingMergeTree', 'CollapsingMergeTree', 'VersionedCollapsingMergeTree', 'GraphiteMergeTree', 'Log', 'TinyLog', 'StripeLog', 'Memory', 'Buffer', 'Distributed', 'View', 'MaterializedView', 'LiveView', 'WindowView', 'URL', 'File', 'Null', 'Set', 'Join')");
         }
         // The bounded extra row lets the caller distinguish an exhausted page
         // from a result set truncated by the UI limit.

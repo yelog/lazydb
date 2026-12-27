@@ -114,11 +114,59 @@ async fn clickhouse_live_integration_uses_an_isolated_database() {
     assert!(
         matches!(query.result_sets[0].rows[0][0], CellValue::Text(ref name) if name == &database)
     );
+    // F2 searches relations while other catalog consumers can include
+    // dictionaries and server-wide functions. Exercise both SQL variants.
+    use lazydb::{
+        db::catalog::{CatalogSearchObjectScope, CatalogSearchRequest},
+        identity::ConnectionIdentity,
+    };
+    let search = async {
+        for name in ["Orders_2026", "OrdersX2026"] {
+            isolated
+                .execute(&format!("CREATE TABLE {name} (id UInt32) ENGINE = Memory"))
+                .await?;
+        }
+        let mut pages = Vec::new();
+        for object_scope in [
+            CatalogSearchObjectScope::RelationsOnly,
+            CatalogSearchObjectScope::AllObjects,
+        ] {
+            pages.push(
+                isolated
+                    .search_catalog(&CatalogSearchRequest {
+                        connection: ConnectionIdentity {
+                            profile_id: profile.id,
+                            generation: 1,
+                        },
+                        session_id: 1,
+                        generation: 1,
+                        query: "orders_".into(),
+                        scope: CatalogScope::for_profile(
+                            DatabaseKind::ClickHouse,
+                            &database,
+                            Some(&database),
+                        ),
+                        object_scope,
+                        limit: 1,
+                    })
+                    .await?,
+            );
+        }
+        Ok::<_, lazydb::db::DatabaseError>(pages)
+    }
+    .await;
     isolated.close().await;
     clickhouse_support::drop_test_database(&connection, &database)
         .await
         .expect("drop isolated ClickHouse test database");
     connection.close().await;
+    for page in search.expect("search the live ClickHouse catalog") {
+        assert!(!page.truncated);
+        assert_eq!(page.hits.len(), 1);
+        let name = &page.hits[0].entry.qualified_name;
+        assert_eq!(name.database.as_deref(), Some(database.as_str()));
+        assert_eq!(name.object, "Orders_2026");
+    }
 }
 
 #[test]

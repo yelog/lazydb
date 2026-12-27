@@ -178,16 +178,7 @@ fn append_grid_format(sql: &str) -> Result<String, DatabaseError> {
         return Err(DatabaseError::configuration("SQL query is empty"));
     }
     let without_semicolon = trimmed.strip_suffix(';').unwrap_or(trimmed).trim_end();
-    if without_semicolon.contains(';') {
-        return Err(DatabaseError::unsupported(
-            "ClickHouse grid execution accepts one statement at a time",
-        ));
-    }
-    if has_top_level_format(without_semicolon) {
-        return Err(DatabaseError::unsupported(
-            "ClickHouse query FORMAT clauses are not yet supported by the grid adapter",
-        ));
-    }
+    validate_grid_statement(without_semicolon)?;
     Ok(format!("{without_semicolon} FORMAT {OUTPUT_FORMAT}"))
 }
 
@@ -203,7 +194,9 @@ fn is_row_returning_query(sql: &str) -> bool {
     )
 }
 
-fn has_top_level_format(sql: &str) -> bool {
+// Check both delimiters in the same pass so identifiers, string values and
+// comments in a generated WHERE clause cannot be mistaken for SQL syntax.
+fn validate_grid_statement(sql: &str) -> Result<(), DatabaseError> {
     let mut quote = None;
     let mut escaped = false;
     let bytes = sql.as_bytes();
@@ -243,6 +236,10 @@ fn has_top_level_format(sql: &str) -> bool {
             continue;
         } else if matches!(character, '\'' | '"' | '`') {
             quote = Some(character);
+        } else if character == ';' {
+            return Err(DatabaseError::unsupported(
+                "ClickHouse grid execution accepts one statement at a time",
+            ));
         } else if character.eq_ignore_ascii_case(&'F')
             && sql[index..]
                 .get(..6)
@@ -254,12 +251,14 @@ fn has_top_level_format(sql: &str) -> bool {
                 .get(index + 6)
                 .is_none_or(|byte| !byte.is_ascii_alphanumeric() && *byte != b'_');
             if before && after {
-                return true;
+                return Err(DatabaseError::unsupported(
+                    "ClickHouse query FORMAT clauses are not yet supported by the grid adapter",
+                ));
             }
         }
         index += 1;
     }
-    false
+    Ok(())
 }
 
 #[cfg(test)]
@@ -283,10 +282,14 @@ mod tests {
     }
 
     #[test]
-    fn top_level_format_detection_ignores_literals_and_comments() {
-        assert!(!super::has_top_level_format(
-            "SELECT 'format JSON', /* FORMAT XML */ 1"
-        ));
-        assert!(super::has_top_level_format("SELECT 1 FORMAT JSON"));
+    fn grid_delimiters_ignore_literals_identifiers_and_comments() {
+        let sql = "SELECT 'format JSON', /* FORMAT XML; */ 1 AS `a;b` WHERE `a;b` = 'O''Brien; --'";
+        assert_eq!(
+            append_grid_format(sql).unwrap(),
+            format!("{sql} FORMAT {}", super::OUTPUT_FORMAT)
+        );
+        assert!(append_grid_format("SELECT 1 -- ; FORMAT JSON\n WHERE 1").is_ok());
+        assert!(append_grid_format("SELECT 'a;b'; SELECT 2;").is_err());
+        assert!(append_grid_format("SELECT 'a;b' FORMAT JSON").is_err());
     }
 }
