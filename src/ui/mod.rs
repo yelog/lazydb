@@ -6924,13 +6924,21 @@ fn render_transaction_exit_overlay(
 }
 
 fn environment_badge(profile: &crate::profile::ConnectionProfile, theme: Theme) -> Span<'static> {
+    environment_access_badge(profile.environment, profile.read_only, theme)
+}
+
+fn environment_access_badge(
+    environment: crate::profile::Environment,
+    read_only: bool,
+    theme: Theme,
+) -> Span<'static> {
     use crate::profile::Environment;
-    let (label, color) = match profile.environment {
+    let (label, color) = match environment {
         Environment::Production => ("PROD", theme.error),
         Environment::Staging => ("STG", theme.warning),
         Environment::Development => ("DEV", theme.muted),
     };
-    let access = if profile.read_only { "RO" } else { "RW" };
+    let access = if read_only { "RO" } else { "RW" };
     Span::styled(
         format!(" [{label}] {access} "),
         Style::new().fg(color).add_modifier(Modifier::BOLD),

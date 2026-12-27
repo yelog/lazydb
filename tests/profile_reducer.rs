@@ -1,3 +1,4 @@
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use lazydb::model::profile_group::ProfileGroupOverlay;
 use lazydb::{
     action::{Action, Command, ProfileOrganizationMutation},
@@ -9,6 +10,7 @@ use lazydb::{
             NamespaceModel, ObjectGroup,
         },
     },
+    input::keymap::{Keymap, map_paste},
     model::{
         explorer::{ExplorerConnectionStatus, ExplorerNodeId, ProfilePlacement},
         profile_manager::{
@@ -971,26 +973,183 @@ fn test_commits_pending_url_atomically_before_validation() {
     );
 }
 
+fn paste_profile_url(app: &mut App, url: &str) {
+    app.update(Action::ProfileFocusField(ProfileField::Url));
+    app.update(Action::ProfileMoveEnd);
+    app.update(Action::ProfileDeleteToStart);
+    for action in map_paste(url.to_owned(), app) {
+        app.update(action);
+    }
+    assert!(
+        app.profile_manager
+            .as_ref()
+            .unwrap()
+            .draft
+            .as_ref()
+            .unwrap()
+            .url_is_pending()
+    );
+}
+
 #[test]
-fn save_rejects_a_url_that_has_not_been_auto_parsed() {
+fn direct_driver_and_category_clicks_commit_the_pending_url_before_switching() {
+    use lazydb::db::descriptor::DatabaseCategory;
+    for (action, kind) in [
+        (
+            Action::ProfileSelectDriver(DatabaseKind::MariaDb),
+            DatabaseKind::MariaDb,
+        ),
+        (
+            Action::ProfileSelectCategory(DatabaseCategory::NonRelational),
+            DatabaseKind::Redis,
+        ),
+    ] {
+        let mut app = App::new(Vec::new());
+        app.update(Action::OpenProfileManager);
+        valid_new_profile(&mut app, "pending-click");
+        paste_profile_url(&mut app, "invalid");
+        app.update(action.clone());
+        let manager = app.profile_manager.as_ref().unwrap();
+        assert_eq!(manager.selected_field, ProfileField::Url);
+        let draft = manager.draft.as_ref().unwrap();
+        assert_eq!(draft.kind, DatabaseKind::Postgres);
+        assert_eq!(draft.url_display(), "invalid");
+        assert!(draft.url_error().is_some());
+        paste_profile_url(&mut app, "mysql://latest.example:3310/app");
+        app.update(action);
+        let draft = app
+            .profile_manager
+            .as_ref()
+            .unwrap()
+            .draft
+            .as_ref()
+            .unwrap();
+        assert!(!draft.url_is_pending());
+        let profile = draft.validate(&[]).unwrap().profile;
+        assert_eq!(profile.kind, kind);
+        assert_eq!(profile.host.as_deref(), Some("latest.example"));
+        assert_eq!(profile.port, Some(3310));
+    }
+}
+
+#[test]
+fn enter_immediately_after_paste_saves_and_connects_once_to_the_latest_url() {
+    for url in [
+        "postgresql://alice@db.example:5440/lazydb",
+        "mysql://alice@db.example:3310/app",
+        "redis://localhost:6379/3",
+        "mongodb://localhost:27017/app",
+        "clickhouse://localhost/analytics",
+        "sqlite::memory:",
+        "duckdb:/tmp/analytics%20data.duckdb?schema=raw",
+    ] {
+        let expected = import_connection_url(url, None).unwrap().profile;
+        let mut app = App::new(Vec::new());
+        app.update(Action::OpenProfileManager);
+        valid_new_profile(&mut app, "pending-url");
+        paste_profile_url(&mut app, url);
+        let enter = Keymap::default()
+            .map(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), &app)
+            .unwrap();
+        let commands = app.update(enter);
+        let [
+            Command::SaveProfile {
+                connect: true,
+                submission,
+                ..
+            },
+        ] = commands.as_slice()
+        else {
+            panic!(
+                "unexpected save result for {url}: {:?}",
+                app.profile_manager.as_ref().unwrap().message
+            );
+        };
+        let profile = &submission.profile;
+        assert_eq!(profile.kind, expected.kind);
+        assert_eq!(profile.host, expected.host);
+        assert_eq!(profile.port, expected.port);
+        assert_eq!(profile.database, expected.database);
+        assert_eq!(profile.sqlite_path, expected.sqlite_path);
+        assert_eq!(profile.duckdb_path, expected.duckdb_path);
+        if expected.kind == DatabaseKind::DuckDb {
+            assert_eq!(profile.default_schema, expected.default_schema);
+            assert_eq!(profile.catalog_scope, expected.catalog_scope);
+        }
+        let manager = app.profile_manager.as_ref().unwrap();
+        assert_eq!(
+            manager.operation,
+            Some(ProfileOperation::SavingAndConnecting)
+        );
+        assert!(!manager.draft.as_ref().unwrap().url_is_pending());
+        assert!(app.update(Action::ProfileSave { connect: true }).is_empty());
+        assert!(!app.advance_profile_url_parse(Instant::now() + Duration::from_secs(1)));
+    }
+}
+
+#[test]
+fn invalid_latest_url_prevents_stale_submission_and_can_be_corrected_in_place() {
+    for auto_parse in [false, true] {
+        let mut app = App::new(Vec::new());
+        app.update(Action::OpenProfileManager);
+        valid_new_profile(&mut app, "invalid-url");
+        paste_profile_url(&mut app, "not-a-url");
+        if auto_parse {
+            assert!(app.advance_profile_url_parse(Instant::now() + Duration::from_secs(1)));
+        }
+        assert!(app.update(Action::ProfileSave { connect: true }).is_empty());
+        let manager = app.profile_manager.as_ref().unwrap();
+        let draft = manager.draft.as_ref().unwrap();
+        assert!(manager.operation.is_none());
+        assert_eq!(manager.selected_field, ProfileField::Url);
+        assert_eq!(
+            manager.message.as_ref().unwrap().level,
+            ProfileMessageLevel::Error
+        );
+        assert!(!draft.url_is_pending());
+        assert!(draft.url_error().is_some());
+        assert_eq!(draft.url_display(), "not-a-url");
+        assert_eq!(draft.host.value(), "localhost");
+        assert_eq!(draft.database.value(), "lazydb");
+        assert!(!app.advance_profile_url_parse(Instant::now() + Duration::from_secs(2)));
+
+        paste_profile_url(&mut app, "postgresql://alice@db.example:5440/corrected");
+        let commands = app.update(Action::ProfileSave { connect: false });
+        assert!(matches!(commands.as_slice(), [Command::SaveProfile {
+            connect: false, submission, ..
+        }] if submission.profile.database.as_deref() == Some("corrected")));
+    }
+}
+
+#[test]
+fn duckdb_path_accepts_navigation_characters_and_paste_then_memory_url_clears_it() {
     let mut app = App::new(Vec::new());
     app.update(Action::OpenProfileManager);
-    valid_new_profile(&mut app, "pending-url");
+    valid_new_profile(&mut app, "duckdb");
+    app.update(Action::ProfileSelectDriver(DatabaseKind::DuckDb));
+    app.update(Action::ProfileFocusField(ProfileField::DuckDbPath));
+    let key = KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE);
+    app.update(Keymap::default().map(key, &app).unwrap());
+    for action in map_paste("obs.duckdb".to_owned(), &app) {
+        app.update(action);
+    }
+    let draft = app
+        .profile_manager
+        .as_ref()
+        .unwrap()
+        .draft
+        .as_ref()
+        .unwrap();
+    assert_eq!(draft.duckdb_path.value(), "jobs.duckdb");
 
-    let manager = app.profile_manager.as_mut().unwrap();
-    let draft = manager.draft.as_mut().unwrap();
-    draft.move_home(ProfileField::Url);
-    draft.paste(
-        ProfileField::Url,
-        "postgresql://alice@db.example:5440/lazydb",
-    );
-
-    assert!(app.update(Action::ProfileSave { connect: true }).is_empty());
-    let manager = app.profile_manager.as_ref().unwrap();
-    let draft = manager.draft.as_ref().unwrap();
-    assert!(draft.url_is_pending());
-    assert_eq!(draft.host.value(), "localhost");
-    assert!(manager.operation.is_none());
+    paste_profile_url(&mut app, "duckdb::memory:");
+    let commands = app.update(Action::ProfileTest);
+    let [Command::TestProfile { submission, .. }] = commands.as_slice() else {
+        panic!("expected exactly one connection test");
+    };
+    assert_eq!(submission.profile.kind, DatabaseKind::DuckDb);
+    assert!(submission.profile.duckdb_path.is_none());
+    assert!(submission.profile.sqlite_path.is_none());
 }
 
 #[test]

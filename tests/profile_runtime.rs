@@ -366,11 +366,20 @@ async fn snowflake_scope_changes_require_a_new_connection_without_changing_other
 
 #[tokio::test]
 async fn adapter_read_only_changes_require_reconnect_in_both_directions() {
-    for url in [
-        "opensearch://localhost",
-        "elasticsearch://localhost",
-        "bigquery://billing-project/analytics",
-        ":memory:",
+    for (url, reconnect) in [
+        ("opensearch://localhost", true),
+        ("elasticsearch://localhost", true),
+        ("bigquery://billing-project/analytics", true),
+        ("postgresql://localhost/app", true),
+        ("cockroachdb://localhost/app", true),
+        ("mysql://localhost/app", true),
+        ("mariadb://localhost/app", true),
+        ("tidb://localhost/app", true),
+        ("sqlserver://localhost/app", true),
+        ("duckdb:/tmp/warehouse.duckdb", true),
+        ("sqlite:///tmp/warehouse.db", true),
+        (":memory:", false),
+        ("redis://localhost/2", false),
     ] {
         let temp = TempDir::new().unwrap();
         let store = ProfileStore::new(temp.path().join("connections.toml"));
@@ -396,10 +405,8 @@ async fn adapter_read_only_changes_require_reconnect_in_both_directions() {
                     ..
                 } => {
                     assert_eq!(saved.read_only, read_only);
-                    let reconnect = profile.kind.is_search_rest()
-                        || profile.kind == lazydb::profile::DatabaseKind::BigQuery;
-                    assert_eq!(change.connection_settings_changed, reconnect);
-                    assert_eq!(change.display_only_changed, !reconnect);
+                    assert_eq!(change.connection_settings_changed, reconnect, "{url}");
+                    assert_eq!(change.display_only_changed, !reconnect, "{url}");
                     assert!(!change.credentials_changed);
                     assert!(!change.catalog_scope_changed);
                     profile = saved;

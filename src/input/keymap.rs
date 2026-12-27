@@ -4908,7 +4908,9 @@ pub fn map_paste(value: String, app: &App) -> Vec<Action> {
         }) else {
             return Vec::new();
         };
-        return is_text_field(manager.selected_field)
+        return manager
+            .selected_field
+            .is_text()
             .then(|| Action::ProfilePaste(ProfileInput::from(value)))
             .into_iter()
             .collect();
@@ -5731,7 +5733,7 @@ fn map_profile_manager(event: KeyEvent, app: &App) -> Option<Action> {
             || is_text_undo(event)
             || is_text_redo(event))
     {
-        if is_profile_history_field(manager.selected_field) {
+        if manager.selected_field.is_text() {
             if is_text_redo(event) {
                 return Some(Action::ProfileRedo);
             }
@@ -5741,23 +5743,19 @@ fn map_profile_manager(event: KeyEvent, app: &App) -> Option<Action> {
         }
         return match event.code {
             KeyCode::Char('t') => Some(Action::ProfileTest),
-            KeyCode::Char('w') if is_text_field(manager.selected_field) => {
+            KeyCode::Char('w') if manager.selected_field.is_text() => {
                 Some(Action::ProfileDeletePreviousWord)
             }
-            KeyCode::Char('u') if is_text_field(manager.selected_field) => {
+            KeyCode::Char('u') if manager.selected_field.is_text() => {
                 Some(Action::ProfileDeleteToStart)
             }
-            KeyCode::Char('a') if is_text_field(manager.selected_field) => {
-                Some(Action::ProfileMoveHome)
-            }
-            KeyCode::Char('e') if is_text_field(manager.selected_field) => {
-                Some(Action::ProfileMoveEnd)
-            }
+            KeyCode::Char('a') if manager.selected_field.is_text() => Some(Action::ProfileMoveHome),
+            KeyCode::Char('e') if manager.selected_field.is_text() => Some(Action::ProfileMoveEnd),
             _ => None,
         };
     }
     let alt_gr_text = manager.page == ProfileManagerPage::Form
-        && is_text_field(manager.selected_field)
+        && manager.selected_field.is_text()
         && matches!(event.code, KeyCode::Char(_))
         && event
             .modifiers
@@ -5812,7 +5810,7 @@ fn map_profile_form(event: KeyEvent, field: ProfileField) -> Option<Action> {
             _ => Action::ProfileSave { connect: true },
         });
     }
-    if is_text_field(field) {
+    if field.is_text() {
         return match code {
             KeyCode::Char(character) => Some(Action::ProfileInsert(ProfileInput::from(character))),
             KeyCode::Backspace => Some(Action::ProfileBackspace),
@@ -5894,38 +5892,6 @@ fn map_profile_delete_confirmation(
         }
         _ => None,
     }
-}
-
-fn is_text_field(field: ProfileField) -> bool {
-    matches!(
-        field,
-        ProfileField::Name
-            | ProfileField::Host
-            | ProfileField::Port
-            | ProfileField::User
-            | ProfileField::Password
-            | ProfileField::Url
-            | ProfileField::Database
-            | ProfileField::Schema
-            | ProfileField::SqlitePath
-            | ProfileField::CaCertPath
-            | ProfileField::CredentialsFile
-            | ProfileField::Location
-            | ProfileField::DataProject
-            | ProfileField::MaximumBytesBilled
-            | ProfileField::QueryTimeoutSecs
-            | ProfileField::SshHost
-            | ProfileField::SshUser
-            | ProfileField::SshPort
-            | ProfileField::SshIdentityFile
-            | ProfileField::SshConfigFile
-            | ProfileField::SshProxyJump
-            | ProfileField::SshKnownHostsFile
-    )
-}
-
-fn is_profile_history_field(field: ProfileField) -> bool {
-    is_text_field(field)
 }
 
 fn is_cycle_field(field: ProfileField) -> bool {

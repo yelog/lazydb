@@ -213,7 +213,7 @@ fn ssh_changes_invalidate_the_discovery_fingerprint() {
 fn profile_draft_round_trips_ssh_and_clears_it_for_unsupported_drivers() {
     let mut draft = ProfileDraft::new(DatabaseKind::Postgres);
     assert!(draft.visible_fields().contains(&ProfileField::SshEnabled));
-    assert!(draft.visible_fields().contains(&ProfileField::SshHost));
+    assert!(!draft.visible_fields().contains(&ProfileField::SshHost));
     draft.name.set("tunneled");
     draft.database.set("app");
     draft.ssh_enabled = true;
@@ -238,6 +238,7 @@ fn profile_draft_round_trips_ssh_and_clears_it_for_unsupported_drivers() {
 
     let mut edited = ProfileDraft::edit(&profile, false);
     assert!(edited.ssh_enabled);
+    assert!(edited.visible_fields().contains(&ProfileField::SshHost));
     assert_eq!(edited.ssh_host.value(), "bastion.example.com");
     assert_eq!(edited.ssh_port.value(), "2222");
     edited.ssh_enabled = false;

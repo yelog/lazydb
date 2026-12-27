@@ -7622,6 +7622,28 @@ async fn save_profile_transaction(
         }
     }
 
+    // Some adapters apply read-only access when opening the pool or file.
+    // Do not retire an in-memory database just to update the UI policy.
+    use crate::profile::DatabaseKind;
+    let read_only_requires_reconnect = match profile.kind {
+        DatabaseKind::Sqlite => profile.sqlite_path.is_some(),
+        DatabaseKind::DuckDb => profile.duckdb_path.is_some(),
+        DatabaseKind::Postgres
+        | DatabaseKind::CockroachDb
+        | DatabaseKind::MySql
+        | DatabaseKind::MariaDb
+        | DatabaseKind::TiDb
+        | DatabaseKind::SqlServer
+        | DatabaseKind::BigQuery
+        | DatabaseKind::Elasticsearch
+        | DatabaseKind::OpenSearch => true,
+        DatabaseKind::Oracle
+        | DatabaseKind::Snowflake
+        | DatabaseKind::ClickHouse
+        | DatabaseKind::Redis
+        | DatabaseKind::Valkey
+        | DatabaseKind::MongoDb => false,
+    };
     let change = ProfileChange {
         connection_settings_changed: old_profile.as_ref().is_none_or(|old| {
             old.kind != profile.kind
@@ -7644,9 +7666,7 @@ async fn save_profile_transaction(
                 || old.elasticsearch_options != profile.elasticsearch_options
                 || old.opensearch_options != profile.opensearch_options
                 || old.ssh != profile.ssh
-                || ((profile.kind.is_search_rest()
-                    || profile.kind == crate::profile::DatabaseKind::BigQuery)
-                    && old.read_only != profile.read_only)
+                || (read_only_requires_reconnect && old.read_only != profile.read_only)
                 || old.pg_options != profile.pg_options
         }),
         catalog_scope_changed: old_profile
@@ -7654,9 +7674,7 @@ async fn save_profile_transaction(
             .is_none_or(|old| old.catalog_scope != profile.catalog_scope),
         display_only_changed: old_profile.as_ref().is_none_or(|old| {
             old.name != profile.name
-                || (!profile.kind.is_search_rest()
-                    && profile.kind != crate::profile::DatabaseKind::BigQuery
-                    && old.read_only != profile.read_only)
+                || (!read_only_requires_reconnect && old.read_only != profile.read_only)
                 || old.environment != profile.environment
         }),
         credentials_changed,

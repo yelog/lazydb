@@ -237,6 +237,10 @@ impl ExecutionTarget {
             .or_else(|| (profile.kind == DatabaseKind::DuckDb).then(|| "memory".to_owned()))
             .filter(|database| !database.is_empty())
             .or_else(|| (profile.kind.is_search_rest()).then(|| "default".to_owned()))
+            .or_else(|| {
+                (profile.kind == DatabaseKind::MongoDb)
+                    .then(|| crate::profile::MONGODB_DEFAULT_DATABASE.to_owned())
+            })
             .unwrap_or_default();
         let schema = match profile.kind {
             DatabaseKind::MySql
@@ -362,6 +366,11 @@ impl ExecutionTarget {
             }
             DatabaseKind::Sqlite => {}
             DatabaseKind::DuckDb => configured.default_schema = self.schema.clone(),
+            // Supplying an implicit database in a MongoDB URI would also
+            // change the driver's default authentication source.
+            DatabaseKind::MongoDb
+                if profile.database.is_none()
+                    && self.database == crate::profile::MONGODB_DEFAULT_DATABASE => {}
             DatabaseKind::Redis | DatabaseKind::Valkey | DatabaseKind::MongoDb => {
                 configured.database = Some(self.database.clone());
                 configured.default_schema = None;

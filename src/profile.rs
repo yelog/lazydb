@@ -9,6 +9,10 @@ use uuid::Uuid;
 
 use crate::persistence::local_credentials::EncryptedCredential;
 
+/// The database used for MongoDB operations when the URI omits its path.
+/// Leave that path absent for authentication, which has its own defaults.
+pub(crate) const MONGODB_DEFAULT_DATABASE: &str = "test";
+
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum DatabaseKind {
@@ -60,6 +64,13 @@ impl DatabaseKind {
 
     pub const fn is_postgres_compatible(self) -> bool {
         matches!(self, Self::Postgres | Self::CockroachDb)
+    }
+
+    pub(crate) const fn uses_database_as_schema(self) -> bool {
+        matches!(
+            self,
+            Self::MySql | Self::MariaDb | Self::TiDb | Self::ClickHouse
+        )
     }
 
     pub fn is_relational(self) -> bool {
@@ -260,20 +271,16 @@ impl CatalogScope {
         // This name never restricts which indices can be queried.
         let database = if kind.is_search_rest() && database.trim().is_empty() {
             "default"
+        } else if kind == DatabaseKind::MongoDb && database.is_empty() {
+            MONGODB_DEFAULT_DATABASE
         } else {
             database
         };
-        let schemas = match (kind, default_schema) {
-            (
-                DatabaseKind::MySql
-                | DatabaseKind::TiDb
-                | DatabaseKind::ClickHouse
-                | DatabaseKind::Elasticsearch
-                | DatabaseKind::OpenSearch,
-                _,
-            )
-            | (_, None) => CatalogSelection::All,
-            (_, Some(schema)) => CatalogSelection::Selected(vec![schema.to_owned()]),
+        let schemas = match default_schema {
+            Some(schema) if !kind.uses_database_as_schema() && !kind.is_search_rest() => {
+                CatalogSelection::Selected(vec![schema.to_owned()])
+            }
+            _ => CatalogSelection::All,
         };
 
         Self {
@@ -2654,6 +2661,8 @@ fn format_mongodb_url(
     if let Some(database) = profile.database.as_deref() {
         output.push('/');
         output.push_str(&utf8_percent_encode(database, URL_COMPONENT).to_string());
+    } else if !options.uri_options.is_empty() {
+        output.push('/');
     }
     if !options.uri_options.is_empty() {
         output.push('?');

@@ -2151,6 +2151,77 @@ async fn runtime_accepts_same_generation_for_independent_profiles() {
 }
 
 #[tokio::test]
+async fn changing_sqlite_file_access_reopens_the_file_with_the_saved_permissions() {
+    use lazydb::model::profile_manager::ProfileField;
+    let temp = TempDir::new().unwrap();
+    let profile = file_profile(&temp.path().join("mode.db"), "mode", "original").await;
+    let profile_id = profile.id;
+    let store = ProfileStore::new(temp.path().join("connections.toml"));
+    store.save(vec![profile.clone()]).unwrap();
+    let mut app = app_with_console(vec![profile.clone()]);
+    let (mut runtime, mut receiver) = runtime(
+        &temp,
+        vec![profile],
+        Arc::new(MissingSecretStore::default()),
+        None,
+    );
+    let mut connection = connect(&mut app, &mut runtime, &mut receiver, profile_id).await;
+    for read_only in [true, false] {
+        app.update(Action::ProfileStartEdit { profile_id });
+        app.update(Action::ProfileToggleField(ProfileField::ReadOnly));
+        dispatch(
+            &mut app,
+            &mut runtime,
+            Action::ProfileSave { connect: true },
+        );
+        let saved = next_action(&mut receiver).await;
+        assert!(
+            matches!(&saved, Action::ProfileSaved { profile, .. } if profile.read_only == read_only)
+        );
+        let commands = dispatch(&mut app, &mut runtime, saved);
+        assert!(
+            commands
+                .iter()
+                .any(|command| matches!(command, Command::Connect { .. }))
+        );
+        loop {
+            let action = next_action(&mut receiver).await;
+            let connected = matches!(action, Action::ConnectionSucceeded { .. });
+            assert!(connected || matches!(action, Action::DisconnectCompleted { .. }));
+            dispatch(&mut app, &mut runtime, action);
+            if connected {
+                break;
+            }
+        }
+        drain_catalog(&mut app, &mut runtime, &mut receiver).await;
+        let current = app.connection.active_identity().unwrap();
+        assert_ne!(current, connection);
+        connection = current;
+        // Exercise the SQLite file handle itself, independently of editor policy.
+        runtime.dispatch(Command::RunQuery {
+            history_mode: Default::default(),
+            connection,
+            target: app.connection.target.clone().unwrap(),
+            tab_id: app.active_console().id,
+            console_id: app.active_console().id,
+            generation: connection.generation,
+            sql: "UPDATE marker SET value = 'changed'".into(),
+        });
+        let result = next_action(&mut receiver).await;
+        if read_only {
+            assert!(matches!(result, Action::QueryFailed { .. }), "{result:?}");
+        } else {
+            assert!(matches!(result, Action::QueryFinished { .. }), "{result:?}");
+        }
+    }
+    assert_eq!(
+        run_marker_query(&mut app, &mut runtime, &mut receiver).await,
+        "changed"
+    );
+    runtime.shutdown().await;
+}
+
+#[tokio::test]
 async fn runtime_rejects_target_mismatch_before_query_io() {
     let temp = TempDir::new().unwrap();
     let mut profile = file_profile(&temp.path().join("target.db"), "target", "alpha").await;

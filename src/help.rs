@@ -3003,7 +3003,7 @@ static SHORTCUT_CATALOG: &[Shortcut] = &[
         ProfileFormSave,
         [ProfileManagerForm],
         "Enter",
-        "save and connect",
+        "Save & Connect, or activate focused Test / Cancel",
         display
     ),
     row!(

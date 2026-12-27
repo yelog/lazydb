@@ -125,11 +125,17 @@ schedule the same trailing parse; cursor movement alone does not. Automatic
 parsing updates the structured connection fields without changing the URL
 editor contents or its cursor.
 
-`Enter` in the URL field remains the form's **save and connect** action. It does
-not manually parse or normalize the URL. Saving while the latest URL is still
-syncing, or when its latest parse failed, is rejected; wait for synchronization
-and press `Enter` again. `Esc` still closes the form, and `Tab`/`Shift-Tab`
-continue to move between fields with their existing end-of-field validation.
+`Enter` activates **Save & Connect** unless **Test** or **Cancel** has focus.
+Saving and testing parse the latest URL immediately, even during the 300ms
+delay. An invalid URL keeps focus in the URL field and leaves the previous
+connection fields intact. Correct it before trying again. `Ctrl-t` tests the
+connection without saving. `Esc` closes the form.
+
+The header shows the current driver, environment, and read-only or read-write
+access. For drivers that support SSH, use `Space` on **SSH tunnel** to show
+or hide the tunnel fields. Editing an existing tunnel shows its settings.
+Turning it off keeps the values in the draft until you close the form.
+Saving while it is off removes the tunnel from the saved profile.
 
 In the SQL Editor, the target and transaction status shown on the editor's
 top-right border are also mouse controls. Clicking the target opens the same
@@ -1070,7 +1076,7 @@ query capability. It replaces the underlying grid hints.
 | `Tab`, `Shift-Tab`, BackTab | Move fields |
 | `j/k`, Up/Down | Move fields; literal in text fields where applicable |
 | Left/Right, `h/l` | Cycle compatible driver/options |
-| `Enter` | Save and connect; activate Test/Cancel when focused |
+| `Enter` | **Save & Connect**, or activate **Test** or **Cancel** when focused |
 | `Space` | Open Visible objects, change/toggle options, or activate a focused button |
 | `Ctrl-t` | Test connection |
 | `Esc` | Close manager |

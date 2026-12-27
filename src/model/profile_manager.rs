@@ -3,7 +3,7 @@ use std::{
     collections::hash_map::DefaultHasher,
     fmt,
     hash::{Hash, Hasher},
-    path::PathBuf,
+    path::{Path, PathBuf},
     time::{Duration, Instant},
 };
 
@@ -131,6 +131,37 @@ pub enum ProfileField {
     Test,
     Save,
     Cancel,
+}
+
+impl ProfileField {
+    pub(crate) fn is_text(self) -> bool {
+        matches!(
+            self,
+            Self::Url
+                | Self::Name
+                | Self::Host
+                | Self::Port
+                | Self::User
+                | Self::Password
+                | Self::Database
+                | Self::Schema
+                | Self::SqlitePath
+                | Self::DuckDbPath
+                | Self::CaCertPath
+                | Self::CredentialsFile
+                | Self::Location
+                | Self::DataProject
+                | Self::MaximumBytesBilled
+                | Self::QueryTimeoutSecs
+                | Self::SshHost
+                | Self::SshUser
+                | Self::SshPort
+                | Self::SshIdentityFile
+                | Self::SshConfigFile
+                | Self::SshProxyJump
+                | Self::SshKnownHostsFile
+        )
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -387,6 +418,8 @@ pub struct ProfileDraft {
     pub kind: DatabaseKind,
     recent_drivers: [Option<DatabaseKind>; 2],
     automatic_port: Option<String>,
+    explicit_ssl_mode: Option<SslMode>,
+    explicit_schema: bool,
     pub url_format: ConnectionUrlFormat,
     url: SecretTextInput,
     url_selection: Option<(usize, usize)>,
@@ -503,6 +536,8 @@ impl ProfileDraft {
             url_format: ConnectionUrlFormat::default_for(kind),
             recent_drivers: [None, None],
             automatic_port: (kind != DatabaseKind::DuckDb).then(|| port.to_owned()),
+            explicit_ssl_mode: None,
+            explicit_schema: false,
             url: SecretTextInput::default(),
             url_selection: None,
             url_pending: false,
@@ -611,6 +646,8 @@ impl ProfileDraft {
             kind: profile.kind,
             recent_drivers: [None, None],
             automatic_port: None,
+            explicit_ssl_mode: default_port(profile.kind).map(|_| profile.ssl_mode),
+            explicit_schema: profile.default_schema.is_some(),
             url_format: if profile.url_format.is_compatible(profile.kind) {
                 profile.url_format
             } else {
@@ -845,19 +882,8 @@ impl ProfileDraft {
             return false;
         }
 
-        let result = self.parse_url();
-        match result {
-            Ok(parsed) => {
-                self.apply_parsed_url(parsed);
-                true
-            }
-            Err(error) => {
-                self.url_pending = false;
-                self.url_parse_deadline = None;
-                self.url_error = Some(error.to_string());
-                true
-            }
-        }
+        self.sync_pending_url();
+        true
     }
 
     pub fn url_error(&self) -> Option<&str> {
@@ -869,20 +895,24 @@ impl ProfileDraft {
     }
 
     pub fn commit_url(&mut self) -> Result<(), ProfileValidationError> {
-        if !self.url_pending {
-            return self.url_error.as_ref().map_or(Ok(()), |error| {
-                Err(ProfileValidationError::new(ProfileField::Url, error))
-            });
+        if self.url_pending {
+            self.sync_pending_url();
+            if self.url_error.is_none() {
+                self.refresh_url();
+            }
         }
-        let parsed = self.parse_url().map_err(|error| {
-            let message = error.to_string();
-            self.url_error = Some(message.clone());
-            ProfileValidationError::new(ProfileField::Url, message)
-        })?;
+        self.url_error.as_ref().map_or(Ok(()), |error| {
+            Err(ProfileValidationError::new(ProfileField::Url, error))
+        })
+    }
 
-        self.apply_parsed_url(parsed);
-        self.refresh_url();
-        Ok(())
+    fn sync_pending_url(&mut self) {
+        self.url_pending = false;
+        self.url_parse_deadline = None;
+        match self.parse_url() {
+            Ok(parsed) => self.apply_parsed_url(parsed),
+            Err(error) => self.url_error = Some(error.to_string()),
+        }
     }
 
     fn parse_url(&self) -> Result<ParsedConnectionUrl, crate::profile::ProfileError> {
@@ -923,10 +953,6 @@ impl ProfileDraft {
         if self.kind != parsed.kind
             && (self.kind == DatabaseKind::OpenSearch || parsed.kind == DatabaseKind::OpenSearch)
         {
-            self.password = SecretTextInput::default();
-            self.has_stored_credential = false;
-            self.credential_reset = true;
-            self.credential_changed();
             self.ca_cert_path.set("");
             self.opensearch_auth = Default::default();
         } else if !parsed.kind.is_search_rest() {
@@ -935,6 +961,7 @@ impl ProfileDraft {
         if !parsed.kind.supports_ssh() {
             self.clear_ssh();
         }
+        self.prepare_driver_change(parsed.kind);
         self.kind = parsed.kind;
         self.automatic_port = match parsed.kind {
             DatabaseKind::ClickHouse if parsed.port == Some(8123) => Some("8123".to_owned()),
@@ -957,12 +984,6 @@ impl ProfileDraft {
             .set(bigquery.maximum_bytes_billed.to_string());
         self.query_timeout_secs
             .set(bigquery.query_timeout_secs.to_string());
-        if parsed.kind == DatabaseKind::BigQuery {
-            self.password = SecretTextInput::default();
-            self.has_stored_credential = false;
-            self.credential_reset = true;
-            self.credential_changed();
-        }
         self.host.set(parsed.host.unwrap_or_default());
         self.port
             .set(parsed.port.map(|port| port.to_string()).unwrap_or_default());
@@ -970,11 +991,17 @@ impl ProfileDraft {
             self.user.set(parsed.user.unwrap_or_default());
         }
         self.database.set(parsed.database.unwrap_or_default());
+        self.explicit_schema = parsed.default_schema.is_some();
         self.schema.set(parsed.default_schema.unwrap_or_default());
         self.ssl_mode = parsed.ssl_mode;
-        // A URL without a read-only flag must not silently unlock production.
-        self.read_only =
-            parsed.read_only || (self.environment == Environment::Production && self.read_only);
+        self.explicit_ssl_mode = default_port(parsed.kind).map(|_| parsed.ssl_mode);
+        // An unspecified URL option preserves the user's access choice. The
+        // read-only guard in production still requires a deliberate form toggle.
+        if parsed.read_only
+            || (parsed.read_only_explicit && self.environment != Environment::Production)
+        {
+            self.read_only = parsed.read_only;
+        }
         self.sqlite_memory = parsed.sqlite_memory;
         self.sqlite_path.set(
             parsed
@@ -982,11 +1009,15 @@ impl ProfileDraft {
                 .map(|path| path.to_string_lossy().into_owned())
                 .unwrap_or_default(),
         );
+        self.duckdb_path.set(
+            parsed
+                .duckdb_path
+                .map(|path| path.to_string_lossy().into_owned())
+                .unwrap_or_default(),
+        );
         if let Some(password) = parsed.password {
             self.set_password(password.expose_secret().to_owned());
         }
-        self.url_pending = false;
-        self.url_parse_deadline = None;
         self.url_error = None;
         self.invalidate_catalog_discovery();
         self.sync_derived_catalog_scope();
@@ -1131,6 +1162,8 @@ impl ProfileDraft {
     fn connection_field_changed(&mut self, field: ProfileField) {
         if field == ProfileField::Port {
             self.automatic_port = None;
+        } else if field == ProfileField::Schema {
+            self.explicit_schema = true;
         }
         if field == ProfileField::Password {
             self.credential_changed();
@@ -1263,37 +1296,47 @@ impl ProfileDraft {
     }
 
     pub fn visible_fields(&self) -> &'static [ProfileField] {
+        let ssh = usize::from(self.ssh_enabled);
         match (self.kind, self.sqlite_memory) {
             (DatabaseKind::BigQuery, _) => &BIGQUERY_FIELDS,
-            (DatabaseKind::Postgres | DatabaseKind::CockroachDb, _) => &POSTGRES_FIELDS,
-            (DatabaseKind::MySql, _) => &MYSQL_FIELDS,
-            (DatabaseKind::SqlServer, _) => &POSTGRES_FIELDS,
+            (DatabaseKind::Postgres | DatabaseKind::CockroachDb | DatabaseKind::SqlServer, _) => {
+                POSTGRES_FIELDS[ssh]
+            }
+            (
+                DatabaseKind::MySql
+                | DatabaseKind::MariaDb
+                | DatabaseKind::TiDb
+                | DatabaseKind::ClickHouse,
+                _,
+            ) => MYSQL_FIELDS[ssh],
             (DatabaseKind::Snowflake, _) => &SNOWFLAKE_FIELDS,
             (DatabaseKind::Sqlite, false) => &SQLITE_FILE_FIELDS,
             (DatabaseKind::Sqlite, true) => &SQLITE_MEMORY_FIELDS,
             (DatabaseKind::DuckDb, _) => &DUCKDB_FIELDS,
-            (DatabaseKind::MariaDb | DatabaseKind::TiDb, _) => &MYSQL_FIELDS,
             (DatabaseKind::Oracle, _) => &ORACLE_FIELDS,
-            (DatabaseKind::Redis | DatabaseKind::Valkey, _) => &REDIS_FIELDS,
-            (DatabaseKind::MongoDb, _) => &MONGODB_FIELDS,
-            (DatabaseKind::ClickHouse, _) => &MYSQL_FIELDS,
+            (DatabaseKind::Redis | DatabaseKind::Valkey | DatabaseKind::MongoDb, _) => {
+                REDIS_AND_MONGO_FIELDS[ssh]
+            }
             (DatabaseKind::Elasticsearch, _)
                 if self.elasticsearch_auth == crate::profile::ElasticsearchAuth::ApiKey =>
             {
-                &ELASTICSEARCH_API_KEY_FIELDS
+                ELASTICSEARCH_API_KEY_FIELDS[ssh]
             }
-            (DatabaseKind::Elasticsearch, _) => &ELASTICSEARCH_FIELDS,
+            (DatabaseKind::Elasticsearch, _) => ELASTICSEARCH_FIELDS[ssh],
             (DatabaseKind::OpenSearch, _)
                 if self.opensearch_auth == crate::profile::OpenSearchAuth::None =>
             {
-                &OPENSEARCH_NO_AUTH_FIELDS
+                OPENSEARCH_NO_AUTH_FIELDS[ssh]
             }
-            (DatabaseKind::OpenSearch, _) => &OPENSEARCH_FIELDS,
+            (DatabaseKind::OpenSearch, _) => OPENSEARCH_FIELDS[ssh],
         }
     }
 
     pub fn password_storage_choices(&self) -> &'static [PasswordStorageChoice] {
-        if matches!(self.kind, DatabaseKind::Sqlite | DatabaseKind::BigQuery) {
+        if matches!(
+            self.kind,
+            DatabaseKind::Sqlite | DatabaseKind::DuckDb | DatabaseKind::BigQuery
+        ) {
             &[]
         } else if matches!(
             self.system_credential_availability,
@@ -1407,7 +1450,7 @@ impl ProfileDraft {
                     .flatten(),
                     None,
                     self.ssl_mode,
-                    self.mongodb_options.clone(),
+                    None,
                     None,
                 )
             }
@@ -1434,7 +1477,7 @@ impl ProfileDraft {
                     Some("main".to_owned()),
                     path,
                     SslMode::Disable,
-                    self.mongodb_options.clone(),
+                    None,
                     None,
                 )
             }
@@ -1447,19 +1490,13 @@ impl ProfileDraft {
                     ));
                 }
                 let path = (!raw.is_empty()).then(|| PathBuf::from(raw));
-                let database = path
-                    .as_ref()
-                    .and_then(|path| path.file_stem())
-                    .and_then(|stem| stem.to_str())
-                    .unwrap_or("memory")
-                    .to_owned();
                 (
                     None,
                     None,
                     None,
-                    Some(database),
+                    Some(self.duckdb_database().to_owned()),
                     Some(optional(&self.schema).unwrap_or_else(|| "main".into())),
-                    path.clone(),
+                    None,
                     SslMode::Disable,
                     None,
                     path,
@@ -1493,64 +1530,22 @@ impl ProfileDraft {
                     None,
                     None,
                     self.ssl_mode,
-                    self.mongodb_options.clone(),
+                    None,
                     None,
                 )
             }
             DatabaseKind::MongoDb => {
-                let host = required(&self.host, ProfileField::Host, "host is required")?;
-                let port = if self.url_format == ConnectionUrlFormat::MongoDbSrv {
-                    None
-                } else {
-                    Some(
-                        self.port
-                            .value()
-                            .trim()
-                            .parse::<u16>()
-                            .ok()
-                            .filter(|port| *port > 0)
-                            .ok_or_else(|| {
-                                ProfileValidationError::new(
-                                    ProfileField::Port,
-                                    "port must be an integer from 1 to 65535",
-                                )
-                            })?,
-                    )
-                };
-                let uri_options = self
-                    .mongodb_options
-                    .as_ref()
-                    .map(|options| options.uri_options.clone())
-                    .unwrap_or_default();
-                let srv = self.url_format == ConnectionUrlFormat::MongoDbSrv;
-                let profile_options = self
-                    .mongodb_options
-                    .as_ref()
-                    .filter(|options| {
-                        options.srv == srv
-                            && options
-                                .seeds
-                                .first()
-                                .is_some_and(|seed| seed.host == host && seed.port == port)
-                    })
-                    .cloned()
-                    .unwrap_or_else(|| crate::profile::MongoConnectionOptions {
-                        seeds: vec![crate::profile::MongoSeed {
-                            host: host.clone(),
-                            port,
-                        }],
-                        srv,
-                        uri_options,
-                    });
+                // Save and test the same seed list that is shown in the URL.
+                let profile = self.connection_profile_for_url()?;
                 (
-                    Some(host),
-                    port,
-                    optional(&self.user),
-                    optional(&self.database),
+                    profile.host,
+                    profile.port,
+                    profile.user,
+                    profile.database,
                     None,
                     None,
                     self.ssl_mode,
-                    Some(profile_options),
+                    profile.mongodb_options,
                     None,
                 )
             }
@@ -1729,10 +1724,12 @@ impl ProfileDraft {
                 mongodb_options,
                 elasticsearch_options: self.elasticsearch_options(),
                 opensearch_options: self.opensearch_options(),
-                pg_options: (self.kind != DatabaseKind::BigQuery)
+                pg_options: self
+                    .kind
+                    .is_postgres_compatible()
                     .then(|| self.pg_options.clone())
                     .flatten(),
-                snowflake_options: (self.kind != DatabaseKind::BigQuery)
+                snowflake_options: (self.kind == DatabaseKind::Snowflake)
                     .then(|| self.snowflake_options.clone())
                     .flatten(),
                 bigquery_options: self.bigquery_options()?,
@@ -1747,6 +1744,14 @@ impl ProfileDraft {
             credential,
             self.credential_revision,
         ))
+    }
+
+    fn duckdb_database(&self) -> &str {
+        Path::new(self.duckdb_path.value().trim())
+            .file_stem()
+            .and_then(|stem| stem.to_str())
+            .filter(|stem| !stem.is_empty())
+            .unwrap_or("memory")
     }
 
     fn bigquery_options(
@@ -1908,7 +1913,10 @@ impl ProfileDraft {
         {
             return CredentialUpdate::Forget;
         }
-        if matches!(self.kind, DatabaseKind::Sqlite | DatabaseKind::BigQuery) {
+        if matches!(
+            self.kind,
+            DatabaseKind::Sqlite | DatabaseKind::DuckDb | DatabaseKind::BigQuery
+        ) {
             return if !matches!(self.original_credential_policy, CredentialPolicy::None) {
                 CredentialUpdate::Forget
             } else {
@@ -1965,7 +1973,7 @@ impl ProfileDraft {
                 Some("main".to_owned()),
             ),
             DatabaseKind::DuckDb => (
-                self.duckdb_path.value(),
+                self.duckdb_database(),
                 Some(optional(&self.schema).unwrap_or_else(|| "main".into())),
             ),
             DatabaseKind::Redis | DatabaseKind::Valkey => (self.database.value(), None),
@@ -2082,6 +2090,45 @@ impl ProfileDraft {
         }
     }
 
+    fn prepare_driver_change(&mut self, target: DatabaseKind) {
+        let cross_category = self.category() != descriptor(target).category;
+        // A custom SQL catalog scope cannot be edited on a MongoDB or Redis
+        // form and may exclude the new target. Pasting and clicking must agree.
+        if cross_category {
+            self.catalog_scope_mode = CatalogScopeMode::Derived;
+        }
+        // Neither a saved secret nor a newly typed one may follow the user
+        // across a change of authentication mechanism or file database.
+        let isolated = |kind| {
+            matches!(
+                kind,
+                DatabaseKind::ClickHouse | DatabaseKind::DuckDb | DatabaseKind::OpenSearch
+            )
+        };
+        if cross_category
+            || target == DatabaseKind::BigQuery
+            || (self.kind != target && (isolated(self.kind) || isolated(target)))
+        {
+            self.password = SecretTextInput::default();
+            self.has_stored_credential = false;
+            self.credential_reset = true;
+            self.credential_changed();
+        }
+    }
+
+    fn sync_clickhouse_transport(&mut self) {
+        let (format, port) = if self.ssl_mode == SslMode::Disable {
+            (ConnectionUrlFormat::ClickHouse, "8123")
+        } else {
+            (ConnectionUrlFormat::ClickHouseTls, "8443")
+        };
+        self.url_format = format;
+        if self.automatic_port.as_deref() == Some(self.port.value()) {
+            self.port.set(port);
+            self.automatic_port = Some(port.to_owned());
+        }
+    }
+
     fn set_kind(&mut self, kind: DatabaseKind) {
         if self.kind == kind {
             return;
@@ -2097,25 +2144,32 @@ impl ProfileDraft {
         }
         if self.kind == DatabaseKind::OpenSearch || kind == DatabaseKind::OpenSearch {
             self.set_opensearch_auth(crate::profile::OpenSearchAuth::Basic);
-            self.password = SecretTextInput::default();
-            self.has_stored_credential = false;
-            self.credential_reset = true;
-            self.credential_changed();
             self.ca_cert_path.set("");
         }
+        self.prepare_driver_change(kind);
         let previous = self.kind;
+        if matches!(previous, DatabaseKind::Sqlite | DatabaseKind::DuckDb)
+            && matches!(
+                kind,
+                DatabaseKind::Postgres
+                    | DatabaseKind::CockroachDb
+                    | DatabaseKind::MySql
+                    | DatabaseKind::MariaDb
+                    | DatabaseKind::TiDb
+                    | DatabaseKind::SqlServer
+                    | DatabaseKind::Oracle
+            )
+        {
+            self.ssl_mode = self.explicit_ssl_mode.unwrap_or(SslMode::Prefer);
+        }
         self.recent_drivers[usize::from(self.category() == DatabaseCategory::NonRelational)] =
             Some(previous);
-        let cross_category = self.category() != descriptor(kind).category;
         let port_is_automatic = self.automatic_port.as_deref() == Some(self.port.value());
         if let Some(target_port) = default_port(kind)
             && (self.port.value().trim().is_empty() || port_is_automatic)
         {
             self.port.set(target_port.to_string());
             self.automatic_port = Some(target_port.to_string());
-        }
-        if cross_category {
-            self.catalog_scope_mode = CatalogScopeMode::Derived;
         }
         self.kind = kind;
         self.url_format = if kind.is_redis_compatible() {
@@ -2128,10 +2182,6 @@ impl ProfileDraft {
                 self.host.set("");
                 self.port.set("");
                 self.user.set("");
-                self.password = SecretTextInput::default();
-                self.has_stored_credential = false;
-                self.credential_reset = true;
-                self.credential_changed();
                 self.schema.set("");
                 self.ssl_mode = SslMode::VerifyFull;
             }
@@ -2154,9 +2204,6 @@ impl ProfileDraft {
                 if self.schema.value().trim().is_empty() || self.schema.value() == "main" {
                     self.schema.set("public");
                 }
-                if previous == DatabaseKind::Sqlite && self.ssl_mode == SslMode::Disable {
-                    self.ssl_mode = SslMode::Prefer;
-                }
             }
             DatabaseKind::MySql | DatabaseKind::MariaDb | DatabaseKind::TiDb => {
                 if kind == DatabaseKind::TiDb && self.user.value().trim().is_empty() {
@@ -2167,9 +2214,6 @@ impl ProfileDraft {
                 }
                 if self.schema.value() == "public" || self.schema.value() == "main" {
                     self.schema.set("");
-                }
-                if previous == DatabaseKind::Sqlite && self.ssl_mode == SslMode::Disable {
-                    self.ssl_mode = SslMode::Prefer;
                 }
             }
             DatabaseKind::SqlServer => {
@@ -2182,16 +2226,18 @@ impl ProfileDraft {
                 {
                     self.schema.set("dbo");
                 }
-                if previous == DatabaseKind::Sqlite && self.ssl_mode == SslMode::Disable {
-                    self.ssl_mode = SslMode::Prefer;
-                }
             }
             DatabaseKind::Sqlite => self.ssl_mode = SslMode::Disable,
             DatabaseKind::DuckDb => {
                 self.ssl_mode = SslMode::Disable;
-                self.host.set("");
-                self.port.set("");
-                self.user.set("");
+                // Like SQLite, the file profile excludes network fields from
+                // submission but keeps them in the draft for a driver round trip.
+                if self.schema.value().trim().is_empty()
+                    || (!self.explicit_schema
+                        && matches!(self.schema.value(), "public" | "dbo" | "PUBLIC"))
+                {
+                    self.schema.set("main");
+                }
             }
             DatabaseKind::Redis | DatabaseKind::Valkey => {
                 if self.host.value().trim().is_empty() {
@@ -2233,19 +2279,19 @@ impl ProfileDraft {
                 if self.host.value().trim().is_empty() {
                     self.host.set("localhost");
                 }
-                if self.port.value().trim().is_empty() {
-                    self.port.set("8123");
-                    self.automatic_port = Some("8123".to_owned());
-                }
                 if self.database.value().trim().is_empty() {
                     self.database.set("default");
                 }
                 if self.user.value().trim().is_empty() {
                     self.user.set("default");
                 }
-                if previous.is_redis_compatible() {
-                    self.ssl_mode = SslMode::Disable;
-                }
+                // Prefer is the inherited PostgreSQL default. A deliberate
+                // selection of Prefer (or stronger) requests HTTPS here.
+                self.ssl_mode = self.explicit_ssl_mode.unwrap_or(match self.ssl_mode {
+                    SslMode::Prefer => SslMode::Disable,
+                    mode => mode,
+                });
+                self.sync_clickhouse_transport();
             }
             DatabaseKind::Elasticsearch | DatabaseKind::OpenSearch => {
                 if self.host.value().trim().is_empty() {
@@ -2260,9 +2306,6 @@ impl ProfileDraft {
                 }
                 if self.schema.value() == "public" || self.schema.value() == "main" {
                     self.schema.set("");
-                }
-                if previous == DatabaseKind::Sqlite && self.ssl_mode == SslMode::Disable {
-                    self.ssl_mode = SslMode::Prefer;
                 }
             }
         }
@@ -2327,6 +2370,7 @@ impl ProfileDraft {
     }
 
     fn connection_profile_for_url(&self) -> Result<ConnectionProfile, ProfileValidationError> {
+        let mut mongodb_options = None;
         let (host, port, user, database, default_schema, sqlite_path) = match self.kind {
             DatabaseKind::BigQuery => {
                 let project = required(
@@ -2353,20 +2397,13 @@ impl ProfileDraft {
                         "in-memory DuckDB cannot be read-only",
                     ));
                 }
-                let path = raw.map(PathBuf::from);
-                let database = path
-                    .as_ref()
-                    .and_then(|path| path.file_stem())
-                    .and_then(|name| name.to_str())
-                    .unwrap_or("memory")
-                    .to_owned();
                 (
                     None,
                     None,
                     None,
-                    Some(database),
+                    Some(self.duckdb_database().to_owned()),
                     Some(optional(&self.schema).unwrap_or_else(|| "main".into())),
-                    path,
+                    None,
                 )
             }
             DatabaseKind::Postgres
@@ -2548,10 +2585,11 @@ impl ProfileDraft {
                 )
             }
             DatabaseKind::MongoDb => {
-                let host = optional(&self.host).ok_or_else(|| {
-                    ProfileValidationError::new(ProfileField::Host, "host is required")
-                })?;
-                let port = if self.url_format == ConnectionUrlFormat::MongoDbSrv {
+                let host = required(&self.host, ProfileField::Host, "host is required")?;
+                let srv = self.url_format == ConnectionUrlFormat::MongoDbSrv;
+                // Standard URIs can leave the port implicit on any seed.
+                // SRV records always supply their own ports.
+                let port = if srv || self.port.value().trim().is_empty() {
                     None
                 } else {
                     Some(
@@ -2569,6 +2607,23 @@ impl ProfileDraft {
                             })?,
                     )
                 };
+                let seed = crate::profile::MongoSeed {
+                    host: host.clone(),
+                    port,
+                };
+                let previous = self.mongodb_options.as_ref();
+                mongodb_options = Some(match previous {
+                    Some(options) if options.srv == srv && options.seeds.first() == Some(&seed) => {
+                        options.clone()
+                    }
+                    _ => crate::profile::MongoConnectionOptions {
+                        seeds: vec![seed],
+                        srv,
+                        uri_options: previous
+                            .map(|options| options.uri_options.clone())
+                            .unwrap_or_default(),
+                    },
+                });
                 (
                     Some(host),
                     port,
@@ -2592,15 +2647,15 @@ impl ProfileDraft {
             database,
             default_schema,
             sqlite_path,
-            mongodb_options: (self.kind != DatabaseKind::BigQuery)
-                .then(|| self.mongodb_options.clone())
-                .flatten(),
+            mongodb_options,
             elasticsearch_options: self.elasticsearch_options(),
             opensearch_options: self.opensearch_options(),
-            pg_options: (self.kind != DatabaseKind::BigQuery)
+            pg_options: self
+                .kind
+                .is_postgres_compatible()
                 .then(|| self.pg_options.clone())
                 .flatten(),
-            snowflake_options: (self.kind != DatabaseKind::BigQuery)
+            snowflake_options: (self.kind == DatabaseKind::Snowflake)
                 .then(|| self.snowflake_options.clone())
                 .flatten(),
             bigquery_options: self.bigquery_options()?,
@@ -3016,11 +3071,7 @@ impl ProfileManagerState {
                 || self.scope_selected_row.as_deref() == Some(&format!("database:{database}"))
             {
                 let selected_schemas = selected_schema(&draft.catalog_scope, database);
-                let database_is_schema = matches!(
-                    draft.kind,
-                    DatabaseKind::MySql | DatabaseKind::MariaDb | DatabaseKind::TiDb
-                );
-                if database_is_schema {
+                if draft.kind.uses_database_as_schema() {
                     rows.push(ScopeRow {
                         id: format!("database:{database}:schema:{database}"),
                         name: database.to_owned(),
@@ -3296,15 +3347,22 @@ impl ProfileManagerState {
                     ConnectionUrlFormat::compatible_formats(draft.kind),
                     delta,
                 );
-                if draft.kind.is_search_rest() {
+                if draft.kind.is_search_rest() || draft.kind == DatabaseKind::ClickHouse {
                     draft.ssl_mode = if matches!(
                         draft.url_format,
-                        ConnectionUrlFormat::ElasticsearchTls | ConnectionUrlFormat::OpenSearchTls
+                        ConnectionUrlFormat::ElasticsearchTls
+                            | ConnectionUrlFormat::OpenSearchTls
+                            | ConnectionUrlFormat::ClickHouseTls
                     ) {
                         SslMode::VerifyFull
                     } else {
                         SslMode::Disable
                     };
+                    draft.explicit_ssl_mode = Some(draft.ssl_mode);
+                    if draft.kind == DatabaseKind::ClickHouse {
+                        draft.sync_clickhouse_transport();
+                    }
+                    draft.invalidate_catalog_discovery();
                 }
                 draft.refresh_url();
             }
@@ -3345,6 +3403,10 @@ impl ProfileManagerState {
                     ]
                 };
                 draft.ssl_mode = cycle_value(draft.ssl_mode, choices, delta);
+                draft.explicit_ssl_mode = Some(draft.ssl_mode);
+                if draft.kind == DatabaseKind::ClickHouse {
+                    draft.sync_clickhouse_transport();
+                }
                 if draft.kind.is_redis_compatible() {
                     draft.url_format = redis_compatible_url_format(draft.kind, draft.ssl_mode);
                 }
@@ -3648,10 +3710,7 @@ fn toggle_scope(
         }
         return true;
     };
-    if matches!(
-        kind,
-        DatabaseKind::MySql | DatabaseKind::MariaDb | DatabaseKind::TiDb
-    ) {
+    if kind.uses_database_as_schema() {
         return false;
     }
     let discovered_schemas = discovered
@@ -3889,7 +3948,39 @@ const SNOWFLAKE_FIELDS: [ProfileField; 18] = [
     ProfileField::Cancel,
 ];
 
-const POSTGRES_FIELDS: [ProfileField; 26] = [
+// SSH-capable drivers share the same optional section and action row.
+// Keep both static field lists so drawing and keyboard navigation agree.
+macro_rules! tunnel_fields {
+    ($($field:path),+ $(,)?) => {
+        [
+            &[
+                $($field,)+
+                ProfileField::SshEnabled,
+                ProfileField::Url,
+                ProfileField::Test,
+                ProfileField::Save,
+                ProfileField::Cancel,
+            ],
+            &[
+                $($field,)+
+                ProfileField::SshEnabled,
+                ProfileField::SshHost,
+                ProfileField::SshUser,
+                ProfileField::SshPort,
+                ProfileField::SshIdentityFile,
+                ProfileField::SshConfigFile,
+                ProfileField::SshProxyJump,
+                ProfileField::SshKnownHostsFile,
+                ProfileField::Url,
+                ProfileField::Test,
+                ProfileField::Save,
+                ProfileField::Cancel,
+            ],
+        ]
+    };
+}
+
+const POSTGRES_FIELDS: [&[ProfileField]; 2] = tunnel_fields![
     ProfileField::DatabaseCategory,
     ProfileField::Kind,
     ProfileField::Name,
@@ -3904,18 +3995,6 @@ const POSTGRES_FIELDS: [ProfileField; 26] = [
     ProfileField::SslMode,
     ProfileField::Environment,
     ProfileField::ReadOnly,
-    ProfileField::SshEnabled,
-    ProfileField::SshHost,
-    ProfileField::SshUser,
-    ProfileField::SshPort,
-    ProfileField::SshIdentityFile,
-    ProfileField::SshConfigFile,
-    ProfileField::SshProxyJump,
-    ProfileField::SshKnownHostsFile,
-    ProfileField::Url,
-    ProfileField::Test,
-    ProfileField::Save,
-    ProfileField::Cancel,
 ];
 
 const ORACLE_FIELDS: [ProfileField; 17] = [
@@ -3938,7 +4017,7 @@ const ORACLE_FIELDS: [ProfileField; 17] = [
     ProfileField::Cancel,
 ];
 
-const ELASTICSEARCH_FIELDS: [ProfileField; 27] = [
+const ELASTICSEARCH_FIELDS: [&[ProfileField]; 2] = tunnel_fields![
     ProfileField::DatabaseCategory,
     ProfileField::Kind,
     ProfileField::Name,
@@ -3954,21 +4033,9 @@ const ELASTICSEARCH_FIELDS: [ProfileField; 27] = [
     ProfileField::CaCertPath,
     ProfileField::Environment,
     ProfileField::ReadOnly,
-    ProfileField::SshEnabled,
-    ProfileField::SshHost,
-    ProfileField::SshUser,
-    ProfileField::SshPort,
-    ProfileField::SshIdentityFile,
-    ProfileField::SshConfigFile,
-    ProfileField::SshProxyJump,
-    ProfileField::SshKnownHostsFile,
-    ProfileField::Url,
-    ProfileField::Test,
-    ProfileField::Save,
-    ProfileField::Cancel,
 ];
 
-const OPENSEARCH_FIELDS: [ProfileField; 27] = [
+const OPENSEARCH_FIELDS: [&[ProfileField]; 2] = tunnel_fields![
     ProfileField::DatabaseCategory,
     ProfileField::Kind,
     ProfileField::Name,
@@ -3984,21 +4051,9 @@ const OPENSEARCH_FIELDS: [ProfileField; 27] = [
     ProfileField::CaCertPath,
     ProfileField::Environment,
     ProfileField::ReadOnly,
-    ProfileField::SshEnabled,
-    ProfileField::SshHost,
-    ProfileField::SshUser,
-    ProfileField::SshPort,
-    ProfileField::SshIdentityFile,
-    ProfileField::SshConfigFile,
-    ProfileField::SshProxyJump,
-    ProfileField::SshKnownHostsFile,
-    ProfileField::Url,
-    ProfileField::Test,
-    ProfileField::Save,
-    ProfileField::Cancel,
 ];
 
-const OPENSEARCH_NO_AUTH_FIELDS: [ProfileField; 24] = [
+const OPENSEARCH_NO_AUTH_FIELDS: [&[ProfileField]; 2] = tunnel_fields![
     ProfileField::DatabaseCategory,
     ProfileField::Kind,
     ProfileField::Name,
@@ -4011,21 +4066,9 @@ const OPENSEARCH_NO_AUTH_FIELDS: [ProfileField; 24] = [
     ProfileField::CaCertPath,
     ProfileField::Environment,
     ProfileField::ReadOnly,
-    ProfileField::SshEnabled,
-    ProfileField::SshHost,
-    ProfileField::SshUser,
-    ProfileField::SshPort,
-    ProfileField::SshIdentityFile,
-    ProfileField::SshConfigFile,
-    ProfileField::SshProxyJump,
-    ProfileField::SshKnownHostsFile,
-    ProfileField::Url,
-    ProfileField::Test,
-    ProfileField::Save,
-    ProfileField::Cancel,
 ];
 
-const ELASTICSEARCH_API_KEY_FIELDS: [ProfileField; 26] = [
+const ELASTICSEARCH_API_KEY_FIELDS: [&[ProfileField]; 2] = tunnel_fields![
     ProfileField::DatabaseCategory,
     ProfileField::Kind,
     ProfileField::Name,
@@ -4040,21 +4083,9 @@ const ELASTICSEARCH_API_KEY_FIELDS: [ProfileField; 26] = [
     ProfileField::CaCertPath,
     ProfileField::Environment,
     ProfileField::ReadOnly,
-    ProfileField::SshEnabled,
-    ProfileField::SshHost,
-    ProfileField::SshUser,
-    ProfileField::SshPort,
-    ProfileField::SshIdentityFile,
-    ProfileField::SshConfigFile,
-    ProfileField::SshProxyJump,
-    ProfileField::SshKnownHostsFile,
-    ProfileField::Url,
-    ProfileField::Test,
-    ProfileField::Save,
-    ProfileField::Cancel,
 ];
 
-const MYSQL_FIELDS: [ProfileField; 25] = [
+const MYSQL_FIELDS: [&[ProfileField]; 2] = tunnel_fields![
     ProfileField::DatabaseCategory,
     ProfileField::Kind,
     ProfileField::Name,
@@ -4068,18 +4099,6 @@ const MYSQL_FIELDS: [ProfileField; 25] = [
     ProfileField::SslMode,
     ProfileField::Environment,
     ProfileField::ReadOnly,
-    ProfileField::SshEnabled,
-    ProfileField::SshHost,
-    ProfileField::SshUser,
-    ProfileField::SshPort,
-    ProfileField::SshIdentityFile,
-    ProfileField::SshConfigFile,
-    ProfileField::SshProxyJump,
-    ProfileField::SshKnownHostsFile,
-    ProfileField::Url,
-    ProfileField::Test,
-    ProfileField::Save,
-    ProfileField::Cancel,
 ];
 
 const SQLITE_FILE_FIELDS: [ProfileField; 11] = [
@@ -4123,7 +4142,7 @@ const DUCKDB_FIELDS: [ProfileField; 11] = [
     ProfileField::Cancel,
 ];
 
-const REDIS_FIELDS: [ProfileField; 24] = [
+const REDIS_AND_MONGO_FIELDS: [&[ProfileField]; 2] = tunnel_fields![
     ProfileField::DatabaseCategory,
     ProfileField::Kind,
     ProfileField::Name,
@@ -4136,44 +4155,6 @@ const REDIS_FIELDS: [ProfileField; 24] = [
     ProfileField::SslMode,
     ProfileField::Environment,
     ProfileField::ReadOnly,
-    ProfileField::SshEnabled,
-    ProfileField::SshHost,
-    ProfileField::SshUser,
-    ProfileField::SshPort,
-    ProfileField::SshIdentityFile,
-    ProfileField::SshConfigFile,
-    ProfileField::SshProxyJump,
-    ProfileField::SshKnownHostsFile,
-    ProfileField::Url,
-    ProfileField::Test,
-    ProfileField::Save,
-    ProfileField::Cancel,
-];
-
-const MONGODB_FIELDS: [ProfileField; 23] = [
-    ProfileField::DatabaseCategory,
-    ProfileField::Kind,
-    ProfileField::Name,
-    ProfileField::Host,
-    ProfileField::Port,
-    ProfileField::Database,
-    ProfileField::User,
-    ProfileField::Password,
-    ProfileField::PasswordStorage,
-    ProfileField::SslMode,
-    ProfileField::Environment,
-    ProfileField::ReadOnly,
-    ProfileField::SshEnabled,
-    ProfileField::SshHost,
-    ProfileField::SshUser,
-    ProfileField::SshPort,
-    ProfileField::SshIdentityFile,
-    ProfileField::SshConfigFile,
-    ProfileField::SshProxyJump,
-    ProfileField::SshKnownHostsFile,
-    ProfileField::Url,
-    ProfileField::Test,
-    ProfileField::Cancel,
 ];
 
 const PASSWORD_STORAGE_CHOICES: [PasswordStorageChoice; 2] = [

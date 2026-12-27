@@ -2706,13 +2706,17 @@ fn the_field_list_shows_a_shape_marker_for_container_fields() {
 // ---------------------------------------------------------------------------
 
 fn mongo_url_with_database(url: &str, database: &str) -> String {
-    let (address, query) = url.split_once('?').unwrap_or((url, ""));
-    let address = address.trim_end_matches('/');
-    if query.is_empty() {
-        format!("{address}/{database}")
-    } else {
-        format!("{address}/{database}?{query}")
-    }
+    let mut uri = url::Url::parse(url).expect("standalone MongoDB URL");
+    uri.set_path(database);
+    uri.into()
+}
+
+#[test]
+fn standalone_fixture_replaces_an_existing_database_and_keeps_options() {
+    assert_eq!(
+        mongo_url_with_database("mongodb://localhost:27017/old?directConnection=true", "new"),
+        "mongodb://localhost:27017/new?directConnection=true"
+    );
 }
 
 async fn load_documents(

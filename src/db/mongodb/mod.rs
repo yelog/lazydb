@@ -78,31 +78,18 @@ impl MongoAdapter {
         let database = profile
             .database
             .clone()
-            .unwrap_or_else(|| "test".to_owned());
+            .unwrap_or_else(|| crate::profile::MONGODB_DEFAULT_DATABASE.to_owned());
         if database.contains('\0') || database.contains('.') {
             return Err(DatabaseError::configuration(
                 "MongoDB database name is invalid",
             ));
         }
         let uri = build_uri(profile, uri_options, password)?;
+        // Keep the driver's parsed credentials, including the database used
+        // when authSource is absent and any explicitly chosen mechanism.
         let mut options = ClientOptions::parse(&uri)
             .await
             .map_err(|_| DatabaseError::configuration("MongoDB connection options are invalid"))?;
-        if password.is_some() {
-            options.credential = Some(
-                mongodb::options::Credential::builder()
-                    .username(profile.user.clone())
-                    .password(password.map(|value| value.expose_secret().to_owned()))
-                    .source(
-                        uri_options
-                            .uri_options
-                            .iter()
-                            .find(|(key, _)| key.eq_ignore_ascii_case("authSource"))
-                            .map(|(_, value)| value.clone()),
-                    )
-                    .build(),
-            );
-        }
         options.connect_timeout = Some(Duration::from_secs(5));
         options.server_selection_timeout = Some(Duration::from_secs(10));
         match profile.ssl_mode {
@@ -450,6 +437,8 @@ fn build_uri(
     {
         uri.push('/');
         uri.push_str(&encode_uri_component(database));
+    } else if !config.uri_options.is_empty() {
+        uri.push('/');
     }
     if !config.uri_options.is_empty() {
         uri.push('?');
@@ -691,5 +680,28 @@ mod tests {
             build_uri(&profile, profile.mongodb_options.as_ref().unwrap(), None).unwrap(),
             "mongodb://user%40name@db.example.test/app"
         );
+    }
+
+    #[tokio::test]
+    async fn implicit_operating_database_preserves_the_uri_authentication_source() {
+        use crate::model::execution_target::ExecutionTarget;
+        for (url, source) in [
+            ("mongodb://reader@db/?directConnection=true", "admin"),
+            ("mongodb://reader@db/?authSource=accounts", "accounts"),
+            ("mongodb://reader@db/app", "app"),
+        ] {
+            let imported = import_connection_url(url, None).unwrap().profile;
+            let target = ExecutionTarget::from_profile(&imported);
+            let configured = target.apply_to_profile(&imported).unwrap();
+            let uri = build_uri(
+                &configured,
+                configured.mongodb_options.as_ref().unwrap(),
+                None,
+            )
+            .unwrap();
+            let options = mongodb::options::ClientOptions::parse(&uri).await.unwrap();
+            assert_eq!(options.credential.unwrap().source.as_deref(), Some(source));
+            assert_eq!(options.default_database, imported.database);
+        }
     }
 }

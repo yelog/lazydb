@@ -374,6 +374,224 @@ fn new_clickhouse_uses_http_defaults_and_database_is_its_schema() {
 }
 
 #[test]
+fn manual_driver_selection_matches_clickhouse_and_duckdb_defaults() {
+    for kind in [DatabaseKind::ClickHouse, DatabaseKind::DuckDb] {
+        let mut manager = ProfileManagerState::new(false);
+        manager.start_new(DatabaseKind::Postgres);
+        manager.select_driver(kind);
+        let draft = manager.draft.as_mut().unwrap();
+        draft.name.set("selected");
+        let mut fresh = ProfileDraft::new(kind);
+        fresh.name.set("selected");
+        let expected = fresh.validate(&[]).unwrap().profile;
+        let actual = draft.validate(&[]).unwrap().profile;
+        assert_eq!(draft.url_display(), fresh.url_display());
+        assert_eq!(actual.url_format, expected.url_format);
+        assert_eq!(actual.ssl_mode, expected.ssl_mode);
+        assert_eq!(actual.port, expected.port);
+        assert_eq!(actual.database, expected.database);
+        assert_eq!(actual.default_schema, expected.default_schema);
+        assert_eq!(actual.catalog_scope, expected.catalog_scope);
+    }
+}
+
+#[test]
+fn manual_clickhouse_tls_changes_follow_automatic_ports_only() {
+    let mut manager = ProfileManagerState::new(false);
+    manager.start_new(DatabaseKind::Postgres);
+    manager.focus_field(ProfileField::SslMode);
+    manager.cycle(-2);
+    assert_eq!(
+        manager.draft.as_ref().unwrap().ssl_mode,
+        SslMode::VerifyFull
+    );
+    manager.select_driver(DatabaseKind::ClickHouse);
+    let draft = manager.draft.as_mut().unwrap();
+    draft.name.set("analytics");
+    assert_eq!(draft.port.value(), "8443");
+    assert_eq!(draft.ssl_mode, SslMode::VerifyFull);
+    assert!(draft.url_display().starts_with("clickhouses://"));
+    assert!(draft.validate(&[]).is_ok());
+    manager.cycle(1);
+    let draft = manager.draft.as_mut().unwrap();
+    assert_eq!(draft.port.value(), "8123");
+    assert_eq!(draft.ssl_mode, SslMode::Disable);
+    assert!(draft.url_display().starts_with("clickhouse://"));
+    draft.delete_to_start(ProfileField::Port);
+    draft.paste(ProfileField::Port, "9440");
+    for _ in 0..5 {
+        manager.cycle(1);
+        let draft = manager.draft.as_ref().unwrap();
+        let profile = draft.validate(&[]).unwrap().profile;
+        assert_eq!(profile.port, Some(9440));
+        assert_eq!(
+            profile.url_format == ConnectionUrlFormat::ClickHouseTls,
+            profile.ssl_mode != SslMode::Disable
+        );
+        assert_eq!(
+            lazydb::profile::parse_connection_url(&draft.url_display())
+                .unwrap()
+                .ssl_mode,
+            profile.ssl_mode
+        );
+    }
+}
+
+#[test]
+fn manual_duckdb_switch_preserves_a_typed_schema_and_network_tls_choice() {
+    let mut manager = ProfileManagerState::new(false);
+    manager.start_new(DatabaseKind::Postgres);
+    manager.focus_field(ProfileField::SslMode);
+    manager.cycle(1);
+    manager.focus_field(ProfileField::Schema);
+    manager.delete_to_start();
+    manager.paste("public");
+    manager.select_driver(DatabaseKind::DuckDb);
+    let draft = manager.draft.as_ref().unwrap();
+    assert_eq!(draft.schema.value(), "public");
+    assert_eq!(draft.ssl_mode, SslMode::Disable);
+    manager.select_driver(DatabaseKind::Postgres);
+    let draft = manager.draft.as_ref().unwrap();
+    assert_eq!(draft.ssl_mode, SslMode::Require);
+    assert_eq!(draft.port.value(), "5432");
+}
+
+#[test]
+fn manual_driver_selection_keeps_custom_values_and_isolates_credentials() {
+    let mut profile = saved_postgres_profile();
+    profile.credential_policy = CredentialPolicy::System("fixture".into());
+    profile.default_schema = Some("analytics".into());
+    profile.port = Some(9010);
+    profile.ssl_mode = SslMode::Require;
+    let mut manager = ProfileManagerState::new(false);
+    manager.start_edit(&profile, true);
+    manager
+        .draft
+        .as_mut()
+        .unwrap()
+        .set_password("other-driver-secret");
+    manager.select_driver(DatabaseKind::DuckDb);
+    let draft = manager.draft.as_ref().unwrap();
+    assert_eq!(draft.schema.value(), "analytics");
+    let file = draft.validate(&[]).unwrap();
+    assert!(file.profile.port.is_none());
+    assert!(file.profile.host.is_none());
+    assert!(file.profile.user.is_none());
+    assert!(matches!(file.credential, CredentialUpdate::Forget));
+    manager.select_driver(DatabaseKind::ClickHouse);
+    let draft = manager.draft.as_ref().unwrap();
+    let submission = draft.validate(&[]).unwrap();
+    assert_eq!(submission.profile.port, Some(9010));
+    assert_eq!(submission.profile.ssl_mode, SslMode::Require);
+    assert_eq!(
+        submission.profile.url_format,
+        ConnectionUrlFormat::ClickHouseTls
+    );
+    assert!(!draft.has_stored_credential);
+    assert_eq!(draft.password_len(), 0);
+    assert!(matches!(submission.credential, CredentialUpdate::Forget));
+    assert!(!draft.url_display().contains("other-driver-secret"));
+}
+
+#[test]
+fn mongodb_uri_round_trip_preserves_implicit_ports_seeds_and_database() {
+    use lazydb::model::execution_target::ExecutionTarget;
+    for url in [
+        "mongodb://localhost",
+        "mongodb://db-a,db-b:27018/?replicaSet=rs0",
+        "mongodb://db-a,db-b:27018/app?replicaSet=rs0",
+        "mongodb+srv://cluster.example.test/?authSource=accounts",
+    ] {
+        let mut draft = valid_postgres_draft();
+        replace_profile_url(&mut draft, url);
+        draft.commit_url().unwrap();
+        let profile = draft.validate(&[]).unwrap().profile;
+        assert_eq!(profile.port, None);
+        assert_eq!(draft.url_display(), url);
+        let target = ExecutionTarget::from_profile(&profile);
+        assert_eq!(
+            target.database,
+            profile.database.as_deref().unwrap_or("test")
+        );
+        assert_eq!(target.apply_to_profile(&profile).unwrap(), profile);
+        let edit = ProfileDraft::edit(&profile, false);
+        assert_eq!(edit.url_display(), url);
+        assert_eq!(edit.validate(&[]).unwrap().profile, profile);
+    }
+    let mut draft = ProfileDraft::new(DatabaseKind::MongoDb);
+    draft.name.set("test");
+    draft.port.set("0");
+    assert_eq!(draft.validate(&[]).unwrap_err().field, ProfileField::Port);
+}
+
+#[test]
+fn cross_category_urls_cannot_inherit_a_hidden_database_filter_or_password() {
+    use lazydb::model::execution_target::ExecutionTarget;
+    for url in ["mongodb://db/other", "redis://db/4"] {
+        let mut draft = valid_postgres_draft();
+        draft.catalog_scope_mode = CatalogScopeMode::Explicit;
+        draft.catalog_scope =
+            CatalogScope::for_profile(DatabaseKind::Postgres, "app", Some("audit"));
+        draft.set_password("previous");
+        replace_profile_url(&mut draft, url);
+        draft.commit_url().unwrap();
+        let submission = draft.validate(&[]).unwrap();
+        assert!(matches!(submission.credential, CredentialUpdate::Forget));
+        assert_eq!(draft.catalog_scope_mode, CatalogScopeMode::Derived);
+        assert!(ExecutionTarget::from_profile(&submission.profile).is_valid(&submission.profile));
+    }
+}
+
+#[test]
+fn driver_changes_use_the_current_endpoint_and_only_save_compatible_options() {
+    let mut state = ProfileManagerState::new(false);
+    state.start_new(DatabaseKind::Postgres);
+    let draft = state.draft.as_mut().unwrap();
+    draft.name.set("inventory");
+    replace_profile_url(
+        draft,
+        "postgresql://db.example:27123/app?sslrootcert=ca.crt",
+    );
+    draft.commit_url().unwrap();
+    assert!(draft.pg_options.is_some());
+    state.select_driver(DatabaseKind::MongoDb);
+    let draft = state.draft.as_ref().unwrap();
+    let saved = draft.validate(&[]).unwrap().profile;
+    assert_eq!(draft.url_display(), "mongodb://db.example:27123/app");
+    assert_eq!(saved.mongodb_options.unwrap().seeds[0].port, Some(27123));
+    assert!(saved.pg_options.is_none());
+    state.select_driver(DatabaseKind::Snowflake);
+    state.select_driver(DatabaseKind::Postgres);
+    let saved = state.draft.as_ref().unwrap().validate(&[]).unwrap().profile;
+    assert!(saved.mongodb_options.is_none() && saved.snowflake_options.is_none());
+    assert!(saved.pg_options.is_some());
+}
+
+#[test]
+fn pasting_a_url_without_an_access_option_keeps_the_read_only_choice() {
+    for environment in [
+        Environment::Development,
+        Environment::Staging,
+        Environment::Production,
+    ] {
+        let mut draft = valid_postgres_draft();
+        draft.environment = environment;
+        draft.read_only = true;
+        for url in ["postgresql://db/app", "mongodb://db/app", "redis://db/0"] {
+            replace_profile_url(&mut draft, url);
+            draft.commit_url().unwrap();
+            assert!(
+                draft.validate(&[]).unwrap().profile.read_only,
+                "{environment:?} {url}"
+            );
+        }
+        replace_profile_url(&mut draft, "postgresql://db/app?readOnly=false");
+        draft.commit_url().unwrap();
+        assert_eq!(draft.read_only, environment == Environment::Production);
+    }
+}
+
+#[test]
 fn clickhouse_uri_commit_changes_driver_defaults_and_redacts_password() {
     let mut draft = ProfileDraft::new(DatabaseKind::MySql);
     while draft.url_cursor() > 0 {
@@ -981,13 +1199,6 @@ fn visible_fields_follow_the_selected_driver_and_sqlite_mode() {
             ProfileField::Environment,
             ProfileField::ReadOnly,
             ProfileField::SshEnabled,
-            ProfileField::SshHost,
-            ProfileField::SshUser,
-            ProfileField::SshPort,
-            ProfileField::SshIdentityFile,
-            ProfileField::SshConfigFile,
-            ProfileField::SshProxyJump,
-            ProfileField::SshKnownHostsFile,
             ProfileField::Url,
             ProfileField::Test,
             ProfileField::Save,
@@ -1114,6 +1325,11 @@ fn visible_field_navigation_reaches_url_before_actions_without_url_format() {
     state.move_field(1);
     assert_eq!(state.selected_field, ProfileField::SshEnabled);
     state.move_field(1);
+    assert_eq!(state.selected_field, ProfileField::Url);
+    state.move_field(-1);
+    assert_eq!(state.selected_field, ProfileField::SshEnabled);
+    state.toggle();
+    state.move_field(1);
     assert_eq!(state.selected_field, ProfileField::SshHost);
     state.selected_field = ProfileField::SshKnownHostsFile;
     state.move_field(1);
@@ -1122,6 +1338,47 @@ fn visible_field_navigation_reaches_url_before_actions_without_url_format() {
     assert_eq!(state.selected_field, ProfileField::Test);
     state.move_field(-1);
     assert_eq!(state.selected_field, ProfileField::Url);
+}
+
+#[test]
+fn driver_forms_share_action_order_and_only_expose_enabled_tunnel_options() {
+    for kind in lazydb::model::profile_manager::DRIVER_ORDER {
+        let mut manager = ProfileManagerState::new(false);
+        manager.start_new(kind);
+        let fields = manager.visible_fields();
+        let actions = [
+            ProfileField::Url,
+            ProfileField::Test,
+            ProfileField::Save,
+            ProfileField::Cancel,
+        ];
+        assert!(fields.ends_with(&actions), "{kind:?}");
+        assert_eq!(
+            fields.contains(&ProfileField::SshEnabled),
+            kind.supports_ssh(),
+            "{kind:?}"
+        );
+        assert!(!fields.contains(&ProfileField::SshHost), "{kind:?}");
+        if !kind.supports_ssh() {
+            continue;
+        }
+        manager.focus_field(ProfileField::SshEnabled);
+        manager.toggle();
+        assert!(manager.visible_fields().ends_with(&actions));
+        manager.move_field(1);
+        assert_eq!(manager.selected_field, ProfileField::SshHost);
+        manager.paste("jump.example");
+        manager.focus_field(ProfileField::SshEnabled);
+        manager.toggle();
+        assert_eq!(manager.visible_fields(), fields);
+        manager.focus_field(ProfileField::SshHost);
+        assert_eq!(manager.selected_field, ProfileField::SshEnabled);
+        manager.toggle();
+        assert_eq!(
+            manager.draft.as_ref().unwrap().ssh_host.value(),
+            "jump.example"
+        );
+    }
 }
 
 #[test]
@@ -1214,21 +1471,25 @@ fn scope_picker_keeps_all_and_selected_schema_modes_exclusive() {
 }
 
 #[test]
-fn mysql_schema_alias_row_is_selected_and_read_only() {
-    let mut state = ProfileManagerState::new(false);
-    state.start_new(DatabaseKind::MySql);
-    state.draft.as_mut().unwrap().database.set("sales");
-    state.open_scope_picker();
+fn database_schema_alias_rows_are_selected_and_read_only() {
+    for kind in [
+        DatabaseKind::MySql,
+        DatabaseKind::MariaDb,
+        DatabaseKind::TiDb,
+        DatabaseKind::ClickHouse,
+    ] {
+        let mut state = ProfileManagerState::new(false);
+        state.start_new(kind);
+        state.draft.as_mut().unwrap().database.set("sales");
+        state.open_scope_picker();
 
-    let row = state
-        .scope_row("database:sales:schema:sales")
-        .expect("mirror row");
-    assert_eq!(
-        row.selection,
-        lazydb::model::profile_manager::ScopeSelectionState::Checked
-    );
-    assert!(row.read_only);
-    assert!(!state.toggle_scope_row("database:sales:schema:sales"));
+        let row = state
+            .scope_row("database:sales:schema:sales")
+            .expect("mirror row");
+        assert_eq!(row.selection, ScopeSelectionState::Checked);
+        assert!(row.read_only);
+        assert!(!state.toggle_scope_row("database:sales:schema:sales"));
+    }
 }
 
 #[test]

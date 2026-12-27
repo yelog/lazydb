@@ -11649,13 +11649,17 @@ impl App {
                 Vec::new()
             }
             Action::ProfileSelectDriver(kind) => {
-                if let Some(manager) = self.editable_profile_manager_mut() {
+                if let Some(manager) = self.editable_profile_manager_mut()
+                    && manager.commit_url().is_ok()
+                {
                     manager.select_driver(kind);
                 }
                 Vec::new()
             }
             Action::ProfileSelectCategory(category) => {
-                if let Some(manager) = self.editable_profile_manager_mut() {
+                if let Some(manager) = self.editable_profile_manager_mut()
+                    && manager.commit_url().is_ok()
+                {
                     if let Some(draft) = manager.draft.as_mut() {
                         draft.select_category(category);
                     }
@@ -20396,6 +20400,10 @@ impl App {
         }) else {
             return Vec::new();
         };
+        // Submit the latest paste even when the URL debounce has not fired.
+        if manager.commit_url().is_err() {
+            return Vec::new();
+        }
         let Some(draft) = manager.draft.as_ref() else {
             return Vec::new();
         };

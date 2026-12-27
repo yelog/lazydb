@@ -94,10 +94,30 @@ fn render_form(
     }
     let layout = form_layout(inner);
     let busy = manager.operation.is_some();
-    let status = manager.operation.map(operation_name).map_or_else(
-        || format!("{} PROFILE", kind_name(draft.kind)),
-        |operation| format!("BUSY // {operation}"),
-    );
+    let status = if let Some(operation) = manager.operation {
+        Line::from(format!("BUSY // {}", operation_name(operation)))
+    } else {
+        // Keep access, tunnel and authentication visible when fields scroll away.
+        let mut line = Line::from(vec![
+            Span::raw(kind_name(draft.kind)),
+            super::environment_access_badge(draft.environment, draft.read_only, theme),
+        ]);
+        if draft.ssh_enabled {
+            line.push_span("· SSH ");
+        }
+        if draft.kind == DatabaseKind::BigQuery {
+            line.push_span("· ADC");
+        } else if draft.visible_fields().contains(&ProfileField::Password) {
+            line.push_span(if draft.password_len() > 0 {
+                "· New credential"
+            } else if draft.has_stored_credential {
+                "· Stored credential"
+            } else {
+                "· No credential set"
+            });
+        }
+        line
+    };
     frame.render_widget(
         Paragraph::new(status).style(
             Style::new()
@@ -217,7 +237,11 @@ fn render_form(
             ),
             (
                 ProfileButton::Save,
-                "Save",
+                if manager.operation == Some(ProfileOperation::Saving) {
+                    "Save"
+                } else {
+                    field_label(ProfileField::Save, draft.kind)
+                },
                 manager.selected_field == ProfileField::Save,
             ),
             (
@@ -230,13 +254,16 @@ fn render_form(
         state,
         theme,
     );
-    render_interactive_hint(
-        frame,
-        layout.hint,
-        &form_hints(manager.selected_field, inner.width),
-        theme,
-        state,
-    );
+    let hints = match manager.operation {
+        None => form_hints(manager.selected_field, inner.width),
+        Some(ProfileOperation::Testing) => vec![ShortcutHint::with_keys(
+            "Esc",
+            "cancel test and close",
+            [KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)],
+        )],
+        Some(_) => Vec::new(),
+    };
+    render_interactive_hint(frame, layout.hint, &hints, theme, state);
 }
 
 fn render_confirmation(
@@ -975,6 +1002,127 @@ mod tests {
         ui::Theme,
     };
 
+    fn draw_form(app: &App, width: u16, height: u16) -> (String, UiState) {
+        let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+        let mut state = UiState::default();
+        terminal
+            .draw(|frame| {
+                render_profile_manager(
+                    frame,
+                    frame.area(),
+                    app,
+                    &mut state,
+                    Theme::default(),
+                    IconSet::default(),
+                );
+            })
+            .unwrap();
+        let text = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect();
+        (text, state)
+    }
+
+    #[test]
+    fn connection_form_buttons_and_hints_match_enter_and_mouse_even_when_scrolled() {
+        use crate::{
+            action::Action,
+            input::{keymap::Keymap, mouse::map_mouse},
+        };
+        use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
+
+        let mut app = App::new(Vec::new());
+        app.update(Action::OpenProfileManager);
+        app.update(Action::ProfileFocusField(ProfileField::Environment));
+        app.update(Action::ProfileCycle(-1));
+        app.update(Action::ProfileFocusField(ProfileField::Url));
+        let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+        let save = Action::ProfileSave { connect: true };
+        assert_eq!(Keymap::default().map(enter, &app), Some(save.clone()));
+        for (width, height) in [(56, 20), (80, 24), (120, 30), (160, 40)] {
+            let (text, state) = draw_form(&app, width, height);
+            for label in ["[PROD] RO", "[ Save & Connect ]", "Enter save & connect"] {
+                assert!(text.contains(label), "missing {label} at {width}: {text}");
+            }
+            assert!(!text.contains("SSH host / alias"));
+            for target in [
+                HitTarget::ProfileButton(ProfileButton::Save),
+                HitTarget::Shortcut(vec![enter]),
+            ] {
+                let region = state
+                    .hit_regions
+                    .iter()
+                    .find(|r| r.target == target)
+                    .unwrap();
+                let click = MouseEvent {
+                    kind: MouseEventKind::Down(MouseButton::Left),
+                    column: region.area.right() - 1,
+                    row: region.area.y,
+                    modifiers: KeyModifiers::NONE,
+                };
+                assert_eq!(map_mouse(click, &state, &app), Some(save.clone()));
+            }
+        }
+        for (field, hint, action) in [
+            (ProfileField::Test, "Enter test", Action::ProfileTest),
+            (
+                ProfileField::Cancel,
+                "Enter cancel",
+                Action::CloseProfileManager,
+            ),
+        ] {
+            app.update(Action::ProfileFocusField(field));
+            let (text, _) = draw_form(&app, 56, 20);
+            assert!(text.contains(hint));
+            assert!(!text.contains("Enter save"));
+            assert_eq!(Keymap::default().map(enter, &app), Some(action));
+        }
+
+        app.profile_manager.as_mut().unwrap().operation = Some(ProfileOperation::Saving);
+        let (text, state) = draw_form(&app, 80, 24);
+        assert!(!text.contains("Save & Connect"));
+        assert!(!state.hit_regions.iter().any(|r| matches!(
+            r.target,
+            HitTarget::ProfileButton(_) | HitTarget::Shortcut(_)
+        )));
+    }
+
+    #[test]
+    fn enabled_tunnel_validation_scrolls_to_the_invalid_field_on_small_screens() {
+        use crate::action::Action;
+
+        let mut app = App::new(Vec::new());
+        app.update(Action::OpenProfileManager);
+        let draft = app
+            .profile_manager
+            .as_mut()
+            .unwrap()
+            .draft
+            .as_mut()
+            .unwrap();
+        draft.name.set("tunnel");
+        draft.database.set("example");
+        app.update(Action::ProfileToggleField(ProfileField::SshEnabled));
+        assert!(app.update(Action::ProfileSave { connect: true }).is_empty());
+        assert_eq!(
+            app.profile_manager.as_ref().unwrap().selected_field,
+            ProfileField::SshHost
+        );
+        let (text, state) = draw_form(&app, 56, 20);
+        assert!(text.contains("· SSH"));
+        assert!(text.contains("SSH host / alias"));
+        assert!(
+            state
+                .hit_regions
+                .iter()
+                .any(|r| r.target == HitTarget::ProfileField(ProfileField::SshHost))
+        );
+    }
+
     #[test]
     fn bigquery_form_renders_billing_dataset_adc_and_limits_without_password() {
         let mut app = App::new(Vec::new());
@@ -1186,7 +1334,7 @@ fn form_hints(field: ProfileField, width: u16) -> Vec<ShortcutHint<'static>> {
     let enter_description = match field {
         ProfileField::Test => "test",
         ProfileField::Cancel => "cancel",
-        _ => "save",
+        _ => "save & connect",
     };
     if width < 70 {
         let mut hints = vec![
@@ -1202,14 +1350,15 @@ fn form_hints(field: ProfileField, width: u16) -> Vec<ShortcutHint<'static>> {
                 [KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)],
             ),
         ];
-        if field == ProfileField::VisibleObjects {
-            hints.insert(
-                1,
-                ShortcutHint::with_keys(
-                    "Space",
-                    "visible objects",
-                    [KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE)],
-                ),
+        if field == ProfileField::VisibleObjects || is_toggle_field(field) {
+            hints[0] = ShortcutHint::with_keys(
+                "Space",
+                if field == ProfileField::VisibleObjects {
+                    "scope"
+                } else {
+                    "toggle"
+                },
+                [KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE)],
             );
         }
         return hints;
@@ -1227,7 +1376,7 @@ fn form_hints(field: ProfileField, width: u16) -> Vec<ShortcutHint<'static>> {
             [KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)],
         ),
     ];
-    if is_text_field(field) {
+    if field.is_text() {
         hints.extend([
             ShortcutHint::with_keys(
                 "Tab",
@@ -1264,35 +1413,6 @@ fn form_hints(field: ProfileField, width: u16) -> Vec<ShortcutHint<'static>> {
     } else if !is_button_field(field) {
     }
     hints
-}
-
-fn is_text_field(field: ProfileField) -> bool {
-    matches!(
-        field,
-        ProfileField::Url
-            | ProfileField::Name
-            | ProfileField::Host
-            | ProfileField::Port
-            | ProfileField::User
-            | ProfileField::Password
-            | ProfileField::Database
-            | ProfileField::Schema
-            | ProfileField::SqlitePath
-            | ProfileField::DuckDbPath
-            | ProfileField::CaCertPath
-            | ProfileField::CredentialsFile
-            | ProfileField::Location
-            | ProfileField::DataProject
-            | ProfileField::MaximumBytesBilled
-            | ProfileField::QueryTimeoutSecs
-            | ProfileField::SshHost
-            | ProfileField::SshUser
-            | ProfileField::SshPort
-            | ProfileField::SshIdentityFile
-            | ProfileField::SshConfigFile
-            | ProfileField::SshProxyJump
-            | ProfileField::SshKnownHostsFile
-    )
 }
 
 fn is_cycle_field(field: ProfileField) -> bool {
@@ -1631,7 +1751,7 @@ fn field_label(field: ProfileField, kind: DatabaseKind) -> &'static str {
         ProfileField::SshProxyJump => "SSH proxy jump",
         ProfileField::SshKnownHostsFile => "Known hosts file",
         ProfileField::Test => "Test",
-        ProfileField::Save => "Save",
+        ProfileField::Save => "Save & Connect",
         ProfileField::Cancel => "Cancel",
     }
 }
