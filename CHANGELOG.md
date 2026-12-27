@@ -462,6 +462,78 @@
 - [`661d5125`](https://github.com/yelog/lazydb/commit/661d5125) Merge pull request #58 from yelog/dependabot/github_actions/actions/upload-pages-artifact-5.0.1
 - [`db9aa18f`](https://github.com/yelog/lazydb/commit/db9aa18f) build(deps): bump actions/upload-pages-artifact from 5.0.0 to 5.0.1
 
+## [0.4.1] - 2026-12-27
+
+### Added
+
+- Run the LazyDB CLI on Linux AMD64 and ARM64 with `yelogeek/lazydb` or `ghcr.io/yelog/lazydb`. The Compose example starts a token-protected, read-only MCP server over Streamable HTTP using one database connection configured through environment variables.
+- Save SQL favorites per user or project, open temporary consoles without saving their text, and send unbound drafts from Neovim. Choose how much SQL history to record and review entries before pruning them.
+- Navigate multiple result sets without rerunning a batch, draft a filter from a cell, and export selected or loaded rows. SQLite and PostgreSQL also support streaming all matching rows after review.
+- Preview estimated query plans, follow foreign keys in either direction, and validate and append CSV rows in a transaction on SQLite and PostgreSQL.
+- Inspect exact table and view definitions with `lazydb agent describe` and explore foreign keys through the CLI and the MCP `get_relationships` tool.
+- Recover readable drafts after interrupted saves or missing workspace files. Preview and export recovered content before completing recovery.
+
+### Changed
+
+- MCP `describe_object` now resolves exact names and returns structured column, constraint, and index metadata with optional DDL. Clients that parsed search results need to update their response handling.
+- Group related SQL history steps by execution and filter by connection. Keep the selected field when changing records, and retain the connection that returned a catalog search result.
+- Show contextual shortcuts, connection guidance, and running tasks in the terminal. Distinguish local grid edits from writes and report uncertain transaction outcomes separately from confirmed rollbacks.
+
+### Security
+
+- Require users to verify the target before running destructive or unclassified SQL on production connections. A confirmation expires when the target or statement changes.
+
+### Fixed
+
+- Honor the default connection selected with `mcp serve --connection` across requests. An explicit connection overrides the default only for that call.
+- Keep paging, filtering, and exports tied to the last successful query. Preserve omitted fields, nulls, and empty text when pasting rows, and undo a multi-row paste in one step.
+- Apply edited connection URLs before testing or saving, preserve MongoDB authentication settings, and discard pending SQL when its target changes.
+- Keep dashboard samples scoped to their database, separate Redis local search from server scans, and handle quoted delimiters and catalog patterns in ClickHouse.
+
+### Internal
+
+- Reuse the tested native images across Docker Hub and GHCR and verify version tags in both registries before updating the channel tags. Expand CI coverage of connection forms, result workflows, and foreign key navigation.
+
+### Commits
+
+- [`415a2b43`](https://github.com/yelog/lazydb/commit/415a2b43) test(clickhouse): match scoped agent catalog queries
+- [`5a373921`](https://github.com/yelog/lazydb/commit/5a373921) test(workflows): exercise connection and result flows across drivers
+- [`ee667cc4`](https://github.com/yelog/lazydb/commit/ee667cc4) fix(tasks): keep hidden jobs accessible and cancel only once
+- [`8285da30`](https://github.com/yelog/lazydb/commit/8285da30) feat(tui): show contextual shortcuts and guide empty workspaces
+- [`e0cf56f7`](https://github.com/yelog/lazydb/commit/e0cf56f7) feat(records): keep the selected field across row navigation
+- [`3b241cdb`](https://github.com/yelog/lazydb/commit/3b241cdb) fix(dashboard): track sample freshness by connection and database
+- [`990d0272`](https://github.com/yelog/lazydb/commit/990d0272) fix(redis): separate local find from scans and track delete progress
+- [`302d4840`](https://github.com/yelog/lazydb/commit/302d4840) feat(search): preserve connection scope across catalog navigation
+- [`2c9b4eba`](https://github.com/yelog/lazydb/commit/2c9b4eba) feat(filters): draft a WHERE clause from the selected cell
+- [`a1cff8db`](https://github.com/yelog/lazydb/commit/a1cff8db) fix(results): keep filters, paging and exports on the same query
+- [`de5f073a`](https://github.com/yelog/lazydb/commit/de5f073a) feat(grid): distinguish local edits from database writes
+- [`d3e654dc`](https://github.com/yelog/lazydb/commit/d3e654dc) fix(clickhouse): handle catalog patterns and quoted SQL delimiters
+- [`1433e35f`](https://github.com/yelog/lazydb/commit/1433e35f) feat(history): group SQL execution steps and filter by connection
+- [`cb13f3c0`](https://github.com/yelog/lazydb/commit/cb13f3c0) fix(console): bind pending SQL to the selected connection
+- [`cb7488b8`](https://github.com/yelog/lazydb/commit/cb7488b8) feat(profiles): align connection forms with driver settings
+- [`2e54dc70`](https://github.com/yelog/lazydb/commit/2e54dc70) docs(docker): use yelogeek/lazydb in Docker Hub examples
+- [`b7530f98`](https://github.com/yelog/lazydb/commit/b7530f98) feat(docker): publish the lazydb CLI image to GHCR and Docker Hub
+- [`67f21fca`](https://github.com/yelog/lazydb/commit/67f21fca) feat(import): validate and append CSV rows in one transaction
+- [`c74445af`](https://github.com/yelog/lazydb/commit/c74445af) feat(sql): preview estimated SQLite and PostgreSQL query plans
+- [`b38693c5`](https://github.com/yelog/lazydb/commit/b38693c5) feat(relations): navigate incoming and outgoing foreign key rows
+- [`3c25aa6f`](https://github.com/yelog/lazydb/commit/3c25aa6f) feat(tui): receive unbound temporary SQL drafts from Neovim
+- [`1052942a`](https://github.com/yelog/lazydb/commit/1052942a) feat(sql): isolate temporary consoles and control history retention
+- [`c18057c6`](https://github.com/yelog/lazydb/commit/c18057c6) feat(mcp): serve read-only HTTP in Docker and publish to GHCR
+- [`000fc6e4`](https://github.com/yelog/lazydb/commit/000fc6e4) feat(export): stream verified SQLite and PostgreSQL results
+- [`764bc130`](https://github.com/yelog/lazydb/commit/764bc130) feat(results): select rows and export loaded grid data
+- [`2cc2c156`](https://github.com/yelog/lazydb/commit/2cc2c156) feat(sql): save and reopen personal and project favorites
+- [`e5063481`](https://github.com/yelog/lazydb/commit/e5063481) feat(agent): expose scoped foreign keys and catalog metadata
+- [`2bab0718`](https://github.com/yelog/lazydb/commit/2bab0718) feat(sql): guard production writes and report uncertain outcomes
+- [`d53f1c3a`](https://github.com/yelog/lazydb/commit/d53f1c3a) feat(editor): reuse SQL history and preserve pasted row values
+- [`b35924b7`](https://github.com/yelog/lazydb/commit/b35924b7) feat(workspace): protect and recover interrupted draft sessions
+- [`37b8731b`](https://github.com/yelog/lazydb/commit/37b8731b) fix(mcp): honor the default connection for the server session
+- [`788c7910`](https://github.com/yelog/lazydb/commit/788c7910) feat(agent): describe exact tables and views through CLI and MCP
+- [`3ee83a81`](https://github.com/yelog/lazydb/commit/3ee83a81) fix(relation): paste all yanked rows as one undoable edit
+- [`6f7d03c2`](https://github.com/yelog/lazydb/commit/6f7d03c2) fix(results): navigate every result set without rerunning the batch
+- [`37a2e4af`](https://github.com/yelog/lazydb/commit/37a2e4af) fix(history): match literal searches and copy the original SQL
+- [`0efed699`](https://github.com/yelog/lazydb/commit/0efed699) fix(workspace): recover readable drafts when SQL files go missing
+- [`d67c3b81`](https://github.com/yelog/lazydb/commit/d67c3b81) fix(ui): keep execution risks visible for long database targets
+
 ## Unreleased
 
 ### Fixed
@@ -2814,7 +2886,8 @@ Changes that are not part of a tagged release go here.
   lazy shells without persisting result data across restarts, and profile
   deletion removes the workspace.
 
-[unreleased]: https://github.com/yelog/lazydb/compare/v0.4.0...HEAD
+[unreleased]: https://github.com/yelog/lazydb/compare/v0.4.1...HEAD
+[0.4.1]: https://github.com/yelog/lazydb/compare/v0.4.0...v0.4.1
 [0.4.0]: https://github.com/yelog/lazydb/compare/v0.3.9...v0.4.0
 [0.3.9]: https://github.com/yelog/lazydb/compare/v0.3.8...v0.3.9
 [0.3.8]: https://github.com/yelog/lazydb/compare/v0.3.7...v0.3.8
