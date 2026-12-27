@@ -27,6 +27,7 @@ use crate::{
     ui::{self, UiState, icons::IconSet, theme::Theme},
 };
 
+mod drafts;
 mod input;
 mod viewport;
 
@@ -158,6 +159,10 @@ async fn poll_external_theme(
 }
 
 pub async fn run_tui(cli: Cli) -> Result<RunOutcome> {
+    run_tui_with_drafts(cli, None).await
+}
+
+pub async fn run_tui_with_drafts(cli: Cli, bridge: Option<String>) -> Result<RunOutcome> {
     let project = crate::project::ProjectContext::resolve_current()
         .context("failed to resolve current project")?;
     let startup = load_startup_profiles(&cli)?;
@@ -302,6 +307,7 @@ pub async fn run_tui(cli: Cli) -> Result<RunOutcome> {
         .filter(|_| settings.terminal.color != ColorMode::Never)
         .map(|path| tokio::spawn(poll_external_theme(path, theme_sender)));
 
+    let mut drafts = drafts::listen(bridge, &app.project.root);
     let mut tui = Tui {
         terminal,
         keymap,
@@ -329,6 +335,11 @@ pub async fn run_tui(cli: Cli) -> Result<RunOutcome> {
 
         while !app.should_quit {
             let redraw = tokio::select! {
+                Some(request) = drafts.recv() => {
+                    request.deliver(&mut app);
+                    tui.keymap.expire_pending(&app, Instant::now());
+                    true
+                }
                 terminal_event = terminal_events.next() => {
                     let Some(event) = terminal_event else { break };
                     tui.handle_input(

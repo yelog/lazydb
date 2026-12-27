@@ -183,3 +183,45 @@ impl App {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nvim_delivery_is_temporary_unbound_and_does_not_replace_or_execute() {
+        let (mut app, original, _) = crate::app::tests::connected_query_app("SELECT 42 LIMIT 20");
+        assert!(app.active_console().query_running());
+        let id = app.active_console().id;
+        assert_eq!(id, original);
+        let count = app.tabs.len();
+        app.update(Action::OpenOmni);
+        assert!(!app.accept_editor_draft("SELECT 'blocked'", None));
+        app.update(Action::OmniCancel);
+        assert!(app.accept_editor_draft("SELECT '中文';\nSELECT 2;", Some("orders.sql")));
+        let temp = app.active_console();
+        assert!(
+            app.sql_editors
+                .iter()
+                .any(|r| r.id == temp.id && r.name.ends_with("orders.sql"))
+        );
+        assert!(app.is_temporary_console(temp.id));
+        assert_eq!(app.tabs.len(), count + 1);
+        assert!(
+            temp.execution_target.is_none()
+                && temp.last_execution.is_none()
+                && !temp.query_running()
+        );
+        assert_eq!(app.editor_text(id).unwrap(), "SELECT 42 LIMIT 20");
+        assert_eq!(
+            app.active_editor_text().unwrap(),
+            "SELECT '中文';\nSELECT 2;"
+        );
+        assert!(app.accept_editor_draft("SELECT 3;", Some("../not-a-filename")));
+        assert!(
+            !app.sql_editors
+                .iter()
+                .any(|r| r.name.contains("not-a-filename"))
+        );
+    }
+}

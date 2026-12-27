@@ -91,6 +91,14 @@ pub enum MotionMode {
 
 #[derive(Debug, Subcommand)]
 pub enum Command {
+    /// Offline UTF-8 byte offsets for an editor integration. SQL only enters via stdin.
+    #[command(hide = true)]
+    SqlScope {
+        #[arg(long)]
+        dialect: String,
+        #[arg(long)]
+        cursor: usize,
+    },
     /// Print version information.
     Version {
         #[arg(long)]
@@ -664,6 +672,24 @@ pub fn doctor_report(profile: Option<&str>) -> DoctorReport<'_> {
     }
 }
 
+pub fn statement_range(text: &str, cursor: usize, dialect: &str) -> Option<(usize, usize)> {
+    use crate::sql::{ScopeSource, SqlDialect, resolve_scope};
+    if text.len() > 8 * 1024 * 1024 || !text.is_char_boundary(cursor) || text.contains('\0') {
+        return None;
+    }
+    let dialect = match dialect {
+        "postgres" | "postgresql" => SqlDialect::Postgres,
+        "sqlite" => SqlDialect::Sqlite,
+        "mysql" => SqlDialect::MySql,
+        "mariadb" => SqlDialect::MariaDb,
+        _ => return None,
+    };
+    let ScopeSource::Contiguous(range) = resolve_scope(text, cursor, None, dialect)?.source else {
+        return None;
+    };
+    Some((range.start, range.end))
+}
+
 pub fn render_command(command: &Command) -> Result<String, serde_json::Error> {
     match command {
         Command::Version { json: true } => serde_json::to_string(&version_info()),
@@ -700,7 +726,9 @@ pub fn render_command(command: &Command) -> Result<String, serde_json::Error> {
         | Command::Connections { .. }
         | Command::Mcp { .. }
         | Command::Data(_) => Ok("This command requires asynchronous execution".to_owned()),
-        Command::Lsp(_) => Ok("This command requires asynchronous execution".to_owned()),
+        Command::Lsp(_) | Command::SqlScope { .. } => {
+            Ok("This command requires asynchronous execution".to_owned())
+        }
         Command::Update(_) | Command::Uninstall(_) | Command::MigrateHome(_) => {
             Ok("This command requires asynchronous execution".to_owned())
         }
@@ -825,6 +853,17 @@ mod tests {
             );
         }
         assert!(Cli::try_parse_from(["lazydb", "--motion", "none"]).is_err());
+    }
+
+    #[test]
+    fn offline_editor_scope_uses_utf8_offsets_and_never_expands_invalid_requests() {
+        let text = "SELECT '中文;'; SELECT 42;";
+        let (start, end) =
+            super::statement_range(text, text.find("42").unwrap(), "sqlite").unwrap();
+        assert_eq!(&text[start..end], "SELECT 42;");
+        assert_eq!(super::statement_range(text, 9, "postgres"), None);
+        assert_eq!(super::statement_range(text, 1, "unknown"), None);
+        assert_eq!(super::statement_range(" ", 0, "postgres"), None);
     }
 
     #[test]

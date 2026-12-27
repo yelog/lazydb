@@ -2,8 +2,18 @@ use anyhow::Result;
 use clap::Parser;
 use lazydb::cli::{Cli, Command, render_command};
 
+fn main() -> Result<()> {
+    let bridge = std::env::var("LAZYDB_DRAFT_BRIDGE").ok();
+    if bridge.is_some() {
+        // SAFETY: single-threaded process entry, before starting Tokio or any
+        // other workers. Never pass the one-time credential to subprocesses.
+        unsafe { std::env::remove_var("LAZYDB_DRAFT_BRIDGE") };
+    }
+    run(bridge)
+}
+
 #[tokio::main]
-async fn main() -> Result<()> {
+async fn run(bridge: Option<String>) -> Result<()> {
     lazydb::terminal::install_panic_hook();
     let cli = parse_cli();
     let Cli {
@@ -22,6 +32,16 @@ async fn main() -> Result<()> {
 
     if let Some(command) = command {
         match command {
+            Command::SqlScope { dialect, cursor } => {
+                use std::io::Read;
+                let mut sql = String::new();
+                std::io::stdin()
+                    .take(8 * 1024 * 1024 + 1)
+                    .read_to_string(&mut sql)?;
+                let (start, end) = lazydb::cli::statement_range(&sql, cursor, &dialect)
+                    .ok_or_else(|| anyhow::anyhow!("Select an explicit SQL range"))?;
+                println!("[{start},{end}]");
+            }
             Command::Agent { command } => {
                 println!("{}", lazydb::agent::cli::run(command, config).await?);
             }
@@ -194,7 +214,7 @@ async fn main() -> Result<()> {
         motion,
         confirm_execution,
     };
-    match lazydb::runtime::run_tui(cli).await? {
+    match lazydb::runtime::run_tui_with_drafts(cli, bridge).await? {
         lazydb::runtime::RunOutcome::Exit => Ok(()),
         lazydb::runtime::RunOutcome::Restart { executable } => {
             #[cfg(unix)]

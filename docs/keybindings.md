@@ -257,6 +257,12 @@ across all connections. Press `Esc` or `Enter` to cancel or `d` to confirm.
 `F2` → `>Review SQL History Cleanup` opens the same review. Metadata-only
 entries show execution information and have no text to copy, reopen or save.
 
+With a matching lazydb.nvim on Unix, `:LazyDBSend` opens a new unbound TEMP
+draft in the current tab's running LazyDB session. The F6 list shows the
+source filename without its directory. Sending never launches a
+session, changes the original editor or runs SQL. Use `Space d` to select a
+target before running. Check F6 after an interrupted delivery.
+
 In `F7` execution history, `/` starts a literal search, including `%`, `_`
 and backslashes. Press `Enter` to return to the filtered list. The list,
 search, and `y` use the same text. **Original SQL** uses the saved source.

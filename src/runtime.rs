@@ -56,7 +56,7 @@ mod query;
 pub(crate) mod transaction;
 mod tui;
 
-pub use tui::{apply_startup_action, run_tui};
+pub use tui::{apply_startup_action, run_tui, run_tui_with_drafts};
 
 use connections::{ConnectionAttempts, ConnectionKey};
 use transaction::ForcedCloseHandle;

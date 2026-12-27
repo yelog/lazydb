@@ -1535,6 +1535,51 @@ impl App {
             })
     }
 
+    pub(crate) fn accept_editor_draft(&mut self, sql: &str, source: Option<&str>) -> bool {
+        if self.overlay.is_some()
+            || self.omni.is_some()
+            || self.profile_manager.is_some()
+            || self.catalog_editor.is_some()
+            || self.pending_workspace_recovery.is_some()
+            || self.workspace_save_closing
+            || self.should_quit
+            || self.restart_path.is_some()
+            || self.resolving_deferred.is_some()
+            || self.pending_navigation.is_some()
+            || !matches!(
+                self.workspace_quit_save,
+                crate::model::workspace_save::QuitSaveState::Idle
+            )
+            || self
+                .active_console_opt()
+                .is_some_and(|t| self.editor_prompt_active(t.id))
+        {
+            return false;
+        }
+        let source = source
+            .filter(|name| !name.is_empty() && name.len() <= 255)
+            .filter(|name| !name.contains(['/', '\\']) && !name.chars().any(char::is_control))
+            .map(|name| format!(" · {}", crate::security::sanitize_terminal_text(name)))
+            .unwrap_or_default();
+        let name = (1..)
+            .map(|i| format!("From Neovim {i}{source}"))
+            .find(|name| {
+                !self
+                    .sql_editors
+                    .iter()
+                    .any(|r| r.name.eq_ignore_ascii_case(name))
+            })
+            .expect("finite number of consoles");
+        self.open_temporary_sql_draft(name, sql);
+        if sql::scan_statements(sql, SqlDialect::Generic).len() > 1 {
+            self.notify_info(
+                "TEMP",
+                "Multiple SQL statements · Check the selection before running.",
+            );
+        }
+        true
+    }
+
     fn next_console_name(&self) -> String {
         let number = self
             .sql_editors
