@@ -5,6 +5,7 @@ mod connections;
 mod console;
 mod data_ops;
 mod editor_effects;
+mod explain;
 mod explorer;
 mod favorites;
 mod leave;
@@ -3039,6 +3040,7 @@ impl App {
             Id::DashboardRefresh => vec![Action::DashboardRefresh],
             Id::DashboardTogglePolling => vec![Action::DashboardTogglePolling],
             Id::RunSql => vec![Action::RunActiveSql],
+            Id::ExplainSql => vec![Action::Explain(crate::model::explain::Event::Open)],
             Id::RunAllSql => vec![Action::RunAllSql],
             Id::CloseTab => vec![Action::CloseActiveTab],
             Id::CloseOtherTabs => vec![Action::CloseOtherTabs],
@@ -3398,6 +3400,7 @@ impl App {
                         | CommandId::CopyAs
                         | CommandId::ExportResults
                         | CommandId::RunStatement
+                        | CommandId::ExplainSql
                         | CommandId::RunBuffer
                         | CommandId::FormatSql
                         | CommandId::CloseTab
@@ -3986,6 +3989,13 @@ impl App {
                 self.update(Action::Export(crate::export::ExportAction::ShowProgress))
             }
             UserIntent::OpenDashboard => self.update(Action::OpenDashboard),
+            UserIntent::ExplainSql { context } => {
+                if !self.activate_context_tab(&context) {
+                    self.notify_warning("Explain", "The source console is no longer open");
+                    return Vec::new();
+                }
+                self.update(Action::Explain(crate::model::explain::Event::Open))
+            }
             UserIntent::RunStatement { context } => {
                 if !self.activate_context_tab(&context) {
                     self.notify_warning(
@@ -12483,6 +12493,7 @@ impl App {
                 Vec::new()
             }
             Action::CompletionAccept => self.accept_completion(),
+            Action::Explain(event) => self.explain(event),
             Action::RunActiveSql => self.run_active_sql(false),
             Action::RunAllSql => self.run_active_sql(true),
             Action::ResultFirstPage

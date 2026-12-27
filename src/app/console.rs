@@ -541,7 +541,10 @@ impl App {
         }]
     }
 
-    fn execution_context(&self, draft: &sql::ExecutionDraft) -> Option<ExecutionContext> {
+    pub(super) fn execution_context(
+        &self,
+        draft: &sql::ExecutionDraft,
+    ) -> Option<ExecutionContext> {
         let profile = self
             .profiles
             .iter()
@@ -622,7 +625,7 @@ impl App {
         Vec::new()
     }
 
-    fn scope_matches(&self, draft: &sql::ExecutionDraft) -> bool {
+    pub(super) fn scope_matches(&self, draft: &sql::ExecutionDraft) -> bool {
         if draft.scope == sql::ScopeKind::FullBuffer {
             return draft.source
                 == ScopeSource::Contiguous(sql::TextRange::new(0, draft.sql.len()))
@@ -713,7 +716,7 @@ impl App {
         self.retain_execution(draft.clone(), result);
     }
 
-    fn validate_draft(&self, draft: &sql::ExecutionDraft) -> Result<(), String> {
+    pub(super) fn validate_draft(&self, draft: &sql::ExecutionDraft) -> Result<(), String> {
         let Some(tab) = self
             .tabs
             .iter()

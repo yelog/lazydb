@@ -4153,6 +4153,83 @@ LIMIT 2001
         self.execute_pool(sql).await
     }
 
+    // Each console query may borrow a different backend. Sampling one idle
+    // connection can hide a TEMP table or a role change on another backend.
+    async fn verify_plan_session(&self, expected: [u8; 32]) -> Result<(), String> {
+        let busy = "PostgreSQL session is busy. Finish other requests before explaining SQL";
+        let invalid = "Could not verify PostgreSQL session settings";
+        let mut sessions = vec![self.pool.acquire().await.map_err(|_| busy)?];
+        // Only take idle connections. Do not wait for another operation while
+        // holding part of the pool, or open new backends to fill the pool.
+        while sessions.len() < self.pool.size() as usize {
+            sessions.push(self.pool.try_acquire().ok_or(busy)?);
+        }
+        for current in &mut sessions {
+            let has_temp: bool = sqlx::query_scalar("SELECT pg_catalog.pg_my_temp_schema() <> 0")
+                .fetch_one(&mut **current)
+                .await
+                .map_err(|_| invalid)?;
+            if has_temp {
+                return Err(
+                    "Cannot reproduce a PostgreSQL TEMP schema in a separate plan session".into(),
+                );
+            }
+            let (_, _, actual) = super::pgwire::inspect_session(current)
+                .await
+                .map_err(|_| invalid)?;
+            if actual != expected {
+                return Err("PostgreSQL role or search path changed".into());
+            }
+        }
+        if sessions.len() != self.pool.size() as usize {
+            return Err(busy.into());
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn estimate(
+        &self,
+        sql: &str,
+        cancel: &tokio_util::sync::CancellationToken,
+    ) -> Result<QueryOutcome, String> {
+        use crate::db::pgwire;
+        let message = "Unable to read the PostgreSQL plan. Check SQL, permissions and timeout";
+        let options = self.pool.connect_options();
+        let operation = async {
+            let mut db = PgConnection::connect_with(&options)
+                .await
+                .map_err(|_| message)?;
+            db.execute("BEGIN READ ONLY").await.map_err(|_| message)?;
+            db.execute("SET LOCAL statement_timeout = '10s'")
+                .await
+                .map_err(|_| message)?;
+            let (name, pid, settings) = pgwire::inspect_session(&mut db)
+                .await
+                .map_err(|_| message)?;
+            if name != self.current_database {
+                return Err("PostgreSQL database changed".into());
+            }
+            self.verify_plan_session(settings).await?;
+            let result = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => {
+                    let command = format!("SELECT pg_catalog.pg_cancel_backend({pid})");
+                    let _ = tokio::time::timeout(
+                        Duration::from_secs(3), pgwire::cancel_backend(options, &self._route, &command)
+                    ).await;
+                    return Err("Plan cancelled".to_owned())
+                }
+                result = pgwire::estimated_plan(&mut db, sql) => result.map_err(|_|message.to_owned()),
+            };
+            db.execute("ROLLBACK").await.map_err(|_| message)?;
+            result
+        };
+        self._route
+            .guard(async { Ok(operation.await) })
+            .await
+            .map_err(|_| message.to_owned())?
+    }
+
     pub(crate) async fn execute_pool(&self, sql: &str) -> Result<QueryOutcome, DatabaseError> {
         self.execute_pool_with_budget(sql, QueryBudget::UNBOUNDED)
             .await

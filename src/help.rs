@@ -157,6 +157,7 @@ fn shortcut_context_with_overlay(app: &App, include_help: bool) -> ShortcutConte
         } else {
             return match overlay {
                 Overlay::ResultExport(_)
+                | Overlay::Explain(_)
                 | Overlay::ExportProgress
                 | Overlay::DataOperation
                 | Overlay::DataTasks => ShortcutContext::Message,
@@ -419,6 +420,7 @@ pub enum HelpShortcutId {
     MongoPrincipalsRefresh,
     DashboardTogglePolling,
     RunSql,
+    ExplainSql,
     RunAllSql,
     CloseTab,
     CloseOtherTabs,
@@ -1662,6 +1664,12 @@ static SHORTCUT_CATALOG: &[Shortcut] = &[
         "execute current or selected SQL"
     ),
     row!(EditorRunInsert, [EditorInsert], "F5", "execute SQL"),
+    row!(
+        ExplainSql,
+        [EditorNormal, EditorVisual, EditorInsert],
+        "F2 > Explain",
+        "estimate the current or selected SQL plan"
+    ),
     row!(
         EditorFormat,
         [EditorNormal, EditorVisual],

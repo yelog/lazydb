@@ -15,6 +15,7 @@ pub enum CommandId {
     DataTasks,
     OpenDashboard,
     RunStatement,
+    ExplainSql,
     RunBuffer,
     CloseTab,
     OpenConsoleManager,
@@ -77,6 +78,9 @@ pub enum UserIntent {
         tab_id: Uuid,
     },
     RunStatement {
+        context: CommandContext,
+    },
+    ExplainSql {
         context: CommandContext,
     },
     RunBuffer {
@@ -179,6 +183,12 @@ pub const COMMANDS: &[CommandSpec] = &[
         id: CommandId::RunStatement,
         title: "Run Current Statement",
         aliases: &["run statement", "execute statement"],
+        category: "SQL",
+    },
+    CommandSpec {
+        id: CommandId::ExplainSql,
+        title: "Explain Current SQL",
+        aliases: &["explain", "query plan", "执行计划", "解释当前 SQL"],
         category: "SQL",
     },
     CommandSpec {
@@ -357,6 +367,7 @@ pub fn command_for_help(id: crate::help::HelpShortcutId) -> Option<CommandId> {
     Some(match id {
         Help::OpenDashboard => CommandId::OpenDashboard,
         Help::RunSql | Help::EditorRun => CommandId::RunStatement,
+        Help::ExplainSql => CommandId::ExplainSql,
         Help::RunAllSql => CommandId::RunBuffer,
         Help::CloseTab => CommandId::CloseTab,
         Help::OpenSqlEditors => CommandId::OpenConsoleManager,
@@ -408,6 +419,9 @@ pub fn intent_for_command(id: CommandId, context: &CommandContext) -> Option<Use
         CommandId::DataTasks => UserIntent::DataTasks,
         CommandId::OpenDashboard => UserIntent::OpenDashboard,
         CommandId::RunStatement => UserIntent::RunStatement {
+            context: context.clone(),
+        },
+        CommandId::ExplainSql => UserIntent::ExplainSql {
             context: context.clone(),
         },
         CommandId::RunBuffer => UserIntent::RunBuffer {
@@ -465,6 +479,7 @@ pub fn availability(id: CommandId, context: &CommandContext) -> CommandAvailabil
         CommandId::CopyAs
         | CommandId::ExportResults
         | CommandId::RunStatement
+        | CommandId::ExplainSql
         | CommandId::RunBuffer
         | CommandId::FormatSql
         | CommandId::TransactionControl

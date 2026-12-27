@@ -476,6 +476,7 @@ open and input is blocked until the result arrives.
 | `>>` / `<<` | Indent or unindent the current line |
 | `^` | Move to the first non-blank character without selecting text |
 | `R` / `F5` | Run current statement |
+| `F2` → `>Explain Current SQL` | Estimate the selected SQL or current statement without replacing query results |
 | `Shift-F5` | Run complete buffer |
 | `Space f` | Format current/selected SQL |
 | `Space y` | Copy current statement |
@@ -499,6 +500,25 @@ right border and a horizontal scrollbar on the bottom border. Clicking a track
 moves by one viewport; dragging a thumb moves to an absolute offset. Mouse
 scrolling does not move the text cursor. Keyboard navigation and search reveal
 the cursor again when it leaves the visible area.
+
+### Estimated plans
+
+In a connected SQLite or PostgreSQL console, select one read-only SELECT
+or leave the cursor on it. Choose `F2` → `>Explain Current SQL` (执行计划) or
+use editor Help. The original LIMIT, joins and read-only CTEs are retained.
+No automatic pagination, count or ANALYZE execution is requested. The plan
+uses a separate read-only connection. In-memory SQLite uses the same session
+with temporary query-only access. A PostgreSQL session with a temporary
+schema cannot be reproduced in a separate connection. Finish pending edits and leave manual
+transactions first. Unknown functions, unresolved parameters, unsupported
+dialects and ambiguous selections are rejected.
+
+If execution confirmation is set to Always, the initial focus is Cancel.
+Use Tab, then Enter to request a plan. Use Tab to switch between formatted
+and raw output, j/k or PageUp/PageDown to scroll, Ctrl-C to request
+cancellation, and Esc to return. The estimate does not replace results or
+create a history entry. Handwritten EXPLAIN continues to use normal SQL
+execution. EXPLAIN ANALYZE can execute the statement.
 
 ### Editor Viewport Navigation
 

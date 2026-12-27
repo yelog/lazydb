@@ -168,6 +168,29 @@ impl Keymap {
         if matches!(event.kind, KeyEventKind::Release) {
             return None;
         }
+        if matches!(app.overlay, Some(Overlay::Explain(_))) {
+            use crate::model::explain::Event as E;
+            self.pending = None;
+            let scroll = |delta| E::Scroll {
+                delta,
+                width: self.sequence_width,
+            };
+            return Some(Action::Explain(match event.code {
+                KeyCode::Char('c') if event.modifiers == KeyModifiers::CONTROL => E::Back,
+                KeyCode::Esc | KeyCode::Char('q') => E::Back,
+                KeyCode::Tab | KeyCode::BackTab | KeyCode::Left | KeyCode::Right => E::Toggle,
+                KeyCode::Enter
+                    if event.kind == KeyEventKind::Press && event.modifiers.is_empty() =>
+                {
+                    E::Accept
+                }
+                KeyCode::Char('j') | KeyCode::Down => scroll(1),
+                KeyCode::Char('k') | KeyCode::Up => scroll(-1),
+                KeyCode::PageDown => scroll(8),
+                KeyCode::PageUp => scroll(-8),
+                _ => return None,
+            }));
+        }
         if let Some(Overlay::ResultExport(form)) = &app.overlay {
             use crate::export::{ExportAction as E, Field};
             self.pending = None;
@@ -4807,6 +4830,7 @@ fn configured_command_action(command: &str, app: &App) -> Option<Action> {
 
 pub fn map_paste(value: String, app: &App) -> Vec<Action> {
     match &app.overlay {
+        Some(Overlay::Explain(_)) => return Vec::new(),
         Some(Overlay::ResultExport(f)) if f.focus == crate::export::Field::Path => {
             return vec![Action::Export(crate::export::ExportAction::Paste(value))];
         }

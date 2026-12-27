@@ -218,7 +218,7 @@ pub(super) async fn cancel_backend(
 
 // Reuse the existing pre-query and relation-validation round trips. Keep
 // only a digest so role and path names cannot end up in result diagnostics.
-pub(super) async fn inspect_session(
+pub(crate) async fn inspect_session(
     db: &mut PgConnection,
 ) -> Result<(String, i32, [u8; 32]), DatabaseError> {
     use sha2::{Digest, Sha256};
@@ -326,6 +326,22 @@ pub(crate) async fn execute_pool(
         drop(session.connection.take());
     }
     result
+}
+
+/// Use the extended query protocol to enforce one statement at the server
+/// even if local tokenization and server string settings differ.
+pub(super) async fn estimated_plan(
+    connection: &mut PgConnection,
+    sql: &str,
+) -> Result<QueryOutcome, DatabaseError> {
+    let mut stream = connection.fetch_many(sqlx::query(AssertSqlSafe(sql)).persistent(false));
+    collect_stream(
+        &mut stream,
+        super::query::QueryBudget::INTERACTIVE,
+        None,
+        None,
+    )
+    .await
 }
 
 pub(crate) async fn execute_connection(

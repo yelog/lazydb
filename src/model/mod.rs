@@ -9,6 +9,7 @@ pub mod database_selector;
 pub mod editor;
 pub mod editor_language;
 pub mod execution_target;
+pub mod explain;
 pub mod explorer;
 pub mod explorer_actions;
 pub mod explorer_add;

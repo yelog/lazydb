@@ -34,6 +34,17 @@ fn is_search_rest(draft: &ExecutionDraft, app: &App) -> bool {
         .any(|profile| profile.id == draft.target.profile_id && profile.kind.is_search_rest())
 }
 
+pub(super) fn sql_scope_label(scope: crate::sql::ScopeKind) -> &'static str {
+    use crate::sql::ScopeKind;
+    match scope {
+        ScopeKind::VisualChar => "Selected text",
+        ScopeKind::VisualLine => "Selected lines",
+        ScopeKind::VisualBlock => "Block selection",
+        ScopeKind::CurrentStatement => "Current statement",
+        ScopeKind::FullBuffer => "Entire editor (all SQL)",
+    }
+}
+
 fn summary(draft: &ExecutionDraft, app: &App) -> Summary {
     let native_rest = is_search_rest(draft, app);
     let profile = app
@@ -43,13 +54,7 @@ fn summary(draft: &ExecutionDraft, app: &App) -> Summary {
     let product = profile
         .map(|profile| crate::db::descriptor::descriptor(profile.kind).display_name)
         .unwrap_or("Search REST");
-    let scope = match draft.scope {
-        crate::sql::ScopeKind::VisualChar => "Selected text",
-        crate::sql::ScopeKind::VisualLine => "Selected lines",
-        crate::sql::ScopeKind::VisualBlock => "Block selection",
-        crate::sql::ScopeKind::CurrentStatement => "Current statement",
-        crate::sql::ScopeKind::FullBuffer => "Entire editor (all SQL)",
-    };
+    let scope = sql_scope_label(draft.scope);
     let has_unknown = draft.risks.contains(&SqlRisk::Unknown);
     let mut counts = Vec::new();
     let lock_only = draft

@@ -36,6 +36,7 @@ use crate::{
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Action {
+    Explain(crate::model::explain::Event),
     Export(crate::export::ExportAction),
     DataOperation(crate::model::data_ops::DataOperationAction),
     NewConsole,
@@ -1894,6 +1895,7 @@ pub enum CatalogEditorCursorTarget {
 #[allow(clippy::large_enum_variant)]
 #[derive(Clone, Debug)]
 pub enum Command {
+    Explain(Box<crate::model::explain::Request>),
     Export(Box<crate::export::Job>),
     PlanDataOperation {
         request_id: Uuid,

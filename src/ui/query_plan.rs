@@ -34,14 +34,14 @@ const MYSQL_COLUMNS: &[&str] = &[
 ];
 const BAR_WIDTH: u16 = 6;
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Plan {
     Postgres,
     Sqlite(std::sync::Arc<[Node]>),
     MySql { max_rows: u64 },
 }
 
-#[derive(Debug)]
+#[derive(Debug, PartialEq, Eq)]
 pub(crate) struct Node {
     parent: Option<usize>,
     has_sibling: bool,
@@ -79,7 +79,7 @@ impl Cache {
 }
 
 impl Plan {
-    fn detect(
+    pub(crate) fn detect(
         dialect: SqlDialect,
         sql: &str,
         result: &ResultSet,

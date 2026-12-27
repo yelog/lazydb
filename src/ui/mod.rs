@@ -6,6 +6,7 @@ mod data_ops;
 pub(crate) mod dialog;
 pub(crate) mod dialog_footer;
 pub(crate) mod execution_confirm;
+pub(crate) mod explain;
 mod favorites;
 mod footer;
 pub mod icons;
@@ -24,7 +25,7 @@ pub(crate) mod principal_mutation_confirm;
 pub(crate) mod principal_mutation_form;
 pub mod profiles;
 pub mod query_bar;
-mod query_plan;
+pub(crate) mod query_plan;
 pub(crate) mod read_only_sql;
 pub mod record_view;
 pub mod redis_browser;
@@ -1567,6 +1568,7 @@ fn render_with_state_at(
                 | Overlay::SaveFavorite(_)
                 | Overlay::WorkspaceSaveFailed { .. }
                 | Overlay::ResultExport(_)
+                | Overlay::Explain(_)
                 | Overlay::ExportProgress
                 | Overlay::ExecutionConfirm { .. }
                 | Overlay::ManualCancelConfirm { .. }
@@ -1893,6 +1895,7 @@ fn render_key_sequence_popup(
 fn overlay_key(overlay: &Overlay) -> animation::OverlayKey {
     match overlay {
         Overlay::ResultExport(_)
+        | Overlay::Explain(_)
         | Overlay::ExportProgress
         | Overlay::DataOperation
         | Overlay::DataTasks => animation::OverlayKey::TextDetail,
@@ -5089,6 +5092,7 @@ fn render_overlay(
 ) {
     match overlay {
         Overlay::ResultExport(form) => result_export::render(frame, area, form, theme),
+        Overlay::Explain(view) => explain::render(frame, area, view, icons, theme),
         Overlay::ExportProgress => result_export::progress(frame, area, app, theme),
         Overlay::DataOperation | Overlay::DataTasks => {
             data_ops::render(frame, area, app, state, theme)

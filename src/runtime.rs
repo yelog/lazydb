@@ -582,6 +582,45 @@ impl Runtime {
         self.background_tasks.retain(|task| !task.is_finished());
         self.profile_tasks.retain(|task| !task.is_finished());
         match command {
+            Command::Explain(request) => {
+                let sender = self.event_sender.clone();
+                let connections = self.connection.clone();
+                self.background_tasks.push(tokio::spawn(async move {
+                    let draft = &request.draft;
+                    let result = tokio::time::timeout(std::time::Duration::from_secs(18), async {
+                        let sql = crate::sql::explain::statement(&draft.sql, draft.dialect)?;
+                        let db = active_database_for_target(
+                            connections,
+                            draft.connection,
+                            &draft.target,
+                        )
+                        .await
+                        .ok_or("Plan target changed")?;
+                        if request.cancel.is_cancelled() {
+                            return Err("Plan cancelled".to_owned());
+                        }
+                        match db {
+                            DatabaseConnection::Sqlite(adapter)
+                                if draft.dialect == crate::sql::SqlDialect::Sqlite =>
+                            {
+                                adapter.estimate(&sql, &request.cancel).await
+                            }
+                            DatabaseConnection::Postgres(adapter)
+                                if draft.dialect == crate::sql::SqlDialect::Postgres =>
+                            {
+                                adapter.estimate(&sql, &request.cancel).await
+                            }
+                            _ => Err("The plan driver changed".to_owned()),
+                        }
+                    })
+                    .await
+                    .unwrap_or_else(|_| Err("Plan timed out".to_owned()));
+                    let _ = sender.send(Action::Explain(crate::model::explain::Event::Finished(
+                        request.id,
+                        result.map(Box::new),
+                    )));
+                }));
+            }
             Command::Export(job) => {
                 use crate::export::{ExportAction as Event, Input};
                 let sender = self.event_sender.clone();

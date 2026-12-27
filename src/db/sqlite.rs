@@ -1300,6 +1300,101 @@ impl SqliteAdapter {
         Ok(outcome)
     }
 
+    pub(crate) async fn estimate(
+        &self,
+        sql: &str,
+        cancel: &tokio_util::sync::CancellationToken,
+    ) -> Result<QueryOutcome, String> {
+        let source = sql
+            .strip_prefix("EXPLAIN QUERY PLAN ")
+            .ok_or("Invalid SQLite plan request")?;
+        crate::sql::explain::statement(source, crate::sql::SqlDialect::Sqlite)?;
+        if cancel.is_cancelled() {
+            return Err("Plan cancelled".into());
+        }
+        let _permit = self
+            .acquire_operation()
+            .await
+            .map_err(|_| "SQLite session is busy")?;
+        let message = "Unable to read the SQLite query plan. Check SQL and the target";
+        if self.database == ":memory:" {
+            // A second connection would see a different database. Keep the
+            // permit through cleanup, even if the UI stops waiting.
+            let adapter = self.clone();
+            let sql = sql.to_owned();
+            let flag = cancel.clone();
+            return tokio::spawn(async move {
+                let _permit = _permit;
+                let mut db = adapter.pool.acquire().await.map_err(|_| message)?;
+                let mode: i64 = sqlx::query_scalar("PRAGMA query_only")
+                    .fetch_one(&mut *db)
+                    .await
+                    .map_err(|_| message)?;
+                if flag.is_cancelled() {
+                    return Err("Plan cancelled".to_owned());
+                }
+                if mode == 0 {
+                    db.execute("PRAGMA query_only=ON")
+                        .await
+                        .map_err(|_| message)?;
+                }
+                let result = adapter
+                    .execute_connection(&mut db, &sql, QueryBudget::INTERACTIVE)
+                    .await;
+                if mode == 0 {
+                    db.execute("PRAGMA query_only=OFF")
+                        .await
+                        .map_err(|_| "Could not restore SQLite query_only")?;
+                }
+                result.map_err(|_| message.to_owned())
+            })
+            .await
+            .map_err(|_| message)?;
+        }
+        // Do not silently resolve a TEMP shadow or an attached table in main.
+        {
+            let mut active = self.pool.acquire().await.map_err(|_| message)?;
+            let aliases = sqlx::query("PRAGMA database_list")
+                .fetch_all(&mut *active)
+                .await
+                .map_err(|_| message)?;
+            for row in aliases {
+                match row.try_get::<&str,_>(1).map_err(|_|message)? {
+                    "main"=>{},
+                    "temp" if sqlx::query_scalar::<_,i64>("SELECT count(*) FROM temp.sqlite_schema")
+                        .fetch_one(&mut *active).await.map_err(|_|message)?==0=>{},
+                    _=>return Err("Cannot reproduce attached databases or TEMP objects in a separate plan session".into()),
+                }
+            }
+        }
+        let options = (*self.pool.connect_options())
+            .clone()
+            .read_only(true)
+            .create_if_missing(false)
+            .pragma("query_only", "ON")
+            .pragma("trusted_schema", "OFF");
+        let original = self
+            .export_file
+            .ok_or("Estimated plans require a SQLite file")?;
+        if export::FileIdentity::of(options.get_filename()) != Some(original) {
+            return Err("SQLite file changed".into());
+        }
+        let mut db = SqliteConnection::connect_with(&options)
+            .await
+            .map_err(|_| message)?;
+        if export::FileIdentity::of(options.get_filename()) != Some(original) {
+            return Err("SQLite file changed".into());
+        }
+        let flag = cancel.clone();
+        db.lock_handle()
+            .await
+            .map_err(|_| message)?
+            .set_progress_handler(1000, move || !flag.is_cancelled());
+        self.execute_connection(&mut db, sql, QueryBudget::INTERACTIVE)
+            .await
+            .map_err(|_| message.into())
+    }
+
     pub(crate) async fn execute_connection(
         &self,
         connection: &mut SqliteConnection,

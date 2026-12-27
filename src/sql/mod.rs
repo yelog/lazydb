@@ -14,6 +14,7 @@ mod diagnostics;
 mod dialect;
 pub mod embedded;
 mod execution;
+pub(crate) mod explain;
 pub(crate) mod export;
 mod format;
 mod highlight;

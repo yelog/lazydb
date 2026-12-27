@@ -138,6 +138,7 @@ pub fn redis_pane_resize(
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Overlay {
+    Explain(Box<super::explain::View>),
     ResultExport(Box<crate::export::Form>),
     ExportProgress,
     DataOperation,
