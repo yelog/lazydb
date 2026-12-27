@@ -2635,7 +2635,7 @@ static SHORTCUT_CATALOG: &[Shortcut] = &[
         RelationEditApply,
         [RelationDataEdit],
         "Enter",
-        "apply cell edit",
+        "stage cell edit",
         display
     ),
     row!(

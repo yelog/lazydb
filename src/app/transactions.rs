@@ -558,19 +558,21 @@ impl App {
     }
 
     fn relation_review_summary(&self, tab: &RelationTab) -> Vec<String> {
-        use crate::model::relation_edit::EditableRowState;
         let Some(edit) = tab.edit.as_ref() else {
             return vec![];
         };
-        let (mut inserts, mut updates, mut deletes, mut conflicts) = (0, 0, 0, 0);
-        for row in &edit.rows {
-            match row.state {
-                EditableRowState::Updated { .. } => updates += 1,
-                EditableRowState::InsertDraft | EditableRowState::Inserted => inserts += 1,
-                EditableRowState::Deleted => deletes += 1,
-                EditableRowState::Conflict { .. } => conflicts += 1,
-                EditableRowState::Clean => {}
+        let crate::model::relation_edit::RelationChangeCounts {
+            inserts,
+            updates,
+            deletes,
+            conflicts,
+        } = edit.change_counts();
+        if tab.mongodb_documents.is_some() {
+            let mut summary = vec![format!("{deletes} marked for deletion · local only")];
+            if let Some(notice) = &edit.mongodb_delete_notice {
+                summary.push(notice.clone());
             }
+            return summary;
         }
         let mut plan = format!("Plan  +{inserts}  ~{updates}  -{deletes}");
         if conflicts > 0 {

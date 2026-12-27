@@ -333,7 +333,7 @@ pub(super) fn render_grid_editor(
                 content_area,
                 json,
                 editor.error.as_deref(),
-                Some(JSON_EDITOR_FOOTER),
+                Some("Enter newline  Ctrl-S stage  Ctrl-F format  Esc cancel"),
                 theme,
                 state,
             );
@@ -406,7 +406,7 @@ pub(super) fn render_grid_editor(
                 );
             }
             frame.render_widget(
-                Paragraph::new(format!("Enter apply  Esc cancel  {value_hint}"))
+                Paragraph::new(format!("Enter stage  Esc cancel  {value_hint}"))
                     .style(Style::new().fg(theme.muted)),
                 sections[6],
             );
@@ -1036,7 +1036,59 @@ fn data_block(
     width: u16,
     theme: Theme,
 ) -> ratatui::widgets::Block<'static> {
-    let block = panel_block(" RELATION DATA ", app.focus == Focus::Results, theme);
+    use crate::model::{relation_edit::RelationChangeCounts, transaction::TransactionState};
+
+    let focused = app.focus == Focus::Results;
+    let mut block = panel_block(" RELATION DATA ", focused, theme);
+    if let Some(edit) = &tab.edit {
+        let progress = match tab.transaction_state {
+            _ if edit.pending_mongodb_delete.is_some() => Some(" DELETING DOCUMENTS "),
+            TransactionState::Committing => Some(" COMMITTING "),
+            TransactionState::RollingBack => Some(" ROLLING BACK "),
+            TransactionState::Idle | TransactionState::Active if edit.has_pending_work() => {
+                Some(" SAVING ")
+            }
+            _ => None,
+        };
+        if let Some(label) = progress {
+            block = block.title_bottom(Line::styled(label, Style::new().fg(theme.warning)));
+        } else if let Some(notice) = &edit.mongodb_delete_notice {
+            block = block.title_bottom(Line::styled(
+                super::truncate_to_cell_width(
+                    &sanitize_terminal_text(notice),
+                    width.saturating_sub(2),
+                ),
+                Style::new().fg(theme.warning).add_modifier(Modifier::BOLD),
+            ));
+        } else if tab.transaction_state == TransactionState::Idle {
+            let RelationChangeCounts {
+                inserts,
+                updates,
+                deletes,
+                conflicts,
+            } = edit.change_counts();
+            if tab.mongodb_documents.is_some() && deletes > 0 {
+                block = block.title_bottom(Line::styled(
+                    format!(" LOCAL · {deletes} marked for deletion "),
+                    Style::new().fg(theme.warning).add_modifier(Modifier::BOLD),
+                ));
+            } else if inserts + updates + deletes + conflicts > 0 {
+                let mut summary = format!("+{inserts} ~{updates} -{deletes}");
+                if conflicts > 0 {
+                    summary.push_str(&format!(" !{conflicts}"));
+                }
+                block = block.title_bottom(super::data_grid::local_changes_line(
+                    &summary,
+                    edit,
+                    focused
+                        && tab.query.focus.is_none()
+                        && app.overlay.is_none()
+                        && app.omni.is_none(),
+                    theme,
+                ));
+            }
+        }
+    }
     let Some(profile) = app
         .profiles
         .iter()
@@ -1052,10 +1104,10 @@ fn data_block(
         .as_deref()
         .unwrap_or(&target.database);
     let status = match tab.transaction_state {
-        crate::model::transaction::TransactionState::Idle => "IDLE",
-        crate::model::transaction::TransactionState::OutcomeUnknown => "UNKNOWN",
-        crate::model::transaction::TransactionState::Active => "ACTIVE",
-        crate::model::transaction::TransactionState::Aborted => "ABORTED",
+        TransactionState::Idle => "IDLE",
+        TransactionState::OutcomeUnknown => "UNKNOWN",
+        TransactionState::Active => "ACTIVE",
+        TransactionState::Aborted => "ABORTED",
         _ => "PENDING",
     };
     let label = format!("TX {status} ");

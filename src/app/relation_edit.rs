@@ -606,6 +606,7 @@ impl App {
             && let Some(edit) = tab.edit.as_mut()
         {
             edit.pending_mongodb_delete = Some(request_id);
+            edit.mongodb_delete_notice = None;
             edit.mode = RelationGridMode::Busy;
         }
         vec![Command::DeleteMongoRelationDocuments {
@@ -658,6 +659,7 @@ impl App {
         if let Some(message) = failure {
             if let Some(edit) = tab.edit.as_mut() {
                 edit.pending_mongodb_delete = None;
+                edit.mongodb_delete_notice = Some(message.clone());
                 edit.mode = RelationGridMode::Browse;
             }
             if self

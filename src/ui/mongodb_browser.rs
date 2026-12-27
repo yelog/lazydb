@@ -2,7 +2,7 @@ use ratatui::{
     Frame,
     layout::{Constraint, Direction, Layout, Rect},
     style::{Modifier, Style},
-    text::{Line, Text},
+    text::{Line, Span, Text},
     widgets::{Block, Borders, Cell, HighlightSpacing, List, ListItem, Paragraph, Row, Table},
 };
 
@@ -155,7 +155,7 @@ pub(crate) fn render(
     let status = tab.mutation_message.as_deref().unwrap_or(&status);
     let status_style =
         if status.contains("unknown") || status.contains("Partial") || status.contains("partial") {
-            Style::new().fg(ratatui::style::Color::Yellow)
+            Style::new().fg(theme.warning).add_modifier(Modifier::BOLD)
         } else {
             Style::new().fg(theme.muted)
         };
@@ -207,10 +207,33 @@ pub(crate) fn render(
         documents_area.width,
         1,
     );
-    let control_text = if tab.import_draft.is_some() {
-        "Import draft ready · I insert · Esc discard"
+    let can_write = app
+        .profiles
+        .iter()
+        .any(|profile| profile.id == tab.profile_id && !profile.read_only);
+    let control_text = if tab.editing || tab.query_field.is_some() {
+        Line::default()
+    } else if tab.import_draft.is_some() && can_write {
+        Line::raw("i Insert draft now")
+    } else if let MongoPageState::Ready(page) = &tab.page
+        && let Some(document) = page.documents.get(tab.selected_document)
+    {
+        let mut line = Line::default();
+        // The standalone browser sends a delete immediately, unlike dd on
+        // the collection grid, which only marks documents for review.
+        if can_write && document.editable && document.bson.contains_key("_id") {
+            line.push_span(Span::styled(
+                "d Delete now · ",
+                Style::new().fg(theme.warning),
+            ));
+        }
+        line.push_span("y Copy · E Export page");
+        if can_write {
+            line.push_span(" · Paste import");
+        }
+        line
     } else {
-        "paste import · i insert · d delete · y copy · E export loaded EJSON"
+        Line::default()
     };
     frame.render_widget(
         Paragraph::new(control_text).style(Style::new().fg(theme.accent)),

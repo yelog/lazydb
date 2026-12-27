@@ -4636,20 +4636,32 @@ fn render_data(frame: &mut Frame<'_>, area: Rect, app: &App, theme: Theme, state
         && (tab.has_result_changes() || app.result_edit_available(tab))
     {
         let count = session.change_count();
-        let (label, color) = if matches!(
-            session.edit.mode,
-            crate::model::relation_edit::RelationGridMode::Busy
-        ) {
-            (" SAVING ".to_owned(), theme.warning)
+        if let Some(phase) = tab.result_write {
+            use crate::model::tab::ResultWrite;
+            let label = match phase {
+                ResultWrite::Updating => " SAVING ",
+                ResultWrite::Committing => " COMMITTING ",
+                ResultWrite::RollingBack => " ROLLING BACK ",
+            };
+            block = block.title_bottom(Line::styled(label, Style::new().fg(theme.warning)));
         } else if count > 0 {
             let noun = if count == 1 { "CHANGE" } else { "CHANGES" };
-            (format!(" {count} {noun} · Ctrl-s Review "), theme.warning)
+            block = block.title_bottom(data_grid::local_changes_line(
+                &format!("{count} {noun}"),
+                &session.edit,
+                app.focus == Focus::Results
+                    && query.focus.is_none()
+                    && app.overlay.is_none()
+                    && app.omni.is_none(),
+                theme,
+            ));
         } else {
             let editable = session.editable_column_count();
             let total = session.metadata().columns.len();
-            (format!(" EDITABLE {editable}/{total} "), theme.accent)
-        };
-        block = block.title_top(Line::styled(label, Style::new().fg(color)).right_aligned());
+            let label = format!(" EDITABLE {editable}/{total} ");
+            block =
+                block.title_top(Line::styled(label, Style::new().fg(theme.accent)).right_aligned());
+        }
     }
     let inner = block.inner(area);
     frame.render_widget(block, area);
@@ -5507,6 +5519,9 @@ fn render_overlay(
             );
             frame.render_widget(Clear, popup);
             let owner = app.tabs.iter().find(|tab| tab.id() == *tab_id);
+            let mongo_delete = matches!(
+                owner, Some(WorkspaceTab::Relation(tab)) if tab.mongodb_documents.is_some()
+            );
             let (label, title, transaction_state) = match owner {
                 Some(WorkspaceTab::Sql(tab)) => {
                     let target = tab.last_execution.as_ref().map(|last| &last.draft.target);
@@ -5524,7 +5539,11 @@ fn render_overlay(
                     ("CONSOLE  ", title, None)
                 }
                 Some(WorkspaceTab::Relation(tab)) => (
-                    "TABLE  ",
+                    if mongo_delete {
+                        "COLLECTION  "
+                    } else {
+                        "TABLE  "
+                    },
                     tab.title().to_owned(),
                     Some(tab.transaction_state),
                 ),
@@ -5532,7 +5551,19 @@ fn render_overlay(
             };
             let unknown = transaction_state
                 == Some(crate::model::transaction::TransactionState::OutcomeUnknown);
-            let rollback_label = if unknown { "Abandon" } else { "Rollback" };
+            let local = matches!(
+                transaction_state,
+                None | Some(crate::model::transaction::TransactionState::Idle)
+            );
+            let (commit_label, rollback_label, cancel_label) = if mongo_delete {
+                ("Delete marked", "Discard marks", "Back")
+            } else if local {
+                ("Apply changes", "Discard edits", "Back")
+            } else if unknown {
+                ("Commit", "Abandon", "Cancel")
+            } else {
+                ("Commit", "Rollback", "Cancel")
+            };
             let (status, status_color, commit_help, rollback_help) = match transaction_state {
                 Some(crate::model::transaction::TransactionState::Active) => (
                     "ACTIVE TRANSACTION",
@@ -5555,16 +5586,22 @@ fn render_overlay(
                 _ => (
                     "LOCAL CHANGES",
                     theme.warning,
-                    "Apply changes",
-                    "Discard local edits",
+                    "writes to database",
+                    "keeps the database unchanged",
                 ),
             };
-            let inner = dialog::render_frame(frame, popup, " TRANSACTION REVIEW ", theme);
+            let review_title = if mongo_delete {
+                " MONGODB DELETE REVIEW "
+            } else {
+                " TRANSACTION REVIEW "
+            };
+            let inner = dialog::render_frame(frame, popup, review_title, theme);
             let inner = inner.inner(ratatui::layout::Margin::new(
                 u16::from(inner.width > 6) * 2,
                 u16::from(inner.height >= 12),
             ));
-            let action_height = if inner.width < 42 { 3 } else { 1 };
+            let button_width = if local { 52 } else { 42 };
+            let action_height = if inner.width < button_width { 3 } else { 1 };
             let muted = Style::new().fg(theme.muted);
             let mut header = Vec::new();
             if let Some(target) = &review.target
@@ -5588,10 +5625,12 @@ fn render_overlay(
                     Style::new().fg(theme.text).add_modifier(Modifier::BOLD),
                 ),
             ]));
-            header.push(Line::from(Span::styled(
-                status,
-                Style::new().fg(status_color),
-            )));
+            if !mongo_delete {
+                header.push(Line::from(Span::styled(
+                    status,
+                    Style::new().fg(status_color),
+                )));
+            }
             for (i, line) in review.summary.iter().enumerate() {
                 header.push(Line::from(Span::styled(
                     sanitize_terminal_text(line),
@@ -5609,7 +5648,11 @@ fn render_overlay(
             let preview_block = Block::default()
                 .borders(Borders::TOP)
                 .border_style(Style::new().fg(theme.border))
-                .title(" SQL preview ")
+                .title(if mongo_delete {
+                    " Delete command · EJSON "
+                } else {
+                    " SQL preview "
+                })
                 .title_style(muted)
                 .style(Style::new().bg(theme.surface));
             let preview_inner = preview_block.inner(sections[1]);
@@ -5633,9 +5676,11 @@ fn render_overlay(
             }
             if review.sql.trim().is_empty() {
                 frame.render_widget(
-                    Paragraph::new(
-                        "SQL preview unavailable: no review SQL could be generated or recovered.",
-                    )
+                    Paragraph::new(if mongo_delete {
+                        "No MongoDB delete command available."
+                    } else {
+                        "SQL preview unavailable: no review SQL could be generated or recovered."
+                    })
                     .style(Style::new().fg(theme.warning).bg(theme.surface))
                     .wrap(Wrap { trim: true }),
                     preview_inner,
@@ -5648,15 +5693,33 @@ fn render_overlay(
                 Constraint::Length(1),
             ])
             .split(sections[2]);
-            frame.render_widget(
-                Paragraph::new(Line::from(vec![
-                    Span::styled("Commit", Style::new().fg(theme.accent)),
+            let explanation = if mongo_delete {
+                Line::styled(
+                    "Delete writes to MongoDB. Discard clears local marks only.",
+                    muted,
+                )
+            } else {
+                Line::from(vec![
+                    Span::styled(
+                        if local { "Apply" } else { commit_label },
+                        Style::new().fg(theme.accent),
+                    ),
                     Span::styled(format!("  {commit_help}   /   "), muted),
-                    Span::styled(rollback_label, Style::new().fg(theme.error)),
+                    Span::styled(
+                        if local {
+                            "Discard local edits"
+                        } else {
+                            rollback_label
+                        },
+                        Style::new().fg(theme.error),
+                    ),
                     Span::styled(format!("  {rollback_help}"), muted),
-                ]))
-                .wrap(Wrap { trim: true })
-                .alignment(Alignment::Center),
+                ])
+            };
+            frame.render_widget(
+                Paragraph::new(explanation)
+                    .wrap(Wrap { trim: true })
+                    .alignment(Alignment::Center),
                 footer[0],
             );
             let selected = match choice {
@@ -5666,19 +5729,27 @@ fn render_overlay(
             };
             let buttons = [
                 dialog::DialogButton {
-                    label: "Commit",
-                    tone: dialog::DialogTone::Normal,
+                    label: commit_label,
+                    tone: if mongo_delete {
+                        dialog::DialogTone::Danger
+                    } else {
+                        dialog::DialogTone::Normal
+                    },
                     emphasis: dialog::DialogEmphasis::Secondary,
                     enabled: !unknown,
                 },
                 dialog::DialogButton {
                     label: rollback_label,
-                    tone: dialog::DialogTone::Danger,
+                    tone: if mongo_delete {
+                        dialog::DialogTone::Normal
+                    } else {
+                        dialog::DialogTone::Danger
+                    },
                     emphasis: dialog::DialogEmphasis::Secondary,
                     enabled: true,
                 },
                 dialog::DialogButton {
-                    label: "Cancel",
+                    label: cancel_label,
                     tone: dialog::DialogTone::Normal,
                     emphasis: dialog::DialogEmphasis::Secondary,
                     enabled: true,
@@ -5706,7 +5777,7 @@ fn render_overlay(
                 footer[3],
                 &[
                     shortcut_hints::ShortcutHint::new("Enter", "confirm"),
-                    shortcut_hints::ShortcutHint::new("Esc", "cancel"),
+                    shortcut_hints::ShortcutHint::new("Esc", if local { "back" } else { "cancel" }),
                     shortcut_hints::ShortcutHint::new("Tab/Shift-Tab", "focus"),
                     shortcut_hints::ShortcutHint::new("hjkl/v/y", "preview"),
                 ],

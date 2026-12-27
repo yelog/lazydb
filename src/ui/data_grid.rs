@@ -11,7 +11,7 @@ use uuid::Uuid;
 use crate::{
     db::catalog::CatalogKind,
     db::{query::ResultSet, value::CellValue},
-    model::relation_edit::{EditableRow, EditableRowState},
+    model::relation_edit::{EditableRow, EditableRowState, RelationEditSession, RelationGridMode},
     security::sanitize_terminal_text,
 };
 
@@ -40,6 +40,29 @@ pub(crate) enum Header<'a> {
         interactive: bool,
     },
     Plan(&'a super::query_plan::Plan),
+}
+
+pub(super) fn local_changes_line(
+    summary: &str,
+    edit: &RelationEditSession,
+    focused: bool,
+    theme: Theme,
+) -> Line<'static> {
+    let mut spans = vec![Span::styled(
+        format!(" LOCAL {summary} "),
+        Style::new().fg(theme.warning).add_modifier(Modifier::BOLD),
+    )];
+    if focused && matches!(edit.mode, RelationGridMode::Browse) && !edit.has_pending_work() {
+        let key = Style::new().fg(theme.action).add_modifier(Modifier::BOLD);
+        let label = Style::new().fg(theme.text);
+        spans.push(Span::styled(" Ctrl-s", key));
+        spans.push(Span::styled(" Review ", label));
+        if edit.undo_depth > 0 {
+            spans.push(Span::styled(" u", key));
+            spans.push(Span::styled(" Undo ", label));
+        }
+    }
+    Line::from(spans)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -652,12 +675,20 @@ fn body_cells<'a>(
     });
     let separator_style = Style::new().fg(theme.grid_border).bg(theme.surface);
     let row_number_style = row_number_style(row_style, changed_columns.is_some(), theme);
+    // The first gutter cell is reserved for the visual selection marker.
+    let marker = match editable.map(|row| &row.state) {
+        Some(EditableRowState::InsertDraft | EditableRowState::Inserted) => '+',
+        Some(EditableRowState::Updated { .. }) => '~',
+        Some(EditableRowState::Deleted) => '-',
+        Some(EditableRowState::Conflict { .. }) => '!',
+        Some(EditableRowState::Clean) | None => ' ',
+    };
     let mut cells = Vec::with_capacity(visible.len().saturating_mul(2).saturating_add(2));
     cells.push(
         Cell::from(format!(
-            "{:>width$}",
+            " {marker}{:>width$}",
             row_index.saturating_add(1),
-            width = number_width as usize
+            width = number_width.saturating_sub(2) as usize
         ))
         .style(row_number_style),
     );

@@ -2138,23 +2138,21 @@ impl Runtime {
             }
             .await;
             let action = match result {
-                Ok(outcome) => {
-                    match crate::db::mongodb::mutation::delete_outcome_message(&outcome) {
-                        None => Action::MongoRelationDocumentDeleted {
-                            tab_id,
-                            tab_generation,
-                            request_id,
-                            ids,
-                        },
-                        Some(message) => Action::MongoRelationDocumentDeleteFailed {
-                            tab_id,
-                            tab_generation,
-                            request_id,
-                            ids,
-                            message: message.to_owned(),
-                        },
-                    }
-                }
+                Ok(outcome) => match crate::db::mongodb::mutation::delete_result_detail(&outcome) {
+                    None => Action::MongoRelationDocumentDeleted {
+                        tab_id,
+                        tab_generation,
+                        request_id,
+                        ids,
+                    },
+                    Some(message) => Action::MongoRelationDocumentDeleteFailed {
+                        tab_id,
+                        tab_generation,
+                        request_id,
+                        ids,
+                        message,
+                    },
+                },
                 Err(error) => Action::MongoRelationDocumentDeleteFailed {
                     tab_id,
                     tab_generation,

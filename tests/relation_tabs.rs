@@ -2456,6 +2456,121 @@ fn existing_null_boolean_cell_uses_the_typed_editor() {
     ));
 }
 
+mod grid_edit_status {
+    use super::*;
+    use lazydb::{
+        app::App,
+        cli::ColorMode,
+        model::{
+            relation_edit::{RelationEditSession, RelationGridMode},
+            transaction::TransactionState,
+            workspace::Focus,
+        },
+        ui::{
+            UiState,
+            icons::{IconMode, IconSet},
+            render_with_state_using_icons_sequence_and_theme,
+            theme::Theme,
+        },
+    };
+    use ratatui::{Terminal, backend::TestBackend};
+
+    fn fixture() -> App {
+        let mut app = app_with_relation_columns(&["name", "status"]);
+        configure_postgres_profile(&mut app);
+        app.focus = Focus::Results;
+        let WorkspaceTab::Relation(tab) = &mut app.tabs[1] else {
+            unreachable!()
+        };
+        let mut edit = RelationEditSession::from_rows(vec![vec![CellValue::Null; 2]; 3]);
+        assert!(edit.update_cell(0, 0, CellValue::Text("Ada".into())));
+        assert!(edit.update_cell(0, 1, CellValue::Text("Active".into())));
+        assert!(edit.delete_rows(1..=1));
+        edit.insert_row(2, vec![CellValue::Null; 2]);
+        tab.edit = Some(edit);
+        app
+    }
+
+    fn render(app: &App, width: u16) -> String {
+        let mut terminal = Terminal::new(TestBackend::new(width, 24)).unwrap();
+        terminal
+            .draw(|frame| {
+                render_with_state_using_icons_sequence_and_theme(
+                    frame,
+                    app,
+                    &mut UiState::new(),
+                    IconSet::new(IconMode::Ascii),
+                    None,
+                    Theme::for_color_mode(ColorMode::Never),
+                );
+            })
+            .unwrap();
+        terminal
+            .backend()
+            .buffer()
+            .content
+            .chunks(width as usize)
+            .map(|line| line.iter().map(|cell| cell.symbol()).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    #[test]
+    fn local_counts_and_markers_follow_undo_without_color() {
+        let mut app = fixture();
+        for width in [56, 80, 120] {
+            let screen = render(&app, width);
+            for text in [
+                "TX IDLE",
+                "LOCAL +1 ~1 -1  Ctrl-s Review  u Undo",
+                "~1│",
+                "-2│",
+                "+3│",
+            ] {
+                assert!(screen.contains(text), "{width}: missing {text} in {screen}");
+            }
+        }
+        app.update(Action::RelationUndo);
+        assert!(render(&app, 56).contains("LOCAL +0 ~1 -1"));
+        app.update(Action::RelationRedo);
+        assert!(render(&app, 56).contains("LOCAL +1 ~1 -1"));
+        for _ in 0..4 {
+            app.update(Action::RelationUndo);
+        }
+        assert!(!render(&app, 56).contains("LOCAL +"));
+    }
+
+    #[test]
+    fn local_hints_follow_grid_focus_and_transaction_state() {
+        let mut app = fixture();
+        let WorkspaceTab::Relation(tab) = &mut app.tabs[1] else {
+            unreachable!()
+        };
+        let edit = tab.edit.as_mut().unwrap();
+        edit.rows[3].mark_conflict("changed remotely");
+        edit.mode = RelationGridMode::VisualLine { anchor: 0 };
+        let screen = render(&app, 56);
+        assert!(screen.contains("LOCAL +1 ~1 -1 !1"), "{screen}");
+        assert!(
+            screen.contains(">~1│") && screen.contains("!4│"),
+            "{screen}"
+        );
+        assert!(!screen.contains("u Undo"));
+
+        let WorkspaceTab::Relation(tab) = &mut app.tabs[1] else {
+            unreachable!()
+        };
+        tab.edit.as_mut().unwrap().mode = RelationGridMode::Busy;
+        tab.transaction_state = TransactionState::Active;
+        let screen = render(&app, 56);
+        assert!(
+            screen.contains("TX ACTIVE") && screen.contains("SAVING"),
+            "{screen}"
+        );
+        assert!(!screen.contains("LOCAL +") && !screen.contains("Ctrl-s Review"));
+    }
+}
+
 mod cell_clear {
     use super::*;
     use lazydb::{

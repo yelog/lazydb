@@ -176,15 +176,27 @@ pub fn delete_outcome_message(outcome: &MongoMutationOutcome) -> Option<&'static
             Some("the document no longer exists in the collection")
         }
         MongoMutationOutcome::Confirmed { .. } => None,
-        MongoMutationOutcome::Partial { .. } | MongoMutationOutcome::Unknown { .. } => {
-            // The refresh the user needs is refused while a mark is pending, so
-            // the message names the step that makes it possible instead of
-            // telling them to reload and letting that fail.
-            Some(
-                "MongoDB delete outcome is unknown; discard the pending changes and reload the page before retrying",
-            )
+        // The page cannot be refreshed while local marks are pending.
+        MongoMutationOutcome::Partial { .. } => {
+            Some("Partial delete · Discard marks, reload the page")
+        }
+        MongoMutationOutcome::Unknown { .. } => {
+            Some("Outcome unknown · Discard marks, reload the page")
         }
     }
+}
+
+pub(crate) fn delete_result_detail(outcome: &MongoMutationOutcome) -> Option<String> {
+    let message = delete_outcome_message(outcome)?;
+    Some(match outcome {
+        MongoMutationOutcome::Partial {
+            affected,
+            requested,
+        } => {
+            format!("{affected}/{requested} · {message}")
+        }
+        _ => message.to_owned(),
+    })
 }
 
 impl MongoAdapter {
@@ -305,18 +317,20 @@ mod tests {
             Some("the document no longer exists in the collection"),
             "deleting nothing is reported, not treated as success"
         );
-        for undecided in [
-            MongoMutationOutcome::Unknown { requested: 1 },
-            MongoMutationOutcome::Partial {
-                affected: 0,
-                requested: 1,
-            },
-        ] {
-            let message = delete_outcome_message(&undecided)
-                .expect("an undecided delete must never look like success");
+        let partial = super::delete_result_detail(&MongoMutationOutcome::Partial {
+            affected: 1,
+            requested: 3,
+        })
+        .unwrap();
+        assert!(partial.contains("1/3") && partial.contains("Partial delete"));
+        assert!(!partial.contains("unknown"));
+        let unknown =
+            super::delete_result_detail(&MongoMutationOutcome::Unknown { requested: 3 }).unwrap();
+        assert!(unknown.contains("unknown") && !unknown.contains("Partial"));
+        for message in [partial, unknown] {
             assert!(
-                message.contains("unknown") && message.contains("reload the page"),
-                "an undecided delete asks for a reload instead of a retry, got {message}"
+                message.contains("Discard marks, reload the page"),
+                "{message}"
             );
         }
     }

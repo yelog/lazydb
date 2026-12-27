@@ -3723,6 +3723,48 @@ fn s7b_a_committed_delete_is_never_emitted_twice() {
     assert_eq!(marked_rows(&app), Vec::<usize>::new(), "no mark survives");
 }
 
+#[test]
+fn mongodb_partial_and_unknown_deletes_stay_visible_until_marks_are_discarded() {
+    for (outcome, label) in [
+        (
+            MongoMutationOutcome::Partial {
+                affected: 1,
+                requested: 2,
+            },
+            "Partial delete",
+        ),
+        (
+            MongoMutationOutcome::Unknown { requested: 2 },
+            "Outcome unknown",
+        ),
+    ] {
+        let (mut app, _) = mongo_app_with_page(bike_documents());
+        press_delete(&mut app, 0);
+        press_delete(&mut app, 1);
+        let delete = one_documents_delete_command(&app.update(Action::RelationCommit));
+        let message = lazydb::db::mongodb::mutation::delete_outcome_message(&outcome).unwrap();
+        let commands = app.update(Action::MongoRelationDocumentDeleteFailed {
+            request_id: delete.request_id,
+            tab_id: delete.tab_id,
+            tab_generation: delete.tab_generation,
+            ids: delete.ids,
+            message: message.into(),
+        });
+        assert!(commands.is_empty());
+        assert_eq!(marked_rows(&app), vec![0, 1]);
+        app.notifications = Default::default();
+        let output = render_app(&app, 56, 16);
+        assert!(
+            output.contains(label) && output.contains("Discard marks, reload the page"),
+            "{output}"
+        );
+        assert!(!output.contains("DELETING DOCUMENTS"));
+        assert!(app.update(Action::RelationRollback).is_empty());
+        assert!(marked_rows(&app).is_empty());
+        assert!(!render_app(&app, 56, 16).contains(label));
+    }
+}
+
 /// S8: a partial bulk delete never claims success, keeps the marks and keeps
 /// the page, so the user reloads instead of trusting a half-applied delete.
 #[test]
@@ -3834,6 +3876,12 @@ fn s11_the_browser_delete_still_emits_one_bounded_document_delete() {
     let tab_id = tab.id;
     app.tabs.push(WorkspaceTab::MongoBrowser(tab));
     app.active_tab = app.tabs.len() - 1;
+    app.focus = Focus::Results;
+    let browser = render_app(&app, 56, 16);
+    assert!(
+        browser.contains("d Delete now") && !browser.contains("Mark for deletion"),
+        "{browser}"
+    );
 
     let commands = app.update(Action::MongoDeleteSelected);
 
@@ -4337,6 +4385,22 @@ fn mongodb_delete_review_shows_the_guarded_command_and_confirms_the_selected_com
     assert_eq!(deletes.len(), 1);
     assert_eq!(deletes[0]["limit"]["$numberInt"], "1");
     assert_eq!(deletes[0]["q"]["_id"]["$eq"]["$oid"], RUEDAS_ID);
+    for width in [56, 80] {
+        let review = render_app(&app, width, 24);
+        for label in [
+            "MONGODB DELETE REVIEW",
+            "1 marked for deletion",
+            "Delete command · EJSON",
+            "Delete marked",
+            "Discard marks",
+        ] {
+            assert!(review.contains(label), "{review}");
+        }
+        assert!(
+            !review.contains("SQL preview") && !review.contains("Key not loaded"),
+            "{review}"
+        );
+    }
     for _ in 0..2 {
         let action = keymap
             .map(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE), &app)

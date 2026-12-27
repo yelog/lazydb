@@ -731,6 +731,14 @@ pub enum EditableRowState {
     Conflict { message: String },
 }
 
+#[derive(Default)]
+pub(crate) struct RelationChangeCounts {
+    pub inserts: usize,
+    pub updates: usize,
+    pub deletes: usize,
+    pub conflicts: usize,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct EditableRow {
     pub id: EditableRowId,
@@ -987,6 +995,8 @@ pub struct RelationEditSession {
     pub pending_save: VecDeque<RelationMutationRequest>,
     /// Correlates a relation document deletion with the edit session it freezes.
     pub pending_mongodb_delete: Option<Uuid>,
+    /// The old page is not proof of server state after a failed or partial deletion.
+    pub(crate) mongodb_delete_notice: Option<String>,
     pub(crate) save_after_metadata_load: Option<PendingMetadataSave>,
     pub(crate) display_revision: u64,
 }
@@ -1295,6 +1305,21 @@ impl RelationEditSession {
             .any(|row| !matches!(row.state, EditableRowState::Clean))
     }
 
+    /// The grid and write review count each affected row once, even for multi-cell edits.
+    pub(crate) fn change_counts(&self) -> RelationChangeCounts {
+        let mut counts = RelationChangeCounts::default();
+        for row in &self.rows {
+            match row.state {
+                EditableRowState::Updated { .. } => counts.updates += 1,
+                EditableRowState::InsertDraft | EditableRowState::Inserted => counts.inserts += 1,
+                EditableRowState::Deleted => counts.deletes += 1,
+                EditableRowState::Conflict { .. } => counts.conflicts += 1,
+                EditableRowState::Clean => {}
+            }
+        }
+        counts
+    }
+
     pub fn has_pending_work(&self) -> bool {
         matches!(self.mode, RelationGridMode::Busy)
             || self.pending_mongodb_delete.is_some()
@@ -1370,6 +1395,7 @@ impl RelationEditSession {
         self.pending_mutation_history = None;
         self.pending_save.clear();
         self.pending_mongodb_delete = None;
+        self.mongodb_delete_notice = None;
         self.save_after_metadata_load = None;
         self.paste_after_metadata_load = None;
         self.sync_history_depth();

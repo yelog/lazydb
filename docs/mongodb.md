@@ -5,7 +5,7 @@ LazyDB connects with a MongoDB profile and keeps document data in BSON/EJSON for
 ## Staged document deletion
 
 In a collection's DATA grid, `dd` marks a document for deletion. `V` followed by
-`d` marks a range. `Ctrl-s` opens the review from DATA or DDL; select Commit and press `Enter` to
+`d` marks a range. `Ctrl-s` opens the review from DATA or DDL. Select **Delete marked** and press `Enter` to
 submit the marked documents. Undo or discard can remove the marks before submission;
 the grid waits for the result before accepting more edits, another save, or tab closure.
 
@@ -18,9 +18,11 @@ before writing. Unacknowledged writes (`w=0`) are also refused. If a batch excee
 the command size limit, select fewer documents and submit again.
 
 A confirmed deletion invalidates the DATA page, BSON documents, and inferred
-structure together. Background tabs reload when activated. Partial or uncertain
-results keep the marks and ask you to discard and reload before retrying; the
-bulk operation is not a transaction and may already have deleted some rows.
+structure together. Background tabs reload when activated. Partial results
+show the confirmed count when available. An unknown outcome means the server
+may have applied some changes. In either case, discard the local marks and
+reload before deciding what to retry. Discarding marks cannot undo a deletion
+on the server.
 
 ## Monitoring and principals
 

@@ -681,7 +681,7 @@ expands it across additional lines.
 | `e` | Edit the selected writable PostgreSQL cell |
 | `Backspace` | Set a nullable cell to SQL NULL |
 | `u` / `Ctrl-r` | Undo / redo a local result edit |
-| `Ctrl-s` | Review pending updates, then commit, discard or cancel |
+| `Ctrl-s` | Review pending updates, then apply, discard or go back |
 
 When a batch returns multiple sets, Data opens on the first set with columns.
 The header shows the set number, returned or affected rows, and total batch
@@ -739,10 +739,12 @@ table. This works with aliases, `*` and inner joins between distinct tables.
 Each table qualifies separately. Keys, computed expressions, generated
 columns and fields without a reliable source stay read-only.
 
-Press `Enter` to apply a cell draft, `Ctrl-s` to apply a multiline JSON draft,
+Press `Enter` to stage a cell draft, `Ctrl-s` to stage a multiline JSON draft,
 or `Esc` to cancel. All visible copies of a shared field change together.
+The grid shows the number of local changes. Press `u` to undo or `Ctrl-s` to
+review them. `Back` keeps the drafts and `Discard edits` removes them.
 Review changes before running another query, sorting, filtering or paging.
-Commit applies the updates in one transaction and refreshes the current
+`Apply changes` writes the updates in one transaction and refreshes the current
 page. A conflict rolls back the batch and keeps the drafts for review.
 Row insertion and deletion remain available in Relation Data only.
 
@@ -824,6 +826,12 @@ cannot be parsed.
 Grid `Backspace` skips the editor. Use `u` to undo the change or `Ctrl-s` to
 review it before committing. This shortcut is unavailable in MongoDB collections.
 
+The `LOCAL` counts and row markers show inserts (`+`), updates (`~`), deletions
+(`-`) and conflicts (`!`). Multiple edits to a row count once. `TX IDLE`
+describes the database transaction and can appear alongside local drafts.
+Review local drafts with `Ctrl-s`. Choose `Apply changes`, `Discard edits` or
+`Back` to keep editing. Active database transactions use `Commit` and `Rollback`.
+
 When the selected column belongs to more than one foreign key, `gf` opens a
 selector. Use `j/k` or the arrow keys to move, `Enter` to follow the selected
 relation, and `Esc` or `q` to cancel.
@@ -848,7 +856,7 @@ previous tab without rerunning its query.
 
 MongoDB collections use the same staged deletion controls: `dd` marks one
 document, or `V` followed by `d` marks a range. `Ctrl-s` opens the deletion
-review; select Commit and press `Enter` to submit. While the request is running,
+review. Select **Delete marked** and press `Enter` to submit. While the request is running,
 further edits, saves, undo, and discard wait for its result. See [MongoDB](mongodb.md)
 for supported collection types and conflict handling.
 
@@ -856,8 +864,8 @@ for supported collection types and conflict handling.
 
 | Keys | Behavior |
 | --- | --- |
-| `Enter` | Apply a single-line cell edit or insert a newline in JSON |
-| `Ctrl-s` | Apply a JSON cell edit |
+| `Enter` | Stage a single-line cell edit or insert a newline in JSON |
+| `Ctrl-s` | Stage a JSON cell edit |
 | `Esc` | Cancel cell edit |
 | Printable text, Backspace, Delete | Edit the cell value |
 | `Ctrl-w`, `Ctrl-u`, `Ctrl-h` | Delete word, to start, or backspace |
@@ -1280,8 +1288,9 @@ These counts describe the pending changes. The database determines how
 many rows are affected. A stale plan or a change of target or permissions
 requires a fresh review.
 
-Relation Transaction Review starts with Cancel focused. Tab cycles through
-`SQL preview → Commit → Rollback → Cancel`; Shift-Tab cycles in reverse. When
+Local review opens with `Back` focused. `Tab` cycles through
+`SQL preview → Apply changes → Discard edits → Back`. For an active transaction
+the actions are `Commit`, `Rollback` and `Cancel`. `Shift-Tab` reverses the order. When
 the SQL preview is focused, `hjkl`, word motions, counts, `gg/G`,
 Ctrl-u/d/b/f, and PageUp/PageDown navigate the read-only Vim editor. `/` and
 `?` search, `v`/`V`/Ctrl-v select, and `y` or a mouse drag copies the original

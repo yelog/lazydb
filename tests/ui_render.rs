@@ -6429,7 +6429,7 @@ fn sql_result_edit_uses_the_cell_modal_and_only_exposes_update_shortcuts() {
         "EDIT · label",
         "public.users",
         "Column  name",
-        "Enter apply",
+        "Enter stage",
     ] {
         assert!(modal.contains(expected), "{expected}: {modal}");
     }
@@ -6461,7 +6461,7 @@ fn sql_result_edit_uses_the_cell_modal_and_only_exposes_update_shortcuts() {
     assert!(app.update(apply).is_empty());
     let pending = render(&app, 140, 34);
     assert!(
-        pending.contains("1 CHANGE") && pending.contains("Ada!"),
+        pending.contains("LOCAL 1 CHANGE  Ctrl-s Review  u Undo") && pending.contains("Ada!"),
         "{pending}"
     );
     app.update(keys.map(key(KeyCode::Char('u')), &app).unwrap());
@@ -6477,8 +6477,18 @@ fn sql_result_edit_uses_the_cell_modal_and_only_exposes_update_shortcuts() {
     assert!(app.update(review).is_empty());
     let preview = render(&app, 140, 34);
     assert!(
-        preview.contains("CONSOLE  [") && preview.contains("UPDATE"),
+        preview.contains("CONSOLE  [")
+            && preview.contains("UPDATE")
+            && preview.contains("[ > Back ]"),
         "{preview}"
+    );
+    let back = keys.map(key(KeyCode::Enter), &app).unwrap();
+    assert!(app.update(back).is_empty());
+    assert!(app.overlay.is_none());
+    let retained = render(&app, 140, 34);
+    assert!(
+        retained.contains("LOCAL 1 CHANGE") && retained.contains("Ada!"),
+        "{retained}"
     );
 }
 
@@ -7975,7 +7985,7 @@ fn relation_transaction_review_renders_highlighted_sql_and_survives_small_termin
             assert!(output.contains("TERMINAL TOO SMALL"), "{output}");
             continue;
         }
-        for label in ["Commit", "Rollback", "Cancel"] {
+        for label in ["Apply changes", "Discard edits", "Back"] {
             assert!(output.contains(label), "{width}x{height}: {output}");
         }
         for target in [
@@ -8016,6 +8026,8 @@ fn relation_transaction_review_distinguishes_database_transaction_states() {
         let output = render(&app, 120, 36);
         assert!(output.contains(label), "{output}");
         assert!(output.contains("Undo transaction"), "{output}");
+        assert!(output.contains("Rollback"), "{output}");
+        assert!(!output.contains("Discard edits"), "{output}");
         assert!(!output.contains("Discard local edits"), "{output}");
     }
 }
