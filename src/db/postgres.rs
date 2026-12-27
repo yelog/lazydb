@@ -373,6 +373,36 @@ struct PgSearchCandidate {
 }
 
 impl PostgresAdapter {
+    pub(crate) async fn csv_connection(
+        &self,
+        database: &str,
+        schema: &str,
+    ) -> Option<(PgConnection, [u8; 32])> {
+        if self.pool.is_closed()
+            || self.read_only
+            || self.current_database != database
+            || !self.catalog_scope.allows_schema(database, schema)
+        {
+            return None;
+        }
+        self._route.ensure_alive().ok()?;
+        let session = self.active_session_signature().await.ok()?;
+        let connection = PgConnection::connect_with(&self.pool.connect_options())
+            .await
+            .ok()?;
+        Some((connection, session))
+    }
+
+    async fn active_session_signature(&self) -> Result<[u8; 32], DatabaseError> {
+        let mut current = self
+            .pool
+            .acquire()
+            .await
+            .map_err(|e| DatabaseError::from_sqlx(e, ErrorCategory::Sql))?;
+        let (_, _, signature) = super::pgwire::inspect_session(&mut current).await?;
+        Ok(signature)
+    }
+
     pub fn plan_principal_mutation(
         &self,
         principal: &PrincipalEntry,
@@ -7875,7 +7905,7 @@ fn postgres_relation_error(
     })
 }
 
-fn bind_cell<'q>(
+pub(crate) fn bind_cell<'q>(
     query: sqlx::query::Query<'q, Postgres, sqlx::postgres::PgArguments>,
     value: &CellValue,
     type_name: &str,

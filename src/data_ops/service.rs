@@ -58,6 +58,30 @@ pub struct ArtifactManifest {
     pub warnings: Vec<String>,
 }
 
+pub(crate) fn destination_resource(
+    profile: &ConnectionProfile,
+    database: &str,
+) -> anyhow::Result<String> {
+    let key = serde_json::to_string(&(
+        profile.kind,
+        profile
+            .host
+            .as_deref()
+            .unwrap_or("localhost")
+            .to_lowercase(),
+        profile
+            .port
+            .unwrap_or(if profile.kind == DatabaseKind::Postgres {
+                5432
+            } else {
+                3306
+            }),
+        &profile.ssh,
+        database,
+    ))?;
+    Ok(format!("destination:{key}"))
+}
+
 impl DataJobService {
     pub fn new(
         profiles: Vec<ConnectionProfile>,
@@ -470,24 +494,7 @@ impl DataJobService {
         }
         if let Some(destination) = &spec.destination {
             let profile = self.profile(destination.profile_id)?;
-            let key = serde_json::to_string(&(
-                profile.kind,
-                profile
-                    .host
-                    .as_deref()
-                    .unwrap_or("localhost")
-                    .to_lowercase(),
-                profile
-                    .port
-                    .unwrap_or(if profile.kind == DatabaseKind::Postgres {
-                        5432
-                    } else {
-                        3306
-                    }),
-                &profile.ssh,
-                &destination.database,
-            ))?;
-            keys.push(format!("destination:{key}"));
+            keys.push(destination_resource(profile, &destination.database)?);
         }
         Ok(keys)
     }

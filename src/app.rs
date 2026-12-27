@@ -3,6 +3,7 @@
 mod catalog;
 mod connections;
 mod console;
+pub(crate) mod csv_import;
 mod data_ops;
 mod editor_effects;
 mod explain;
@@ -424,6 +425,7 @@ pub struct App {
     pub pane_sizes: PaneSizePreferences,
     pane_layout: PaneLayoutMetrics,
     pub overlay: Option<Overlay>,
+    pub(crate) csv_import: Option<Box<csv_import::Form>>,
     pub data_operations: crate::model::data_ops::DataOperationsState,
     pub omni: Option<crate::model::omni::OmniState>,
     help_panel_view: crate::config::HelpPanelView,
@@ -1260,6 +1262,7 @@ impl App {
             overlay: None,
             export_job: None,
             export_clipboard: Default::default(),
+            csv_import: None,
             data_operations: Default::default(),
             omni: None,
             help_panel_view: crate::config::HelpPanelView::Help,
@@ -3388,7 +3391,8 @@ impl App {
                 }
                 let context = if matches!(
                     spec.id,
-                    CommandId::BackupDatabase
+                    CommandId::ImportCsv
+                        | CommandId::BackupDatabase
                         | CommandId::RestoreDatabase
                         | CommandId::CopyDatabase
                 ) {
@@ -3635,7 +3639,10 @@ impl App {
             return true;
         };
         let busy = match &overlay {
-            Overlay::ResultExport(_) | Overlay::ExportProgress | Overlay::DataOperation => true,
+            Overlay::ResultExport(_)
+            | Overlay::ExportProgress
+            | Overlay::CsvImport
+            | Overlay::DataOperation => true,
             Overlay::ProfileManager => self
                 .profile_manager
                 .as_ref()
@@ -3968,6 +3975,7 @@ impl App {
             return Vec::new();
         };
         match intent {
+            UserIntent::ImportCsv(context) => self.open_csv_import(context),
             UserIntent::DataOperation { operation, context } => self.update(Action::DataOperation(
                 crate::model::data_ops::DataOperationAction::Open { operation, context },
             )),
@@ -4315,6 +4323,16 @@ impl App {
     }
 
     pub fn update(&mut self, action: Action) -> Vec<Command> {
+        if self.csv_import.is_some()
+            && matches!(
+                action,
+                Action::Quit | Action::RestartForUpdate | Action::DismissOverlay
+            )
+        {
+            return self.update_csv_import(crate::data_ops::csv_import::CsvAction::Key(
+                KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+            ));
+        }
         if let Action::Export(action) = action {
             return self.update_export(action);
         }
@@ -4398,6 +4416,7 @@ impl App {
         }
         let review_session = self.review_preview_session_id();
         let mut commands = match action {
+            Action::CsvImport(action) => self.update_csv_import(action),
             Action::DataOperation(action) => self.update_data_operation(action),
             Action::ExecuteHelpShortcut(id) => self.execute_help_shortcut(id),
             Action::OmniConfirm => self.confirm_omni_item(),
@@ -8075,6 +8094,7 @@ impl App {
                 Vec::new()
             }
             Action::Export(_)
+            | Action::CsvImport(_)
             | Action::DataOperation(_)
             | Action::OmniConfirm
             | Action::ExecuteSemanticCommand { .. } => {

@@ -168,6 +168,12 @@ impl Keymap {
         if matches!(event.kind, KeyEventKind::Release) {
             return None;
         }
+        if app.overlay == Some(Overlay::CsvImport) {
+            self.pending = None;
+            return (event.kind == KeyEventKind::Press).then_some(Action::CsvImport(
+                crate::data_ops::csv_import::CsvAction::Key(event),
+            ));
+        }
         if matches!(app.overlay, Some(Overlay::Explain(_))) {
             use crate::model::explain::Event as E;
             self.pending = None;
@@ -4855,6 +4861,11 @@ pub fn map_paste(value: String, app: &App) -> Vec<Action> {
             .into_iter()
             .collect();
     }
+    if app.overlay == Some(Overlay::CsvImport) {
+        return vec![Action::CsvImport(
+            crate::data_ops::csv_import::CsvAction::Paste(value),
+        )];
+    }
     if app.omni.is_none() && app.overlay == Some(Overlay::DataOperation) {
         return vec![Action::DataOperation(
             crate::model::data_ops::DataOperationAction::Paste(value),
@@ -5700,7 +5711,7 @@ fn map_transaction_review(event: KeyEvent, app: &App) -> Option<Action> {
     }
 }
 
-fn map_single_line_text_input_edit(event: KeyEvent) -> Option<TextInputEdit> {
+pub(crate) fn map_single_line_text_input_edit(event: KeyEvent) -> Option<TextInputEdit> {
     map_text_input_edit(event).map(|edit| match edit {
         TextInputEdit::DeleteToStart => TextInputEdit::Clear,
         edit => edit,

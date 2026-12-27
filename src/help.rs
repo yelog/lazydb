@@ -159,6 +159,7 @@ fn shortcut_context_with_overlay(app: &App, include_help: bool) -> ShortcutConte
                 Overlay::ResultExport(_)
                 | Overlay::Explain(_)
                 | Overlay::ExportProgress
+                | Overlay::CsvImport
                 | Overlay::DataOperation
                 | Overlay::DataTasks => ShortcutContext::Message,
                 Overlay::Help(_) => ShortcutContext::Help,
@@ -461,6 +462,7 @@ pub enum HelpShortcutId {
     ExplorerRefresh,
     ExplorerPreview,
     ExplorerDdl,
+    ImportCsv,
     ExplorerAccess,
     EditorInsert,
     EditorNormal,
@@ -1627,6 +1629,13 @@ static SHORTCUT_CATALOG: &[Shortcut] = &[
     ),
     row!(ExplorerPreview, [Explorer], "p", "open table preview"),
     row!(ExplorerDdl, [Explorer], "D", "open object DDL"),
+    row!(
+        ImportCsv,
+        [Explorer, RelationDataBrowse],
+        "F2 >Import CSV",
+        "append a local CSV to the selected table · 导入 CSV",
+        display
+    ),
     row!(ExplorerAccess, [Explorer], "s", "connection access"),
     row!(
         ExplorerFindOpen,

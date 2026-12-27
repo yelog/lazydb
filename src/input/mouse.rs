@@ -185,6 +185,23 @@ pub fn map_mouse(event: MouseEvent, ui: &UiState, app: &App) -> Option<Action> {
             _ => return None,
         }
     }
+    if app.overlay == Some(Overlay::CsvImport) {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let key = match event.kind {
+            MouseEventKind::ScrollUp => KeyCode::PageUp,
+            MouseEventKind::ScrollDown => KeyCode::PageDown,
+            MouseEventKind::Down(MouseButton::Left) => {
+                match ui.target_at(event.column, event.row) {
+                    Some(HitTarget::CsvKey(key)) => *key,
+                    _ => return None,
+                }
+            }
+            _ => return None,
+        };
+        return Some(Action::CsvImport(
+            crate::data_ops::csv_import::CsvAction::Key(KeyEvent::new(key, KeyModifiers::NONE)),
+        ));
+    }
     if app.omni.is_none()
         && matches!(
             app.overlay,
@@ -966,7 +983,7 @@ pub fn map_mouse(event: MouseEvent, ui: &UiState, app: &App) -> Option<Action> {
             }
             match target {
                 HitTarget::Shortcut(_) => None,
-                HitTarget::DataOperation(_) => None,
+                HitTarget::DataOperation(_) | HitTarget::CsvKey(_) => None,
                 HitTarget::Focus(focus) => Some(Action::Focus(focus)),
                 HitTarget::Tab(index) => Some(Action::ActivateTab(index)),
                 HitTarget::TabScrollLeft(index) | HitTarget::TabScrollRight(index) => {
@@ -1824,7 +1841,7 @@ fn profile_button_action(button: ProfileButton) -> Action {
 
 fn focus_at(ui: &UiState, column: u16, row: u16) -> Option<Focus> {
     match ui.target_at(column, row)? {
-        HitTarget::DataOperation(_) => None,
+        HitTarget::DataOperation(_) | HitTarget::CsvKey(_) => None,
         HitTarget::PaneResize(PaneSplit::RedisKeysWidth) => Some(Focus::Results),
         HitTarget::Focus(focus) => Some(*focus),
         HitTarget::ExplorerRow(_) => Some(Focus::Explorer),

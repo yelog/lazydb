@@ -1,4 +1,5 @@
 pub mod cli;
+pub mod csv_import;
 pub mod native;
 mod scope;
 pub(crate) mod scope_input;

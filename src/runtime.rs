@@ -647,6 +647,7 @@ impl Runtime {
                     let _ = sender.send(Action::Export(Event::Finished { id, result }));
                 }));
             }
+            Command::CsvImport(request) => self.csv_import(*request),
             Command::PlanDataOperation {
                 request_id,
                 spec,

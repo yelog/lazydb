@@ -1108,6 +1108,48 @@ executes the selected executable shortcut; Esc closes Help.
 
 Display-only catalog rows are informational and cannot execute an action.
 
+## Import CSV
+
+Select a connected table in Explorer or browse its Relation Data, then open
+`F2` → `>Import CSV` (also searchable as `导入 CSV`). Import appends to the
+**whole table**, even when the current page is filtered. It never creates,
+replaces or updates a table. Finish pending edits and transactions first.
+
+| Stage | Controls |
+| --- | --- |
+| File | Type or paste a local path. Use `Tab` to reach Header and NULL rule, `Space` to change, then `Enter` to preview. |
+| Mapping | Select a source with `↑`/`↓` and cycle targets or Ignore with `←`/`→`. Use `PageUp`/`PageDown` to inspect the first 20 logical records, then `Enter` to validate all rows. |
+| Confirmation | Cancel is selected initially. `Tab` selects Append. On production connections type the exact displayed target. Press `Enter` once. Paste and repeated key events cannot confirm. |
+| Running | `Esc` or `Ctrl-c` requests cancellation. Wait for the result, especially if COMMIT may already have been sent. |
+| Result | Review records read, processed and committed, then close with `Esc` or `Enter`. Refresh Relation Data to reload the current filter. |
+
+Use UTF-8 with an optional BOM, commas, double quotes, and LF or CRLF.
+Double a quote inside a quoted field. Quoted fields can span lines. Plain
+CSV keeps empty strings and literal `\N` as text. Choose the matching LazyDB
+export rule to convert **only unquoted** `\N` or **only unquoted** empty
+fields to SQL NULL. Quoted empty strings and quoted `"\N"` remain text.
+No trimming or removal of spreadsheet protection prefixes takes place.
+
+Unique exact header names map automatically. Map duplicate or headerless
+columns by number. Omitted target columns use database defaults. Generated
+columns cannot be written. Identity columns, including SQLite rowid aliases,
+are omitted by default. Supported targets are ordinary SQLite file tables
+in `main` (text and integer declarations) and ordinary PostgreSQL tables
+(text, varchar, smallint, integer, bigint and boolean). PostgreSQL tables
+with inheritance, partitioning, rules or row-level security are excluded.
+Use `true` and `false` for booleans. The limits are 64 MiB per file, 100,000
+records, 512 fields per record, 1 MiB per record, 256 KiB per field and five
+minutes per phase. Larger inputs are rejected.
+
+The importer validates the complete file and rechecks it during a single
+transaction on a dedicated connection. Constraints, triggers and concurrent
+changes can still reject a write. Rollback does not undo sequence advances
+or external trigger effects. If the outcome is unknown, inspect the target
+before creating a new import. The next preview warns about unacknowledged
+commits for that table. The private `data-jobs/csv` journal stores a task
+ID, target fingerprint, row count, status and time. It contains no CSV
+fields or file paths. LazyDB never replays a task after a restart.
+
 ## Data Operations
 
 Open **Backup Database**, **Restore Database**, **Copy Database**, or **Data

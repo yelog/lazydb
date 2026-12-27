@@ -541,6 +541,43 @@ impl App {
         }]
     }
 
+    pub(super) fn confirmation_word(
+        &self,
+        execution: &ExecutionTarget,
+        cross_database: bool,
+    ) -> String {
+        let database = &execution.database;
+        let duplicate = |target: &ExecutionTarget| {
+            target.profile_id != execution.profile_id
+                && target.database.eq_ignore_ascii_case(database)
+        };
+        let ambiguous = self
+            .profiles
+            .iter()
+            .any(|other| duplicate(&ExecutionTarget::from_profile(other)))
+            || self
+                .sessions
+                .iter()
+                .any(|session| duplicate(&session.target))
+            || self.recent_targets.iter().any(duplicate)
+            || self
+                .tabs
+                .iter()
+                .filter_map(WorkspaceTab::as_console)
+                .filter_map(|tab| tab.execution_target.as_ref())
+                .any(duplicate);
+        let short = !database.is_empty()
+            && unicode_width::UnicodeWidthStr::width(database.as_str()) <= 16
+            && database
+                .chars()
+                .all(|ch| ch.is_alphanumeric() || matches!(ch, '_' | '-' | '.'));
+        if ambiguous || cross_database || !short {
+            execution.connection_label(&self.profiles)
+        } else {
+            database.clone()
+        }
+    }
+
     pub(super) fn execution_context(
         &self,
         draft: &sql::ExecutionDraft,
@@ -562,39 +599,12 @@ impl App {
                 .is_none_or(sql::StatementRisk::high_risk)
         {
             let database = &draft.target.database;
-            let duplicate = |target: &ExecutionTarget| {
-                target.profile_id != profile.id && target.database.eq_ignore_ascii_case(database)
-            };
-            let ambiguous = self
-                .profiles
-                .iter()
-                .any(|other| duplicate(&ExecutionTarget::from_profile(other)))
-                || self
-                    .sessions
-                    .iter()
-                    .any(|session| duplicate(&session.target))
-                || self.recent_targets.iter().any(duplicate)
-                || self
-                    .tabs
-                    .iter()
-                    .filter_map(WorkspaceTab::as_console)
-                    .filter_map(|tab| tab.execution_target.as_ref())
-                    .any(duplicate);
             let cross_database = draft
                 .statements
                 .iter()
                 .flat_map(|statement| &statement.databases)
                 .any(|name| name != database);
-            let short = !database.is_empty()
-                && unicode_width::UnicodeWidthStr::width(database.as_str()) <= 16
-                && database
-                    .chars()
-                    .all(|ch| ch.is_alphanumeric() || matches!(ch, '_' | '-' | '.'));
-            Some(if ambiguous || cross_database || !short {
-                connection_label.clone()
-            } else {
-                database.clone()
-            })
+            Some(self.confirmation_word(&draft.target, cross_database))
         } else {
             None
         };

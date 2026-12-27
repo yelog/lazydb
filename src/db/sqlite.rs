@@ -130,6 +130,30 @@ struct SqliteForeignKeyBuilder {
 }
 
 impl SqliteAdapter {
+    pub(crate) fn csv_options(&self, database: &str, write: bool) -> Option<SqliteConnectOptions> {
+        let opts = self.pool.connect_options();
+        let original = self.export_file?;
+        if self.pool.is_closed()
+            || self.database != database
+            || !self.catalog_scope.allows_schema(database, "main")
+            || export::FileIdentity::of(opts.get_filename()) != Some(original)
+        {
+            return None;
+        }
+        // Preserve a read-only connection even if the profile was edited in place.
+        let options = (*opts)
+            .clone()
+            .create_if_missing(false)
+            .foreign_keys(true)
+            .busy_timeout(Duration::from_secs(2))
+            .pragma("trusted_schema", "OFF");
+        Some(if write {
+            options
+        } else {
+            options.read_only(true)
+        })
+    }
+
     pub async fn list_principals(
         &self,
     ) -> Result<crate::db::principal::PrincipalPage, DatabaseError> {
@@ -4081,7 +4105,7 @@ fn decode_error(error: sqlx::Error) -> DatabaseError {
     DatabaseError::from_sqlx(error, ErrorCategory::Internal)
 }
 
-fn bind_cell<'q>(
+pub(crate) fn bind_cell<'q>(
     query: Query<'q, Sqlite, SqliteArguments>,
     value: &CellValue,
 ) -> Result<Query<'q, Sqlite, SqliteArguments>, TransactionError> {

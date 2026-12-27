@@ -1,5 +1,6 @@
 pub mod animation;
 pub mod catalog_editor;
+mod csv_import;
 pub(crate) mod dashboard;
 pub mod data_grid;
 mod data_ops;
@@ -140,6 +141,7 @@ pub enum ProfileButton {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum HitTarget {
+    CsvKey(crossterm::event::KeyCode),
     DataOperation(Box<crate::model::data_ops::DataOperationAction>),
     Focus(Focus),
     Tab(usize),
@@ -1283,6 +1285,11 @@ fn render_with_state_at(
 
     if layout.mode == LayoutMode::TooSmall {
         render_too_small(frame, area, theme);
+        if app.overlay == Some(Overlay::CsvImport) {
+            // Keep the write target and confirmation visible after a resize.
+            csv_import::render(frame, area, app, state, theme);
+            return;
+        }
         if app.omni.is_some() {
             state.hit_regions.clear();
             state.cursor = None;
@@ -1897,6 +1904,7 @@ fn overlay_key(overlay: &Overlay) -> animation::OverlayKey {
         Overlay::ResultExport(_)
         | Overlay::Explain(_)
         | Overlay::ExportProgress
+        | Overlay::CsvImport
         | Overlay::DataOperation
         | Overlay::DataTasks => animation::OverlayKey::TextDetail,
         Overlay::Help(_) => animation::OverlayKey::Help,
@@ -5094,6 +5102,7 @@ fn render_overlay(
         Overlay::ResultExport(form) => result_export::render(frame, area, form, theme),
         Overlay::Explain(view) => explain::render(frame, area, view, icons, theme),
         Overlay::ExportProgress => result_export::progress(frame, area, app, theme),
+        Overlay::CsvImport => csv_import::render(frame, area, app, state, theme),
         Overlay::DataOperation | Overlay::DataTasks => {
             data_ops::render(frame, area, app, state, theme)
         }

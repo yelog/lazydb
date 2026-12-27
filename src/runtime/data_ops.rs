@@ -302,3 +302,64 @@ impl Runtime {
         self.data_operations.prepared.lock().await.clear();
     }
 }
+
+impl Runtime {
+    pub(super) fn csv_import(&mut self, mut request: crate::data_ops::csv_import::Request) {
+        use crate::data_ops::csv_import::{self, Completion, CsvAction};
+        self.data_operations
+            .tasks
+            .retain(|_, (_, task)| !task.is_finished());
+        request.policy = self.data_policy(request.policy);
+        let id = request.id;
+        let store = self.data_operations.store.clone();
+        let active = self.connection.clone();
+        let registry = self.registry.clone();
+        let root = self.data_operations.project_root.clone();
+        let events = self.event_sender.clone();
+        let cancellation = CancellationToken::new();
+        let stop = cancellation.clone();
+        let task = tokio::spawn(async move {
+            let result = async {
+                let target = request.target.clone();
+                let current = || {
+                    let registry = registry.clone();
+                    let active = active.clone();
+                    let root = root.clone();
+                    let target = target.clone();
+                    async move {
+                        let visible = {
+                            let registry = registry.lock().await;
+                            let p = &target.profile;
+                            registry.profiles.get(&p.id) == Some(p)
+                                && (p.access == crate::profile::ProfileAccess::Global
+                                    || root.as_ref().is_some_and(|r| p.access.contains_project(r))
+                                    || !registry.persisted.contains(&p.id))
+                        };
+                        visible
+                            && super::active_database(active.clone(), target.connection)
+                                .await
+                                .is_some()
+                    }
+                };
+                if !current().await {
+                    return Err(csv_import::CHANGED.into());
+                }
+                let db = super::active_database(active.clone(), target.connection)
+                    .await
+                    .ok_or(csv_import::CHANGED)?;
+                let updates = events.clone();
+                let progress = Arc::new(move |read, processed| {
+                    let _ =
+                        updates.send(Action::CsvImport(CsvAction::Progress(id, read, processed)));
+                });
+                Box::pin(csv_import::run(request, db, store, stop, progress, current)).await
+            }
+            .await;
+            let _ = events.send(Action::CsvImport(CsvAction::Done(
+                id,
+                Box::new(Completion(result)),
+            )));
+        });
+        self.data_operations.tasks.insert(id, (cancellation, task));
+    }
+}

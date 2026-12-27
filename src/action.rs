@@ -38,6 +38,7 @@ use crate::{
 pub enum Action {
     Explain(crate::model::explain::Event),
     Export(crate::export::ExportAction),
+    CsvImport(crate::data_ops::csv_import::CsvAction),
     DataOperation(crate::model::data_ops::DataOperationAction),
     NewConsole,
     NewTemporaryConsole,
@@ -1897,6 +1898,7 @@ pub enum CatalogEditorCursorTarget {
 pub enum Command {
     Explain(Box<crate::model::explain::Request>),
     Export(Box<crate::export::Job>),
+    CsvImport(Box<crate::data_ops::csv_import::Request>),
     PlanDataOperation {
         request_id: Uuid,
         spec: crate::data_ops::DataJobSpec,

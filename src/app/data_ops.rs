@@ -67,7 +67,7 @@ impl App {
         commands
     }
 
-    fn visible_data_profile_ids(&self) -> std::collections::HashSet<Uuid> {
+    pub(super) fn visible_data_profile_ids(&self) -> std::collections::HashSet<Uuid> {
         self.profiles
             .iter()
             .filter(|profile| {
@@ -140,6 +140,12 @@ impl App {
         id: CommandId,
         context: &CommandContext,
     ) -> Option<CommandAvailability> {
+        if id == CommandId::ImportCsv {
+            return Some(match self.csv_target(context) {
+                Ok(_) => CommandAvailability::Ready,
+                Err(reason) => CommandAvailability::Disabled(reason),
+            });
+        }
         if !matches!(
             id,
             CommandId::BackupDatabase | CommandId::RestoreDatabase | CommandId::CopyDatabase

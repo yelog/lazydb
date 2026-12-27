@@ -141,6 +141,7 @@ pub enum Overlay {
     Explain(Box<super::explain::View>),
     ResultExport(Box<crate::export::Form>),
     ExportProgress,
+    CsvImport,
     DataOperation,
     DataTasks,
     Update(crate::model::update::UpdateOverlayState),

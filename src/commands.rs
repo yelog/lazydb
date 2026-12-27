@@ -9,6 +9,7 @@ pub enum CommandId {
     CopyAs,
     ExportResults,
     ExportProgress,
+    ImportCsv,
     BackupDatabase,
     RestoreDatabase,
     CopyDatabase,
@@ -64,6 +65,7 @@ pub enum UserIntent {
         tab_id: Uuid,
     },
     ExportProgress,
+    ImportCsv(CommandContext),
     DataOperation {
         operation: crate::data_ops::DataOperation,
         context: CommandContext,
@@ -148,6 +150,12 @@ pub const COMMANDS: &[CommandSpec] = &[
         title: "Export Progress",
         aliases: &["cancel export", "导出进度"],
         category: "Results",
+    },
+    CommandSpec {
+        id: CommandId::ImportCsv,
+        title: "Import CSV",
+        aliases: &["append rows", "导入 CSV", "追加数据", "导入表格"],
+        category: "Data",
     },
     CommandSpec {
         id: CommandId::BackupDatabase,
@@ -416,6 +424,7 @@ pub fn intent_for_command(id: CommandId, context: &CommandContext) -> Option<Use
             tab_id: context.tab_id?,
         },
         CommandId::ExportProgress => UserIntent::ExportProgress,
+        CommandId::ImportCsv => UserIntent::ImportCsv(context.clone()),
         CommandId::DataTasks => UserIntent::DataTasks,
         CommandId::OpenDashboard => UserIntent::OpenDashboard,
         CommandId::RunStatement => UserIntent::RunStatement {

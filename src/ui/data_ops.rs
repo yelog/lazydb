@@ -644,7 +644,7 @@ fn record_lines(record: &DataJobRecord, theme: Theme) -> Vec<Line<'static>> {
     lines
 }
 
-fn render_scrolled(
+pub(super) fn render_scrolled(
     frame: &mut Frame<'_>,
     area: Rect,
     lines: Vec<Line<'static>>,
