@@ -414,6 +414,10 @@ terminate commands.
 
 The process list is bounded and may be incomplete when database privileges do
 not expose every session. Filtering applies to the bounded visible snapshot.
+The dashboard shows the last metric sample in local time and whether polling
+is paused. A failed refresh keeps the previous timestamp. Click the status
+for the full timestamp and any driver errors. The process list reports its
+own visibility separately from the metrics.
 
 | Keys | Behavior |
 | --- | --- |

@@ -1,3 +1,4 @@
+use chrono::{DateTime, Local};
 use ratatui::{
     Frame,
     layout::{Alignment, Constraint, Direction, Layout, Rect},
@@ -6,11 +7,12 @@ use ratatui::{
     text::{Line, Span},
     widgets::{Axis, Block, Borders, Chart, Dataset, GraphType, Paragraph},
 };
-use unicode_width::UnicodeWidthStr;
 
 use crate::{
     app::App,
-    model::dashboard::{MetricKey, downsample_series},
+    db::monitor::MonitorVisibility,
+    model::dashboard::{DashboardTab, MetricKey, downsample_series},
+    security::sanitize_terminal_text,
 };
 
 use super::{icons::DashboardMetric, theme::Theme};
@@ -38,28 +40,9 @@ pub(crate) fn render(
         .direction(Direction::Vertical)
         .constraints([Constraint::Length(2), Constraint::Min(1)])
         .split(area);
-    let status = match (&tab.error, &tab.metadata_error, tab.loading) {
-        (Some(error), _, _) => format!("  ERROR  {error}"),
-        (None, Some(error), _) => format!(
-            "  AUTO  ·  refresh {}s  ·  metadata unavailable: {error}",
-            app.dashboard_refresh_interval_seconds()
-        ),
-        (None, None, true) => format!(
-            "  AUTO  ·  refresh {}s  ·  loading",
-            app.dashboard_refresh_interval_seconds()
-        ),
-        (None, None, false) => format!(
-            "  AUTO  ·  refresh {}s",
-            app.dashboard_refresh_interval_seconds()
-        ),
-    };
-    let header = Layout::default()
-        .direction(Direction::Horizontal)
-        .constraints([
-            Constraint::Min(1),
-            Constraint::Length(status.width().min(vertical[0].width as usize) as u16),
-        ])
-        .split(vertical[0]);
+    // Keep both tabs accessible even if a driver returns a long error.
+    let header =
+        Layout::horizontal([Constraint::Length(25), Constraint::Min(0)]).split(vertical[0]);
     let active = usize::from(tab.page == crate::model::dashboard::DashboardPage::Processes);
     let regions = super::render_tab_selectors(
         frame,
@@ -77,27 +60,7 @@ pub(crate) fn render(
             target: super::HitTarget::DashboardView(page),
         });
     }
-    frame.render_widget(
-        Paragraph::new(Line::styled(
-            status.clone(),
-            Style::new().fg(if tab.error.is_some() || tab.metadata_error.is_some() {
-                theme.error
-            } else {
-                theme.muted
-            }),
-        ))
-        .alignment(Alignment::Right),
-        header[1],
-    );
-    if !header[1].is_empty() {
-        state.hit_regions.push(super::HitRegion {
-            area: header[1],
-            target: super::HitTarget::OpenTextDetail(super::readonly_detail_request(
-                "Dashboard status",
-                status.as_str(),
-            )),
-        });
-    }
+    render_sample_status(frame, header[1], app, tab, theme, state);
 
     match tab.page {
         crate::model::dashboard::DashboardPage::Processes => render_processes(
@@ -116,6 +79,76 @@ pub(crate) fn render(
         }
         crate::model::dashboard::DashboardPage::Info => {}
     }
+}
+
+pub(super) fn render_sample_status(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    app: &App,
+    tab: &DashboardTab,
+    theme: Theme,
+    state: &mut super::UiState,
+) {
+    if area.is_empty() {
+        return;
+    }
+    let polling = if tab.refresh_enabled {
+        format!("AUTO {}s", app.dashboard_refresh_interval_seconds())
+    } else {
+        "PAUSED".to_owned()
+    };
+    // Never use the redraw time or a failed refresh as the sample timestamp.
+    let sample = tab
+        .last_refresh_millis
+        .or_else(|| tab.latest.as_ref().map(|sample| sample.at_millis))
+        .and_then(|ms| DateTime::from_timestamp_millis(ms.try_into().ok()?))
+        .map(|time| time.with_timezone(&Local));
+    let stamp = sample.map_or_else(
+        || "No sample".to_owned(),
+        |time| format!("Sample {}", time.format("%H:%M:%S")),
+    );
+    let mut notes = Vec::new();
+    if let Some(error) = &tab.error {
+        notes.push(format!("Refresh failed: {}", sanitize_terminal_text(error)));
+    }
+    if let Some(error) = &tab.metadata_error {
+        notes.push(format!("Metadata: {}", sanitize_terminal_text(error)));
+    }
+    if tab.visibility == MonitorVisibility::Restricted {
+        notes.push("Restricted visibility".to_owned());
+    }
+    let warning = !notes.is_empty();
+    if tab.loading {
+        notes.push("Refreshing…".to_owned());
+    }
+    let summary = format!("{polling} · {stamp}");
+    let details = notes.join(" · ");
+    let color = if warning { theme.warning } else { theme.muted };
+    frame.render_widget(
+        Paragraph::new(vec![
+            Line::styled(
+                super::truncate_to_cell_width(&summary, area.width),
+                Style::new().fg(theme.muted),
+            ),
+            Line::styled(
+                super::truncate_to_cell_width(&details, area.width),
+                Style::new().fg(color),
+            ),
+        ])
+        .alignment(Alignment::Right),
+        area,
+    );
+    let time = sample.map_or_else(
+        || "No sample".to_owned(),
+        |time| format!("Sample {}", time.format("%Y-%m-%d %H:%M:%S %:z")),
+    );
+    state.hit_regions.push(super::HitRegion {
+        area,
+        target: super::HitTarget::OpenTextDetail(super::readonly_detail_request(
+            "Dashboard status",
+            format!("{polling} · {time}\n{}", notes.join("\n")),
+        )),
+    });
 }
 
 fn render_overview(
@@ -237,6 +270,10 @@ fn render_overview(
     ) {
         (Some(version), Some(max)) => format!("Server {version}  ·  max connections {max}"),
         (Some(version), None) => format!("Server {version}"),
+        _ if tab.metadata_error.is_some() || tab.latest.is_some() => {
+            "Server metadata unavailable".into()
+        }
+        _ if tab.error.is_some() => "No successful sample yet".into(),
         _ => "Waiting for the first monitoring sample...".into(),
     };
     frame.render_widget(
@@ -402,8 +439,9 @@ fn render_processes(
     state: &mut super::UiState,
     focused: bool,
 ) {
+    let result = tab.process_result_set();
     let filter = format!(
-        "Filter{}: {}  ·  {} shown / {} total{}{}",
+        "Filter{}: {}  ·  {} shown / {} total{}",
         if tab.process_filter_active {
             " (editing)"
         } else {
@@ -414,27 +452,31 @@ fn render_processes(
         } else {
             tab.effective_process_filter()
         },
-        tab.process_result_set().rows.len(),
+        result.rows.len(),
         tab.processes.len(),
         if tab.process_truncated {
             format!("  ·  truncated at {}", crate::db::monitor::MAX_PROCESS_ROWS)
         } else {
             String::new()
         },
-        tab.process_error
-            .as_deref()
-            .map_or_else(String::new, |error| format!("  ·  ERROR: {error}")),
     );
-    let status = if tab.process_loading {
-        "  Loading process snapshot..."
-    } else if tab.processes.is_empty() {
-        "  No process samples yet"
+    let visibility = match tab.process_visibility {
+        Some(MonitorVisibility::Full) => "Visibility: full",
+        Some(MonitorVisibility::Restricted) => "Visibility: restricted",
+        Some(MonitorVisibility::Unknown) => "Visibility: unknown",
+        None => "No process sample yet",
+    };
+    let status = if let Some(error) = &tab.process_error {
+        let label = match tab.process_visibility {
+            Some(MonitorVisibility::Restricted) => "Previous list · restricted",
+            Some(_) => "Previous list",
+            None => "List unavailable",
+        };
+        format!("{label} · {}", sanitize_terminal_text(error))
+    } else if tab.process_loading {
+        format!("Refreshing… · {visibility}")
     } else {
-        match tab.visibility {
-            crate::db::monitor::MonitorVisibility::Full => "  Visibility: full",
-            crate::db::monitor::MonitorVisibility::Restricted => "  Visibility: restricted",
-            crate::db::monitor::MonitorVisibility::Unknown => "  Visibility: unknown",
-        }
+        visibility.to_owned()
     };
     let sections = Layout::default()
         .direction(Direction::Vertical)
@@ -445,18 +487,23 @@ fn render_processes(
         sections[0],
     );
     if sections[0].height > 1 {
+        let row = Rect::new(sections[0].x, sections[0].y + 1, sections[0].width, 1);
+        let warning = tab.process_error.is_some()
+            || tab.process_visibility == Some(MonitorVisibility::Restricted);
         frame.render_widget(
-            Paragraph::new(status).style(Style::new().fg(theme.muted)),
-            Rect::new(
-                sections[0].x,
-                sections[0].y.saturating_add(1),
-                sections[0].width,
-                1,
-            ),
+            Paragraph::new(super::truncate_to_cell_width(&status, row.width))
+                .style(Style::new().fg(if warning { theme.warning } else { theme.muted })),
+            row,
         );
+        state.hit_regions.push(super::HitRegion {
+            area: row,
+            target: super::HitTarget::OpenTextDetail(super::readonly_detail_request(
+                "Process list status",
+                status,
+            )),
+        });
     }
     let area = sections[1];
-    let result = tab.process_result_set();
     state.result_area = Some(area);
     super::data_grid::render(
         frame,

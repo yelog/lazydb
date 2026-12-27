@@ -60,8 +60,16 @@ pub(crate) fn render(
         return;
     }
     let details = tab.redis_details.as_ref();
+    let missing = if tab.error.is_some() || tab.latest.is_some() {
+        "INFO unavailable"
+    } else {
+        "Waiting for INFO…"
+    };
     if tab.page == crate::model::dashboard::DashboardPage::Info {
-        render_info(frame, inner, theme, details, app.redis_info_scroll);
+        let [status, body] =
+            Layout::vertical([Constraint::Length(2), Constraint::Min(1)]).areas(inner);
+        super::dashboard::render_sample_status(frame, status, app, tab, theme, state);
+        render_info(frame, body, theme, details, app.redis_info_scroll, missing);
         return;
     }
     let rows = Layout::default()
@@ -75,7 +83,10 @@ pub(crate) fn render(
         .split(inner);
     let identity = details
         .map(|details| observed_identity(details, configured_name))
-        .unwrap_or_else(|| format!("{configured_name} · waiting for INFO"));
+        .unwrap_or_else(|| format!("{configured_name} · {missing}"));
+    let [server, sample] =
+        Layout::vertical([Constraint::Length(2), Constraint::Length(2)]).areas(rows[0]);
+    super::dashboard::render_sample_status(frame, sample, app, tab, theme, state);
     frame.render_widget(
         Paragraph::new(vec![
             Line::styled(identity, theme.title(true)),
@@ -84,7 +95,7 @@ pub(crate) fn render(
                 tab.redis_database.unwrap_or(0)
             )),
         ]),
-        rows[0],
+        server,
     );
     let cards = [
         (
@@ -125,10 +136,10 @@ pub(crate) fn render(
                 details
                     .mem_fragmentation_ratio
                     .map_or_else(|| "--".into(), |value| format!("{value:.2}")),
-                if details.aof_enabled == Some(true) {
-                    "enabled"
-                } else {
-                    "disabled"
+                match details.aof_enabled {
+                    Some(true) => "enabled",
+                    Some(false) => "disabled",
+                    None => "--",
                 }
             )
         })
@@ -178,11 +189,11 @@ fn render_info(
     theme: Theme,
     details: Option<&crate::db::redis::monitor::RedisMonitorDetails>,
     scroll: u16,
+    missing: &str,
 ) {
     let Some(details) = details else {
         frame.render_widget(
-            Paragraph::new("Waiting for key-value server INFO…")
-                .style(Style::new().fg(theme.muted)),
+            Paragraph::new(missing).style(Style::new().fg(theme.muted)),
             area,
         );
         return;

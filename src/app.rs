@@ -443,6 +443,7 @@ pub struct App {
     last_update_notification: Option<String>,
     connection_request_generation: u64,
     connection_terminal_generation: u64,
+    mongo_dashboard_request_generation: u64,
     next_search_session: u64,
     next_omni_session: u64,
     pending_navigation: Option<PendingNavigation>,
@@ -1029,34 +1030,18 @@ impl App {
     }
 
     fn dashboard_metadata_commands(&mut self, connection: ConnectionIdentity) -> Vec<Command> {
-        let tabs = self
-            .tabs
-            .iter()
-            .filter_map(|tab| match tab {
-                WorkspaceTab::Dashboard(tab)
-                    if tab
-                        .profile_id
-                        .is_none_or(|profile_id| profile_id == connection.profile_id) =>
-                {
-                    Some((tab.id, tab.generation))
-                }
-                WorkspaceTab::Sql(_) | WorkspaceTab::Relation(_) => None,
-                _ => None,
-            })
-            .collect::<Vec<_>>();
-        tabs.into_iter()
-            .map(|(tab_id, tab_generation)| {
-                if let Some(WorkspaceTab::Dashboard(tab)) =
-                    self.tabs.iter_mut().find(|tab| tab.id() == tab_id)
-                {
-                    tab.profile_id = Some(connection.profile_id);
-                    tab.connection = Some(connection);
-                }
-                Command::LoadDashboardMetadata {
-                    tab_id,
-                    tab_generation,
-                    connection,
-                }
+        self.tabs
+            .iter_mut()
+            .filter_map(|tab| {
+                let WorkspaceTab::Dashboard(tab) = tab else {
+                    return None;
+                };
+                tab.bind_connection(connection)
+                    .then_some(Command::LoadDashboardMetadata {
+                        tab_id: tab.id,
+                        tab_generation: tab.generation,
+                        connection,
+                    })
             })
             .collect()
     }
@@ -1068,14 +1053,9 @@ impl App {
         let Some(WorkspaceTab::Dashboard(tab)) = self.tabs.get_mut(self.active_tab) else {
             return Vec::new();
         };
-        if tab
-            .profile_id
-            .is_some_and(|profile_id| profile_id != connection.profile_id)
-        {
+        if !tab.bind_connection(connection) {
             return Vec::new();
         }
-        tab.profile_id.get_or_insert(connection.profile_id);
-        tab.connection = Some(connection);
         if !tab.refresh_enabled || tab.loading || now_millis < tab.next_refresh_millis {
             return Vec::new();
         }
@@ -1282,6 +1262,7 @@ impl App {
             last_update_notification: None,
             connection_request_generation: 0,
             connection_terminal_generation: 0,
+            mongo_dashboard_request_generation: 0,
             next_search_session: 0,
             next_omni_session: 0,
             pending_navigation: None,
@@ -6508,9 +6489,8 @@ impl App {
                 if let Some(connection) = self.connection.active_identity()
                     && let Some(tab) = self.tabs.get_mut(self.active_tab)
                     && let WorkspaceTab::Dashboard(tab) = tab
+                    && tab.bind_connection(connection)
                 {
-                    tab.profile_id.get_or_insert(connection.profile_id);
-                    tab.connection = Some(connection);
                     if requested_database.is_some() {
                         tab.redis_database = requested_database;
                     }
@@ -6828,18 +6808,17 @@ impl App {
                     return Vec::new();
                 };
                 tab.page = page;
-                if page == crate::model::dashboard::DashboardPage::Info {
-                    return Vec::new();
-                }
-                if page == crate::model::dashboard::DashboardPage::Processes {
+                if page == crate::model::dashboard::DashboardPage::Processes
+                    && let Some(connection) = self.connection.active_identity()
+                    && tab.bind_connection(connection)
+                    && !tab.process_loading
+                {
                     tab.process_loading = true;
-                    if let Some(connection) = self.connection.active_identity() {
-                        return vec![Command::LoadDashboardProcesses {
-                            tab_id: tab.id,
-                            tab_generation: tab.generation,
-                            connection,
-                        }];
-                    }
+                    return vec![Command::LoadDashboardProcesses {
+                        tab_id: tab.id,
+                        tab_generation: tab.generation,
+                        connection,
+                    }];
                 }
                 Vec::new()
             }
@@ -6850,14 +6829,9 @@ impl App {
                 let Some(connection) = self.connection.active_identity() else {
                     return Vec::new();
                 };
-                if tab
-                    .profile_id
-                    .is_some_and(|profile_id| profile_id != connection.profile_id)
-                {
+                if !tab.bind_connection(connection) {
                     return Vec::new();
                 }
-                tab.profile_id.get_or_insert(connection.profile_id);
-                tab.connection = Some(connection);
                 tab.loading = true;
                 let mut commands = vec![Command::LoadDashboardMetrics {
                     tab_id: tab.id,
@@ -7126,7 +7100,7 @@ impl App {
                     tab.connection = Some(connection);
                     tab.processes = snapshot.rows;
                     tab.process_truncated = snapshot.truncated;
-                    tab.visibility = snapshot.visibility;
+                    tab.process_visibility = Some(snapshot.visibility);
                     tab.process_loading = false;
                     tab.process_error = None;
                     tab.reconcile_process_grid();
@@ -16312,58 +16286,14 @@ impl App {
                 self.focus = Focus::Editor;
                 Vec::new()
             }
-            Action::MongoMonitorRefresh => {
-                let Some(WorkspaceTab::MongoDashboard(tab)) = self.tabs.get_mut(self.active_tab)
-                else {
-                    return Vec::new();
-                };
-                tab.generation = tab.generation.wrapping_add(1);
-                tab.loading = true;
-                let connection_generation = self
-                    .sessions
-                    .identities_for_profile(tab.profile_id)
-                    .first()
-                    .map_or(0, |identity| identity.generation);
-                vec![Command::RefreshMongoMonitor {
-                    profile_id: tab.profile_id,
-                    database: tab.database.clone(),
-                    connection_generation,
-                    generation: tab.generation,
-                }]
-            }
-            Action::MongoPrincipalsRefresh => {
+            Action::MongoMonitorRefresh | Action::MongoPrincipalsRefresh => {
                 let Some(WorkspaceTab::MongoDashboard(tab)) = self.tabs.get(self.active_tab) else {
                     return Vec::new();
                 };
-                let profile_id = tab.profile_id;
-                let database = tab.database.clone();
-                let tab_id = tab.id;
-                let Some(connection_generation) = tab.connection_generation else {
-                    return Vec::new();
-                };
-                if self
-                    .sessions
-                    .get_by_identity(crate::identity::ConnectionIdentity {
-                        profile_id,
-                        generation: connection_generation,
-                    })
-                    .is_none_or(|session| session.target.database != database)
-                {
-                    return Vec::new();
-                }
-                let Some(WorkspaceTab::MongoDashboard(tab)) =
-                    self.tabs.iter_mut().find(|tab| tab.id() == tab_id)
-                else {
-                    return Vec::new();
-                };
-                tab.generation = tab.generation.wrapping_add(1);
-                tab.loading = true;
-                vec![Command::LoadMongoPrincipals {
-                    profile_id,
-                    database,
-                    connection_generation,
-                    generation: tab.generation,
-                }]
+                self.refresh_mongo_dashboard(
+                    tab.id,
+                    matches!(action, Action::MongoPrincipalsRefresh),
+                )
             }
             Action::MongoPrincipalNewUser | Action::MongoPrincipalNewRole => {
                 let is_role = matches!(action, Action::MongoPrincipalNewRole);
@@ -16713,12 +16643,13 @@ impl App {
                         "MongoDB principal",
                         format!("{command_name} applied to {confirmation_target}"),
                     );
-                    if let Some(WorkspaceTab::MongoDashboard(tab)) = self.tabs.iter_mut().find(|tab| matches!(tab, WorkspaceTab::MongoDashboard(mongo) if mongo.profile_id == profile_id && mongo.database == database && mongo.principal_pending_connection_generation == Some(connection_generation) && mongo.principal_pending_operation.as_deref() == Some(command_name.as_str()) && mongo.principal_pending_target.as_deref() == Some(confirmation_target.as_str()))) { tab.principal_mutation = None; tab.principal_pending_target = None; tab.principal_pending_operation = None; tab.principal_pending_connection_generation = None; }
-                    if let Some(WorkspaceTab::MongoDashboard(tab)) = self.tabs.iter().find(|tab| matches!(tab, WorkspaceTab::MongoDashboard(mongo) if mongo.profile_id == profile_id && mongo.database == database && mongo.connection_generation == Some(connection_generation))) {
-                        let tab_id = tab.id;
-                        let generation = tab.generation.wrapping_add(1);
-                        if let Some(WorkspaceTab::MongoDashboard(tab)) = self.tabs.iter_mut().find(|tab| tab.id() == tab_id) { tab.generation = generation; tab.loading = true; }
-                        return vec![Command::LoadMongoPrincipals { profile_id, database, connection_generation, generation }];
+                    if let Some(WorkspaceTab::MongoDashboard(tab)) = self.tabs.iter_mut().find(|tab| matches!(tab, WorkspaceTab::MongoDashboard(mongo) if mongo.profile_id == profile_id && mongo.database == database && mongo.principal_pending_connection_generation == Some(connection_generation) && mongo.principal_pending_operation.as_deref() == Some(command_name.as_str()) && mongo.principal_pending_target.as_deref() == Some(confirmation_target.as_str()))) {
+                        tab.principal_mutation = None;
+                        tab.principal_pending_target = None;
+                        tab.principal_pending_operation = None;
+                        tab.principal_pending_connection_generation = None;
+                        let id = tab.id;
+                        return self.refresh_mongo_dashboard(id, true);
                     }
                 }
                 Vec::new()
@@ -16765,8 +16696,14 @@ impl App {
                 database,
                 snapshot,
             } => {
-                if let Some(WorkspaceTab::MongoDashboard(tab)) = self.tabs.iter_mut().find(|tab| matches!(tab, WorkspaceTab::MongoDashboard(mongo) if mongo.profile_id == profile_id && mongo.database == database && mongo.generation == generation && self.sessions.identities_for_profile(profile_id).iter().any(|identity| identity.generation == connection_generation))) {
-                    tab.snapshot = Some(snapshot.clone()); tab.errors = snapshot.errors.iter().map(|error| format!("{}: {}", error.command, error.message)).collect(); tab.loading = false;
+                if let Some(tab) = self.pending_mongo_dashboard(
+                    profile_id,
+                    &database,
+                    connection_generation,
+                    generation,
+                ) {
+                    tab.snapshot = Some(snapshot);
+                    tab.monitor_error = None;
                 }
                 Vec::new()
             }
@@ -16777,7 +16714,14 @@ impl App {
                 database,
                 message,
             } => {
-                if let Some(WorkspaceTab::MongoDashboard(tab)) = self.tabs.iter_mut().find(|tab| matches!(tab, WorkspaceTab::MongoDashboard(mongo) if mongo.profile_id == profile_id && mongo.database == database && mongo.generation == generation && self.sessions.identities_for_profile(profile_id).iter().any(|identity| identity.generation == connection_generation))) { tab.errors.push(message); tab.loading = false; }
+                if let Some(tab) = self.pending_mongo_dashboard(
+                    profile_id,
+                    &database,
+                    connection_generation,
+                    generation,
+                ) {
+                    tab.monitor_error = Some(message);
+                }
                 Vec::new()
             }
             Action::MongoPrincipalsLoaded {
@@ -16788,7 +16732,16 @@ impl App {
                 users,
                 roles,
             } => {
-                if let Some(WorkspaceTab::MongoDashboard(tab)) = self.tabs.iter_mut().find(|tab| matches!(tab, WorkspaceTab::MongoDashboard(mongo) if mongo.profile_id == profile_id && mongo.generation == generation && mongo.database == database && self.sessions.identities_for_profile(profile_id).iter().any(|identity| identity.generation == connection_generation))) { tab.users = users; tab.roles = roles; tab.loading = false; }
+                if let Some(tab) = self.pending_mongo_dashboard(
+                    profile_id,
+                    &database,
+                    connection_generation,
+                    generation,
+                ) {
+                    tab.users = users;
+                    tab.roles = roles;
+                    tab.errors.clear();
+                }
                 Vec::new()
             }
             Action::MongoPrincipalsFailed {
@@ -16798,7 +16751,14 @@ impl App {
                 database,
                 message,
             } => {
-                if let Some(WorkspaceTab::MongoDashboard(tab)) = self.tabs.iter_mut().find(|tab| matches!(tab, WorkspaceTab::MongoDashboard(mongo) if mongo.profile_id == profile_id && mongo.generation == generation && mongo.database == database && self.sessions.identities_for_profile(profile_id).iter().any(|identity| identity.generation == connection_generation))) { tab.errors.push(message); tab.loading = false; }
+                if let Some(tab) = self.pending_mongo_dashboard(
+                    profile_id,
+                    &database,
+                    connection_generation,
+                    generation,
+                ) {
+                    tab.errors = vec![message];
+                }
                 Vec::new()
             }
             Action::MongoConsoleEdit(text) => {
@@ -18528,58 +18488,10 @@ impl App {
                         self.open_mongodb_relation(profile_id, namespace)
                     }
                     crate::db::mongodb::types::MongoExplorerNodeId::Monitor(database) => {
-                        let mut tab =
-                            crate::model::dashboard::MongoDashboardTab::new(profile_id, database);
-                        tab.generation = 1;
-                        tab.connection_generation = self
-                            .sessions
-                            .iter()
-                            .find(|session| {
-                                session.identity.profile_id == profile_id
-                                    && session.target.database == tab.database
-                            })
-                            .map(|session| session.identity.generation);
-                        let command = Command::RefreshMongoMonitor {
-                            profile_id,
-                            database: tab.database.clone(),
-                            connection_generation: self
-                                .sessions
-                                .identities_for_profile(profile_id)
-                                .first()
-                                .map_or(0, |identity| identity.generation),
-                            generation: tab.generation,
-                        };
-                        self.tabs.push(WorkspaceTab::MongoDashboard(Box::new(tab)));
-                        self.active_tab = self.tabs.len() - 1;
-                        self.focus = Focus::Results;
-                        vec![command]
+                        self.open_mongo_dashboard(profile_id, database, false)
                     }
                     crate::db::mongodb::types::MongoExplorerNodeId::Users(database) => {
-                        let mut tab =
-                            crate::model::dashboard::MongoDashboardTab::new(profile_id, database);
-                        tab.generation = 1;
-                        tab.connection_generation = self
-                            .sessions
-                            .iter()
-                            .find(|session| {
-                                session.identity.profile_id == profile_id
-                                    && session.target.database == tab.database
-                            })
-                            .map(|session| session.identity.generation);
-                        let command = Command::LoadMongoPrincipals {
-                            profile_id,
-                            database: tab.database.clone(),
-                            connection_generation: self
-                                .sessions
-                                .identities_for_profile(profile_id)
-                                .first()
-                                .map_or(0, |identity| identity.generation),
-                            generation: tab.generation,
-                        };
-                        self.tabs.push(WorkspaceTab::MongoDashboard(Box::new(tab)));
-                        self.active_tab = self.tabs.len() - 1;
-                        self.focus = Focus::Results;
-                        vec![command]
+                        self.open_mongo_dashboard(profile_id, database, true)
                     }
                     crate::db::mongodb::types::MongoExplorerNodeId::RetryCollections(database) => {
                         let generation = self
@@ -22744,61 +22656,11 @@ impl App {
                 }
                 crate::db::mongodb::types::MongoExplorerNodeId::Monitor(database) => {
                     self.explorer.toggle_selected();
-                    let mut tab = crate::model::dashboard::MongoDashboardTab::new(
-                        *profile_id,
-                        database.clone(),
-                    );
-                    tab.generation = 1;
-                    tab.connection_generation = self
-                        .sessions
-                        .iter()
-                        .find(|session| {
-                            session.identity.profile_id == *profile_id
-                                && session.target.database == *database
-                        })
-                        .map(|session| session.identity.generation);
-                    self.tabs.push(WorkspaceTab::MongoDashboard(Box::new(tab)));
-                    self.active_tab = self.tabs.len() - 1;
-                    self.focus = Focus::Results;
-                    vec![Command::RefreshMongoMonitor {
-                        profile_id: *profile_id,
-                        database: database.clone(),
-                        connection_generation: self
-                            .sessions
-                            .identities_for_profile(*profile_id)
-                            .first()
-                            .map_or(0, |identity| identity.generation),
-                        generation: 1,
-                    }]
+                    self.open_mongo_dashboard(*profile_id, database.clone(), false)
                 }
                 crate::db::mongodb::types::MongoExplorerNodeId::Users(database) => {
                     self.explorer.toggle_selected();
-                    let mut tab = crate::model::dashboard::MongoDashboardTab::new(
-                        *profile_id,
-                        database.clone(),
-                    );
-                    tab.generation = 1;
-                    tab.connection_generation = self
-                        .sessions
-                        .iter()
-                        .find(|session| {
-                            session.identity.profile_id == *profile_id
-                                && session.target.database == *database
-                        })
-                        .map(|session| session.identity.generation);
-                    self.tabs.push(WorkspaceTab::MongoDashboard(Box::new(tab)));
-                    self.active_tab = self.tabs.len() - 1;
-                    self.focus = Focus::Results;
-                    vec![Command::LoadMongoPrincipals {
-                        profile_id: *profile_id,
-                        database: database.clone(),
-                        connection_generation: self
-                            .sessions
-                            .identities_for_profile(*profile_id)
-                            .first()
-                            .map_or(0, |identity| identity.generation),
-                        generation: 1,
-                    }]
+                    self.open_mongo_dashboard(*profile_id, database.clone(), true)
                 }
                 crate::db::mongodb::types::MongoExplorerNodeId::Collection(_) => {
                     let expanded = self.explorer.normalized.expanded.contains(&selected);
@@ -22895,6 +22757,101 @@ impl App {
             self.pending_redis_browser_target = None;
         }
         self.ensure_redis_browser_loaded(index, true)
+    }
+
+    fn open_mongo_dashboard(
+        &mut self,
+        profile_id: Uuid,
+        database: String,
+        principals: bool,
+    ) -> Vec<Command> {
+        let tab = crate::model::dashboard::MongoDashboardTab::new(profile_id, database);
+        let tab_id = tab.id;
+        self.tabs.push(WorkspaceTab::MongoDashboard(Box::new(tab)));
+        self.active_tab = self.tabs.len() - 1;
+        self.focus = Focus::Results;
+        self.refresh_mongo_dashboard(tab_id, principals)
+    }
+
+    fn refresh_mongo_dashboard(&mut self, tab_id: Uuid, principals: bool) -> Vec<Command> {
+        let Some(WorkspaceTab::MongoDashboard(tab)) =
+            self.tabs.iter_mut().find(|tab| tab.id() == tab_id)
+        else {
+            return Vec::new();
+        };
+        let profile_id = tab.profile_id;
+        let database = tab.database.clone();
+        // The runtime matches both the connection identity and the database.
+        tab.connection_generation = self
+            .sessions
+            .iter()
+            .find(|session| {
+                session.identity.profile_id == profile_id
+                    && session.target.database == database
+                    && session.status == crate::model::session::SessionStatus::Connected
+            })
+            .map(|session| session.identity.generation);
+        let Some(connection_generation) = tab.connection_generation else {
+            tab.loading = false;
+            let message = "MongoDB connection is not active".to_owned();
+            if principals {
+                tab.errors = vec![message];
+            } else {
+                tab.monitor_error = Some(message);
+            }
+            return Vec::new();
+        };
+        // Response actions carry no tab id. Never reuse a request number across
+        // tabs, including tabs reopened on the same database and session.
+        self.mongo_dashboard_request_generation =
+            self.mongo_dashboard_request_generation.wrapping_add(1);
+        let generation = self.mongo_dashboard_request_generation;
+        tab.generation = generation;
+        tab.loading = true;
+        vec![if principals {
+            Command::LoadMongoPrincipals {
+                profile_id,
+                database,
+                connection_generation,
+                generation,
+            }
+        } else {
+            Command::RefreshMongoMonitor {
+                profile_id,
+                database,
+                connection_generation,
+                generation,
+            }
+        }]
+    }
+
+    fn pending_mongo_dashboard(
+        &mut self,
+        profile_id: Uuid,
+        database: &str,
+        connection_generation: u64,
+        generation: u64,
+    ) -> Option<&mut crate::model::dashboard::MongoDashboardTab> {
+        let session = self.sessions.get_by_identity(ConnectionIdentity {
+            profile_id,
+            generation: connection_generation,
+        })?;
+        if session.target.database != database {
+            return None;
+        }
+        self.tabs.iter_mut().find_map(|tab| match tab {
+            WorkspaceTab::MongoDashboard(tab)
+                if tab.loading
+                    && tab.profile_id == profile_id
+                    && tab.database == database
+                    && tab.connection_generation == Some(connection_generation)
+                    && tab.generation == generation =>
+            {
+                tab.loading = false;
+                Some(tab.as_mut())
+            }
+            _ => None,
+        })
     }
 
     /// Opens a MongoDB collection in the same relation tab a SQL table uses, on

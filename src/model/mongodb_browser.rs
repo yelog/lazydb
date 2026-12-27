@@ -197,12 +197,10 @@ impl MongoBrowserTab {
             crate::db::mongodb::mutation::MongoMutationOutcome::Partial {
                 affected,
                 requested,
-            } => format!(
-                "Partial result: {affected} of {requested} documents inserted; review the collection before retrying"
-            ),
-            crate::db::mongodb::mutation::MongoMutationOutcome::Unknown { requested } => format!(
-                "Outcome unknown for {requested} operation(s); inspect the collection before retrying"
-            ),
+            } => format!("Partial · {affected} of {requested} applied · Verify before retry"),
+            crate::db::mongodb::mutation::MongoMutationOutcome::Unknown { requested } => {
+                format!("Outcome unknown ({requested}) · Verify before retry")
+            }
         });
         true
     }
@@ -461,15 +459,14 @@ mod tests {
         };
         assert!(!tab.accept_mutation_outcome(stale, &partial));
         assert!(tab.accept_mutation_outcome(current, &partial));
-        assert!(tab.mutation_message.as_deref().unwrap().contains("2 of 5"));
+        let notice = tab.mutation_message.as_deref().unwrap();
+        assert!(notice.contains("Partial") && notice.contains("2 of 5"));
+        assert!(notice.contains("Verify before retry") && notice.chars().count() <= 56);
         let unknown = crate::db::mongodb::mutation::MongoMutationOutcome::Unknown { requested: 1 };
         assert!(tab.accept_mutation_outcome(current, &unknown));
-        assert!(
-            tab.mutation_message
-                .as_deref()
-                .unwrap()
-                .contains("Outcome unknown")
-        );
+        let notice = tab.mutation_message.as_deref().unwrap();
+        assert!(notice.contains("Outcome unknown") && !notice.contains("Partial"));
+        assert!(notice.contains("Verify before retry") && notice.chars().count() <= 56);
     }
 
     #[test]

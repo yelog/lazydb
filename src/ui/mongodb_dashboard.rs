@@ -1,3 +1,5 @@
+use crate::security::sanitize_terminal_text;
+use chrono::{DateTime, Local};
 use ratatui::{
     Frame,
     layout::{Constraint, Direction, Layout, Rect},
@@ -13,16 +15,47 @@ pub fn render(frame: &mut Frame<'_>, area: Rect, tab: &crate::model::dashboard::
             Constraint::Length(3),
         ])
         .split(area);
+    let operations_unavailable = tab.snapshot.as_ref().is_some_and(|snapshot| {
+        snapshot
+            .errors
+            .iter()
+            .any(|e| matches!(e.command, "currentOp" | "connection"))
+    });
+    let sample = match &tab.snapshot {
+        Some(snapshot) => {
+            let time = DateTime::<Local>::from(snapshot.sampled_at)
+                .format("%H:%M:%S")
+                .to_string();
+            let status = if tab.monitor_error.is_some() {
+                "Refresh failed · last"
+            } else if operations_unavailable
+                && snapshot.server_status.is_none()
+                && snapshot.database_stats.is_none()
+                && snapshot.collection_stats.is_none()
+            {
+                "Unavailable"
+            } else if !snapshot.errors.is_empty() {
+                "Partial"
+            } else {
+                "Sample"
+            };
+            format!("{status} {time}")
+        }
+        None if tab.monitor_error.is_some() => "Refresh failed · No sample".to_owned(),
+        None => "No sample".to_owned(),
+    };
     frame.render_widget(
         Paragraph::new(format!(
-            "MongoDB monitor · {} · sampled {:?}",
-            tab.database,
-            tab.snapshot.as_ref().map(|snapshot| snapshot.sampled_at)
+            "MongoDB monitor · {sample} · {}",
+            sanitize_terminal_text(&tab.database)
         ))
         .block(Block::default().title("Overview").borders(Borders::ALL)),
         chunks[0],
     );
     let mut body = Vec::new();
+    if let Some(error) = &tab.monitor_error {
+        body.push(sanitize_terminal_text(error));
+    }
     if let Some(snapshot) = &tab.snapshot {
         body.push(format!(
             "serverStatus: {}",
@@ -40,12 +73,28 @@ pub fn render(frame: &mut Frame<'_>, area: Rect, tab: &crate::model::dashboard::
                 "unavailable"
             }
         ));
-        body.push(format!(
-            "currentOp rows: {}",
-            snapshot.current_operations.len()
-        ));
+        if operations_unavailable {
+            body.push("currentOp: unavailable".into());
+        } else {
+            body.push(format!(
+                "currentOp rows: {}",
+                snapshot.current_operations.len()
+            ));
+        }
+        for error in &snapshot.errors {
+            body.push(format!(
+                "{}: {}",
+                error.command,
+                sanitize_terminal_text(&error.message)
+            ));
+        }
     }
-    body.extend(tab.errors.iter().cloned());
+    for error in &tab.errors {
+        let error = sanitize_terminal_text(error);
+        if !body.contains(&error) {
+            body.push(error);
+        }
+    }
     body.extend(tab.users.iter().map(|user| {
         format!(
             "user {}@{} · {} roles",
@@ -76,7 +125,7 @@ pub fn render(frame: &mut Frame<'_>, area: Rect, tab: &crate::model::dashboard::
         chunks[1],
     );
     frame.render_widget(
-        Paragraph::new("r refresh · u users/roles · n new user · N new role; operation field cycles all user/role changes")
+        Paragraph::new("r refresh · u users/roles · n new user · N new role")
             .block(Block::default().borders(Borders::ALL)),
         chunks[2],
     );

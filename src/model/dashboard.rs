@@ -378,6 +378,8 @@ pub struct DashboardTab {
     pub metadata: crate::db::monitor::MonitorMetadata,
     pub processes: Vec<ProcessRow>,
     pub process_truncated: bool,
+    /// Process permission checks and metric samples finish independently.
+    pub process_visibility: Option<crate::db::monitor::MonitorVisibility>,
     pub visibility: crate::db::monitor::MonitorVisibility,
     pub error: Option<String>,
     pub metadata_error: Option<String>,
@@ -397,6 +399,7 @@ pub struct MongoDashboardTab {
     pub generation: u64,
     pub snapshot: Option<crate::db::mongodb::monitor::MongoMonitorSnapshot>,
     pub loading: bool,
+    pub monitor_error: Option<String>,
     pub errors: Vec<String>,
     pub users: Vec<crate::db::mongodb::principal::MongoPrincipalInfo>,
     pub roles: Vec<mongodb::bson::Document>,
@@ -443,6 +446,7 @@ impl DashboardTab {
             metadata: Default::default(),
             processes: Vec::new(),
             process_truncated: false,
+            process_visibility: None,
             visibility: Default::default(),
             error: None,
             metadata_error: None,
@@ -453,6 +457,39 @@ impl DashboardTab {
             process_loading: false,
             grid: Default::default(),
         }
+    }
+
+    pub(crate) fn bind_connection(&mut self, connection: ConnectionIdentity) -> bool {
+        if self
+            .profile_id
+            .or_else(|| self.connection.map(|current| current.profile_id))
+            .is_some_and(|owner| owner != connection.profile_id)
+        {
+            return false;
+        }
+        if self.connection.is_some_and(|current| current != connection) {
+            // The old session's responses will be ignored. Release its in-flight
+            // requests and samples, retaining the user's view and polling choices.
+            self.loading = false;
+            self.process_loading = false;
+            self.next_refresh_millis = 0;
+            self.last_refresh_millis = None;
+            self.latest = None;
+            self.history = MetricHistory::default();
+            self.redis_details = None;
+            self.metadata = Default::default();
+            self.visibility = Default::default();
+            self.process_visibility = None;
+            self.processes.clear();
+            self.process_truncated = false;
+            self.grid = Default::default();
+            self.error = None;
+            self.metadata_error = None;
+            self.process_error = None;
+        }
+        self.profile_id = Some(connection.profile_id);
+        self.connection = Some(connection);
+        true
     }
 
     pub fn process_result_set(&self) -> crate::db::query::ResultSet {

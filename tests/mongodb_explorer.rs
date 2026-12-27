@@ -357,22 +357,116 @@ fn activating_an_expanded_collection_preserves_the_tree_and_reuses_the_tab() {
 
 #[test]
 fn monitor_and_users_open_from_the_database_row() {
-    let (mut app, profile_id, _generation) = mongo_app();
+    let (mut app, profile_id, connection_generation) = mongo_app();
     assert!(app.explorer.select_id(database_node(profile_id)));
 
-    let commands = app.update(Action::OpenMongoNode(MongoExplorerNodeId::Monitor(
+    let monitor = app.update(Action::OpenMongoNode(MongoExplorerNodeId::Monitor(
         DATABASE.to_owned(),
     )));
-    let [Command::RefreshMongoMonitor { database, .. }] = commands.as_slice() else {
-        panic!("monitor must open its dashboard, got {commands:?}");
+    let [
+        Command::RefreshMongoMonitor {
+            database,
+            generation: monitor_generation,
+            ..
+        },
+    ] = monitor.as_slice()
+    else {
+        panic!("monitor must open its dashboard, got {monitor:?}");
     };
     assert_eq!(database, DATABASE);
+    let monitor_index = app.active_tab;
 
     let commands = app.update(Action::OpenMongoNode(MongoExplorerNodeId::Users(
         DATABASE.to_owned(),
     )));
-    let [Command::LoadMongoPrincipals { database, .. }] = commands.as_slice() else {
+    let [
+        Command::LoadMongoPrincipals {
+            database,
+            generation,
+            ..
+        },
+    ] = commands.as_slice()
+    else {
         panic!("users must open its dashboard, got {commands:?}");
     };
     assert_eq!(database, DATABASE);
+    assert_ne!(monitor_generation, generation);
+    app.update(Action::MongoPrincipalsFailed {
+        profile_id,
+        database: database.clone(),
+        connection_generation,
+        generation: *generation,
+        message: "users unavailable".into(),
+    });
+    app.update(Action::MongoMonitorCompleted {
+        profile_id,
+        database: database.clone(),
+        connection_generation,
+        generation: *monitor_generation,
+        snapshot: Default::default(),
+    });
+    let WorkspaceTab::MongoDashboard(users) = &app.tabs[app.active_tab] else {
+        unreachable!()
+    };
+    assert!(!users.loading && users.snapshot.is_none());
+    assert_eq!(users.errors, ["users unavailable"]);
+    let WorkspaceTab::MongoDashboard(metrics) = &app.tabs[monitor_index] else {
+        unreachable!()
+    };
+    assert!(!metrics.loading && metrics.snapshot.is_some() && metrics.errors.is_empty());
+}
+
+#[test]
+fn reopening_monitor_ignores_closed_tab_and_wrong_session_responses() {
+    let (mut app, profile_id, connection_generation) = mongo_app();
+    assert!(app.explorer.select_id(database_node(profile_id)));
+    let open = || Action::OpenMongoNode(MongoExplorerNodeId::Monitor(DATABASE.to_owned()));
+    let old = app.update(open());
+    let [
+        Command::RefreshMongoMonitor {
+            generation: old_generation,
+            ..
+        },
+    ] = old.as_slice()
+    else {
+        unreachable!()
+    };
+    app.update(Action::CloseActiveTab);
+    assert!(
+        !app.tabs
+            .iter()
+            .any(|tab| matches!(tab, WorkspaceTab::MongoDashboard(_)))
+    );
+    assert!(app.explorer.select_id(database_node(profile_id)));
+    let new = app.update(open());
+    let [Command::RefreshMongoMonitor { generation, .. }] = new.as_slice() else {
+        unreachable!()
+    };
+    for (request, session) in [
+        (*old_generation, connection_generation),
+        (*generation, connection_generation + 1),
+    ] {
+        app.update(Action::MongoMonitorFailed {
+            profile_id,
+            connection_generation: session,
+            generation: request,
+            database: DATABASE.to_owned(),
+            message: "stale".into(),
+        });
+    }
+    let WorkspaceTab::MongoDashboard(tab) = &app.tabs[app.active_tab] else {
+        unreachable!()
+    };
+    assert!(tab.loading && tab.monitor_error.is_none());
+    app.update(Action::MongoMonitorCompleted {
+        profile_id,
+        database: DATABASE.to_owned(),
+        connection_generation,
+        generation: *generation,
+        snapshot: Default::default(),
+    });
+    let WorkspaceTab::MongoDashboard(tab) = &app.tabs[app.active_tab] else {
+        unreachable!()
+    };
+    assert!(!tab.loading && tab.snapshot.is_some());
 }
