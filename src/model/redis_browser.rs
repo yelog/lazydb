@@ -238,17 +238,12 @@ impl RedisBrowserTab {
 
     pub fn rebuild_tree(&mut self) {
         self.tree.rebuild(&self.keyspace.keys);
+        self.refresh_find_rows();
     }
 
     pub fn insert_tree_keys(&mut self) {
         self.tree.insert_keys(&self.keyspace.keys);
-        if self
-            .find
-            .as_ref()
-            .is_some_and(|find| find.phase == RedisFindPhase::Confirmed)
-        {
-            self.refresh_find_rows();
-        }
+        self.refresh_find_rows();
     }
 
     pub fn visible_rows(&self) -> Vec<VisibleKeyTreeRow> {
@@ -265,12 +260,42 @@ impl RedisBrowserTab {
         self.visible_rows().into_iter().map(|row| row.id).collect()
     }
 
+    pub(crate) fn confirmed_find(&self) -> Option<&RedisKeyFindState> {
+        self.find
+            .as_ref()
+            .filter(|find| find.phase == RedisFindPhase::Confirmed)
+    }
+
+    pub(crate) fn ensure_selection_visible(&mut self) {
+        let Some(find) = self.confirmed_find() else {
+            self.tree
+                .ensure_selected_visible(&mut self.scroll, self.viewport_rows);
+            return;
+        };
+        let index = find
+            .filtered_rows
+            .iter()
+            .position(|row| Some(&row.id) == self.tree.selected.as_ref());
+        self.scroll = self
+            .scroll
+            .min(find.filtered_rows.len().saturating_sub(self.viewport_rows));
+        if let Some(index) = index {
+            if index < self.scroll {
+                self.scroll = index;
+            } else if self.viewport_rows > 0
+                && index >= self.scroll.saturating_add(self.viewport_rows)
+            {
+                self.scroll = index + 1 - self.viewport_rows;
+            }
+        }
+    }
+
     /// Select the first top-level node after the initial tree population.
     ///
     /// Incremental scan batches must not move an existing selection, so this
     /// is intentionally a no-op once a valid selection exists.
     pub fn select_first_root_if_empty(&mut self) -> Option<super::redis_key_tree::KeyTreeNodeId> {
-        if self.tree.selected.is_some() {
+        if self.tree.selected.is_some() || self.confirmed_find().is_some() {
             return None;
         }
         let first = self.tree.nodes.first()?.id.clone();
@@ -468,10 +493,17 @@ impl RedisBrowserTab {
                     .insert(KeyTreeNodeId::Prefix(prefix.clone()));
             }
         }
-        if find.filtered_rows.is_empty() {
-            find.expanded = projection.expanded.clone();
-        }
         let rows = projection.visible_rows();
+        // Keep manually closed folders, while revealing matches in prefixes
+        // discovered by a later scan batch.
+        if !find.filtered_rows.is_empty() {
+            for previous in &find.rows {
+                if previous.expandable && !find.expanded.contains(&previous.id) {
+                    projection.expanded.remove(&previous.id);
+                }
+            }
+        }
+        find.expanded = projection.expanded;
         find.rows = rows;
         self.update_find();
     }
@@ -480,23 +512,21 @@ impl RedisBrowserTab {
         let Some(find) = self.find.as_mut() else {
             return;
         };
-        let included: std::collections::HashSet<KeyTreeNodeId> =
+        let mut included: std::collections::HashSet<&KeyTreeNodeId> =
             if find.query.value().trim().is_empty() {
-                find.rows.iter().map(|row| row.id.clone()).collect()
+                find.rows.iter().map(|row| &row.id).collect()
             } else {
-                find.matches
-                    .iter()
-                    .filter_map(|id| find.rows.iter().find(|row| &row.id == id))
-                    .flat_map(|row| {
-                        std::iter::successors(Some(row), |current| {
-                            current.parent.as_ref().and_then(|parent| {
-                                find.rows.iter().find(|candidate| &candidate.id == parent)
-                            })
-                        })
-                        .map(|row| row.id.clone())
-                    })
-                    .collect()
+                find.matches.iter().collect()
             };
+        // Children follow their parents. One reverse pass includes each
+        // ancestor without rescanning all keys for every local match.
+        for row in find.rows.iter().rev() {
+            if let Some(parent) = &row.parent
+                && included.contains(&row.id)
+            {
+                included.insert(parent);
+            }
+        }
         let mut visible = std::collections::HashSet::new();
         find.filtered_rows = find
             .rows
@@ -518,7 +548,7 @@ impl RedisBrowserTab {
     }
 
     pub fn update_find(&mut self) {
-        let first_match = {
+        let preserve_selection = {
             let Some(find) = self.find.as_mut() else {
                 return;
             };
@@ -546,15 +576,27 @@ impl RedisBrowserTab {
                     .map(|row| row.id.clone())
                     .collect()
             };
-            find.matches.first().cloned()
+            !find.filtered_rows.is_empty()
         };
         self.rebuild_filtered_rows();
         if let Some(find) = self.find.as_mut() {
-            find.current = 0;
+            // A local miss must never leave a hidden key selected for open,
+            // copy or delete. A closed folder can be the only visible result.
+            let selected = find
+                .filtered_rows
+                .iter()
+                .find(|row| preserve_selection && self.tree.selected.as_ref() == Some(&row.id))
+                .or_else(|| find.filtered_rows.iter().find(|row| row.is_key))
+                .or_else(|| find.filtered_rows.first())
+                .map(|row| row.id.clone());
+            find.current = find
+                .matches
+                .iter()
+                .position(|id| Some(id) == selected.as_ref())
+                .unwrap_or(0);
+            self.tree.select(selected);
         }
-        if let Some(id) = first_match {
-            self.tree.select(Some(id));
-        }
+        self.ensure_selection_visible();
     }
 
     pub fn move_find(&mut self, delta: isize) {
@@ -568,14 +610,24 @@ impl RedisBrowserTab {
         if find.matches.is_empty() {
             return;
         }
-        find.current =
-            (find.current as isize + delta).rem_euclid(find.matches.len() as isize) as usize;
-        self.tree.select(find.matches.get(find.current).cloned());
-        if let Some(selected) = self.tree.selected.as_ref()
-            && let Some(index) = self.visible_ids().iter().position(|id| id == selected)
-        {
-            self.scroll = index.saturating_sub(self.viewport_rows.saturating_sub(1));
+        // Arrow keys, scrolling and mouse selection also move the cursor.
+        let current = find
+            .matches
+            .iter()
+            .position(|id| self.tree.selected.as_ref() == Some(id))
+            .map_or(if delta < 0 { 0 } else { -1 }, |index| index as isize);
+        find.current = (current + delta).rem_euclid(find.matches.len() as isize) as usize;
+        let selected = find.matches[find.current].clone();
+        if !find.filtered_rows.iter().any(|row| row.id == selected) {
+            let mut parent = self.tree.parent_of(&selected);
+            while let Some(id) = parent {
+                parent = self.tree.parent_of(&id);
+                find.expanded.insert(id);
+            }
+            self.rebuild_filtered_rows();
         }
+        self.tree.select(Some(selected));
+        self.ensure_selection_visible();
     }
 
     pub fn confirm_find(&mut self) {
@@ -587,17 +639,28 @@ impl RedisBrowserTab {
         }
         find.phase = RedisFindPhase::Confirmed;
         self.refresh_find_rows();
-        self.update_find();
     }
 
     pub fn close_find(&mut self, cancel: bool) {
-        if let Some(find) = self.find.take()
-            && cancel
-            && find.phase == RedisFindPhase::Editing
-        {
+        let Some(find) = self.find.take() else {
+            return;
+        };
+        if cancel && (find.phase == RedisFindPhase::Editing || self.tree.selected.is_none()) {
             self.tree.select(find.original_selected);
             self.scroll = find.original_scroll;
+            if find.phase == RedisFindPhase::Editing {
+                return;
+            }
         }
+        if let Some(selected) = &self.tree.selected {
+            let mut parent = self.tree.parent_of(selected);
+            while let Some(id) = parent {
+                parent = self.tree.parent_of(&id);
+                self.tree.expanded.insert(id);
+            }
+        }
+        self.select_first_root_if_empty();
+        self.ensure_selection_visible();
     }
 }
 

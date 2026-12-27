@@ -17615,9 +17615,7 @@ impl App {
                             find.phase == crate::model::redis_browser::RedisFindPhase::Confirmed
                         });
                         tab.rebuild_tree();
-                        if keep_find {
-                            tab.refresh_find_rows();
-                        } else {
+                        if !keep_find {
                             tab.find = None;
                             tab.select(fallback);
                         }
@@ -18822,8 +18820,9 @@ impl App {
                 target,
                 keys,
             } => {
-                if let Some(crate::model::workspace::Overlay::RedisDeletePreparing { .. }) =
-                    self.overlay
+                if matches!(&self.overlay, Some(Overlay::RedisDeletePreparing {
+                    tab_id: pending_tab, target: pending_target
+                }) if *pending_tab == tab_id && pending_target == &target)
                 {
                     let count = keys.len();
                     self.overlay = Some(crate::model::workspace::Overlay::RedisDeleteConfirm {
@@ -18837,16 +18836,30 @@ impl App {
                 }
                 Vec::new()
             }
+            Action::RedisDeletePreparationFailed {
+                tab_id,
+                target,
+                message,
+            } => {
+                if matches!(&self.overlay, Some(Overlay::RedisDeletePreparing {
+                    tab_id: pending_tab, target: pending_target
+                }) if *pending_tab == tab_id && pending_target == &target)
+                {
+                    self.overlay = None;
+                    self.notify_error("Redis delete", message);
+                }
+                Vec::new()
+            }
             Action::RedisDeleteBatchCompleted {
                 tab_id,
-                target: _,
+                target,
                 keys,
                 deleted,
                 missing,
                 failed,
             } => {
                 if let Some(message) = failed {
-                    self.notify_error("Redis delete", message);
+                    self.notify_error("Redis delete", format!("Deleted {deleted} keys ({missing} already missing). Verify remaining keys before retrying. {message}"));
                 } else {
                     self.notify_success(
                         "Redis delete",
@@ -18855,12 +18868,14 @@ impl App {
                 }
                 if let Some(WorkspaceTab::RedisBrowser(tab)) =
                     self.tabs.iter_mut().find(|tab| tab.id() == tab_id)
+                    && tab.target == target
                 {
-                    for key in keys {
+                    // The runtime stops at the first failure. Keep the
+                    // unconfirmed key and all untouched keys visible.
+                    for key in keys.into_iter().take(deleted.saturating_add(missing)) {
                         let _ = tab.keyspace.remove_key(&key);
                     }
                     tab.rebuild_tree();
-                    tab.insert_tree_keys();
                 }
                 Vec::new()
             }
@@ -18886,19 +18901,15 @@ impl App {
                     self.tabs.iter_mut().find(|tab| tab.id() == tab_id)
                 {
                     tab.viewport_rows = rows;
-                    tab.tree.ensure_selected_visible(&mut tab.scroll, rows);
+                    tab.ensure_selection_visible();
                 }
                 Vec::new()
             }
             Action::RedisKeysScroll(delta) => {
                 if let Some(WorkspaceTab::RedisBrowser(tab)) = self.tabs.get_mut(self.active_tab) {
-                    let max = tab
-                        .tree
-                        .visible_ids()
-                        .len()
-                        .saturating_sub(tab.viewport_rows);
-                    tab.scroll = (tab.scroll as isize + delta).clamp(0, max as isize) as usize;
                     let ids = tab.visible_ids();
+                    let max = ids.len().saturating_sub(tab.viewport_rows);
+                    tab.scroll = (tab.scroll as isize + delta).clamp(0, max as isize) as usize;
                     if let Some(selected) = tab.tree.selected.as_ref()
                         && let Some(index) = ids.iter().position(|id| id == selected)
                     {
@@ -18953,6 +18964,16 @@ impl App {
                 }
                 Vec::new()
             }
+            Action::RedisFindPaste(value) => {
+                if let Some(WorkspaceTab::RedisBrowser(tab)) = self.tabs.get_mut(self.active_tab)
+                    && let Some(find) = tab.find.as_mut().filter(|find| {
+                        find.phase == crate::model::redis_browser::RedisFindPhase::Editing
+                    })
+                {
+                    find.query.paste(value.replace(['\n', '\r', '\t'], " "));
+                }
+                Vec::new()
+            }
             Action::RedisFindInsert(character) => {
                 if let Some(WorkspaceTab::RedisBrowser(tab)) = self.tabs.get_mut(self.active_tab)
                     && let Some(find) = tab.find.as_mut().filter(|find| {
@@ -18994,15 +19015,6 @@ impl App {
                         return Vec::new();
                     }
                     tab.confirm_find();
-                    tab.tree
-                        .ensure_selected_visible(&mut tab.scroll, tab.viewport_rows);
-                    if let Some(key) = tab.tree.selected_key().map(<[u8]>::to_vec) {
-                        let tab_id = tab.id;
-                        self.select_redis_key(
-                            tab_id,
-                            Some(crate::model::redis_key_tree::KeyTreeNodeId::Key(key)),
-                        );
-                    }
                 }
                 Vec::new()
             }
@@ -23207,6 +23219,10 @@ impl App {
         let Some(selected) = tab.tree.selected.clone() else {
             return Vec::new();
         };
+        if self.redis_profile_is_read_only(tab.target.profile_id) {
+            self.notify_warning("Redis delete", "This connection is read-only");
+            return Vec::new();
+        }
         let target = match selected {
             crate::model::redis_key_tree::KeyTreeNodeId::Key(key) => {
                 crate::model::workspace::RedisDeleteTarget::Key(
@@ -23223,28 +23239,26 @@ impl App {
                 }
             }
         };
-        if matches!(
-            target,
-            crate::model::workspace::RedisDeleteTarget::Prefix { .. }
-        ) {
+        if let crate::model::workspace::RedisDeleteTarget::Prefix {
+            target: database,
+            prefix,
+        } = &target
+        {
             let tab_id = tab.id;
+            let Some(connection) = self.redis_connection_for_target(database) else {
+                self.notify_error("Redis delete", "Redis connection is not active");
+                return Vec::new();
+            };
             self.overlay = Some(crate::model::workspace::Overlay::RedisDeletePreparing {
                 tab_id,
                 target: target.clone(),
             });
-            if let crate::model::workspace::RedisDeleteTarget::Prefix { target, prefix } = target {
-                let Some(connection) = self.redis_connection_for_target(&target) else {
-                    self.notify_error("Redis delete", "Redis connection is not active");
-                    return Vec::new();
-                };
-                return vec![Command::DeleteRedisPrefix {
-                    tab_id,
-                    connection,
-                    target,
-                    prefix,
-                }];
-            }
-            return Vec::new();
+            return vec![Command::DeleteRedisPrefix {
+                tab_id,
+                connection,
+                target: database.clone(),
+                prefix: prefix.clone(),
+            }];
         }
         self.overlay = Some(crate::model::workspace::Overlay::RedisDeleteConfirm {
             tab_id: tab.id,
@@ -23271,6 +23285,10 @@ impl App {
             crate::model::workspace::RedisDeleteTarget::Key(key) => &key.target,
             crate::model::workspace::RedisDeleteTarget::Prefix { target, .. } => target,
         };
+        if self.redis_profile_is_read_only(redis_target.profile_id) {
+            self.notify_warning("Redis delete", "This connection is read-only");
+            return Vec::new();
+        }
         let Some(connection) = self.redis_connection_for_target(redis_target) else {
             self.notify_error("Redis delete", "Redis connection is not active");
             return Vec::new();
@@ -23442,8 +23460,7 @@ impl App {
             .unwrap_or_else(|| if delta < 0 { ids.len() as isize - 1 } else { 0 });
         let node = ids[current.clamp(0, ids.len() as isize - 1) as usize].clone();
         tab.tree.select(Some(node.clone()));
-        tab.tree
-            .ensure_selected_visible(&mut tab.scroll, tab.viewport_rows);
+        tab.ensure_selection_visible();
         let tab_id = tab.id;
         self.select_redis_key(tab_id, Some(node));
         Vec::new()
@@ -23883,6 +23900,20 @@ impl App {
             crate::model::redis_key_tree::KeyTreeNodeId::Prefix(_)
         ) && tab.tree.contains(&selected)
         {
+            if let Some(find) = tab.confirmed_find() {
+                if !find.expanded.contains(&selected) {
+                    tab.toggle_prefix(&selected);
+                } else if let Some(child) = find
+                    .filtered_rows
+                    .iter()
+                    .find(|row| row.parent.as_ref() == Some(&selected))
+                    .map(|row| row.id.clone())
+                {
+                    tab.select(Some(child));
+                }
+                tab.ensure_selection_visible();
+                return Vec::new();
+            }
             if tab.tree.expanded.insert(selected.clone()) {
                 return Vec::new();
             }
@@ -23912,6 +23943,15 @@ impl App {
             return Vec::new();
         }
         if let Some(selected) = tab.tree.selected.clone() {
+            if let Some(find) = tab.confirmed_find() {
+                if find.expanded.contains(&selected) {
+                    tab.toggle_prefix(&selected);
+                } else if let Some(parent) = tab.tree.parent_of(&selected) {
+                    tab.select(Some(parent));
+                }
+                tab.ensure_selection_visible();
+                return Vec::new();
+            }
             if tab.tree.expanded.remove(&selected) {
                 tab.tree
                     .ensure_selected_visible(&mut tab.scroll, tab.viewport_rows);

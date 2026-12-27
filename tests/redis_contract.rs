@@ -70,12 +70,59 @@ async fn redis_adapter_connects_to_the_configured_database_and_probes_it() {
 async fn redis_adapter_scan_returns_native_cursor_and_keys() {
     let url = std::env::var("LAZYDB_TEST_REDIS_URL").expect("LAZYDB_TEST_REDIS_URL");
     let imported = lazydb::profile::import_connection_url(&url, Some("redis-test")).unwrap();
-    let adapter = lazydb::db::redis::RedisAdapter::connect(&imported.profile, None)
+    let adapter = lazydb::db::redis::RedisAdapter::connect(
+        &imported.profile,
+        imported.transient_password.as_ref(),
+    )
+    .await
+    .unwrap();
+    let mut connection = redis::Client::open(url)
+        .unwrap()
+        .get_multiplexed_async_connection()
         .await
         .unwrap();
-    let (cursor, keys) = adapter.scan_keys(0, b"lazydb-task4-*", 20).await.unwrap();
-    let _cursor = cursor;
-    assert!(keys.iter().all(|key| key.starts_with(b"lazydb-task4-")));
+    let prefix = format!("lazydb-scan-{}:", Uuid::new_v4());
+    let pattern = format!("{prefix}match:*");
+    let mut expected = std::collections::HashSet::new();
+    let mut setup = redis::pipe();
+    for i in 0..32 {
+        let key = format!("{prefix}match:{i}").into_bytes();
+        setup
+            .cmd("SET")
+            .arg(&key)
+            .arg("value")
+            .arg("EX")
+            .arg(120)
+            .ignore();
+        expected.insert(key);
+    }
+    setup
+        .cmd("SET")
+        .arg(format!("{prefix}other"))
+        .arg("value")
+        .arg("EX")
+        .arg(120)
+        .ignore();
+    setup.query_async::<()>(&mut connection).await.unwrap();
+
+    let mut found = std::collections::HashSet::new();
+    let mut cursor = 0;
+    let mut scans = 0;
+    loop {
+        let (next, keys) = adapter
+            .scan_keys(cursor, pattern.as_bytes(), 2)
+            .await
+            .unwrap();
+        scans += 1;
+        found.extend(keys);
+        cursor = next;
+        // MATCH can return an empty batch before the scan is complete.
+        if cursor == 0 {
+            break;
+        }
+    }
+    assert!(scans > 1);
+    assert_eq!(found, expected);
     adapter.close().await;
 }
 

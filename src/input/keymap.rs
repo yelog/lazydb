@@ -2611,7 +2611,9 @@ impl Keymap {
                         KeyCode::Enter => return Some(Action::RedisFindConfirm),
                         KeyCode::Backspace => return Some(Action::RedisFindBackspace),
                         KeyCode::Delete => return Some(Action::RedisFindDelete),
-                        KeyCode::Char(character) if event.modifiers.is_empty() => {
+                        KeyCode::Char(character)
+                            if (event.modifiers & !KeyModifiers::SHIFT).is_empty() =>
+                        {
                             return Some(Action::RedisFindInsert(character));
                         }
                         _ => return None,
@@ -3397,7 +3399,9 @@ impl Keymap {
                         KeyCode::Enter => return Some(Action::RedisFindConfirm),
                         KeyCode::Backspace => return Some(Action::RedisFindBackspace),
                         KeyCode::Delete => return Some(Action::RedisFindDelete),
-                        KeyCode::Char(character) if event.modifiers.is_empty() => {
+                        KeyCode::Char(character)
+                            if (event.modifiers & !KeyModifiers::SHIFT).is_empty() =>
+                        {
                             return Some(Action::RedisFindInsert(character));
                         }
                         _ => return None,
@@ -5050,6 +5054,16 @@ pub fn map_paste(value: String, app: &App) -> Vec<Action> {
             return vec![Action::MongoDocumentEditPaste(value)];
         }
         return vec![Action::MongoImportDraft(value)];
+    }
+    if let Some(crate::model::tab::WorkspaceTab::RedisBrowser(tab)) = app.tabs.get(app.active_tab)
+        && app.focus == Focus::Results
+        && tab.focus == crate::model::redis_browser::RedisBrowserFocus::Keys
+        && tab
+            .find
+            .as_ref()
+            .is_some_and(|find| find.phase == crate::model::redis_browser::RedisFindPhase::Editing)
+    {
+        return vec![Action::RedisFindPaste(value)];
     }
     if matches!(
         app.tabs.get(app.active_tab),

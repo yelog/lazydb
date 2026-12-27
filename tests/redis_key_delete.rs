@@ -121,6 +121,43 @@ fn deleting_selected_key_creates_targeted_del_command() {
 }
 
 #[test]
+fn prefix_preparation_only_finishes_the_matching_dialog() {
+    use lazydb::model::workspace::{Overlay, RedisDeleteTarget};
+    let tab_id = Uuid::new_v4();
+    let prefix = |name: &str| RedisDeleteTarget::Prefix {
+        target: RedisTarget {
+            profile_id: Uuid::nil(),
+            database: 2,
+        },
+        prefix: name.as_bytes().to_vec(),
+    };
+    let mut app = App::new(Vec::new());
+    let preparing = Overlay::RedisDeletePreparing {
+        tab_id,
+        target: prefix("new:"),
+    };
+    app.overlay = Some(preparing.clone());
+    app.update(Action::RedisDeletePrepared {
+        tab_id,
+        target: prefix("old:"),
+        keys: vec![b"old:key".to_vec()],
+    });
+    assert_eq!(app.overlay, Some(preparing.clone()));
+    app.update(Action::RedisDeletePreparationFailed {
+        tab_id: Uuid::new_v4(),
+        target: prefix("new:"),
+        message: "stale".into(),
+    });
+    assert_eq!(app.overlay, Some(preparing));
+    app.update(Action::RedisDeletePreparationFailed {
+        tab_id,
+        target: prefix("new:"),
+        message: "interrupted".into(),
+    });
+    assert!(app.overlay.is_none());
+}
+
+#[test]
 fn confirming_prepared_prefix_deletes_the_frozen_key_list() {
     let profile_id = Uuid::from_u128(20);
     let mut app = App::new(Vec::new());

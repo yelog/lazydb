@@ -9,7 +9,7 @@ use ratatui::{
 
 use crate::db::{query::ResultSet, redis::read::RedisPageValue};
 use crate::model::editor::EditorMode;
-use crate::model::redis_browser::RedisValuePageState;
+use crate::model::redis_browser::{RedisFindPhase, RedisValuePageState};
 use crate::{
     app::App,
     db::catalog::ObjectGroup,
@@ -46,7 +46,11 @@ pub fn render(
     });
     frame.render_widget(
         keys_block
-            .title(keys_title(tab))
+            .title(keys_title(tab, keys_area.width))
+            .title_bottom(Line::styled(
+                scan_label(&tab.keyspace.pattern, keys_area.width),
+                Style::new().fg(theme.muted),
+            ))
             .border_style(Style::new().fg(if keys_focused {
                 theme.accent
             } else {
@@ -55,40 +59,38 @@ pub fn render(
         layout.keys,
     );
     let rows = tab.visible_rows();
-    let (rows, selected_id, query, phase, matches) = if let Some(find) = tab.find.as_ref() {
-        (
-            rows,
-            tab.tree.selected.clone(),
-            Some(find.query.value().to_owned()),
-            Some(find.phase),
-            Some(find.matches.len()),
-        )
-    } else {
-        (rows, tab.tree.selected.clone(), None, None, None)
-    };
-    let status = if query.is_some()
-        && phase == Some(crate::model::redis_browser::RedisFindPhase::Confirmed)
-        && matches == Some(0)
-    {
-        Some("No matching loaded keys".into())
-    } else if rows.is_empty() {
-        Some(keyspace_empty_text(&tab.keyspace.status))
-    } else {
-        match &tab.keyspace.status {
-            crate::model::keyspace::KeyspaceStatus::Partial => {
-                Some("Continue scanning: press r".into())
-            }
-            crate::model::keyspace::KeyspaceStatus::Failed(message) => {
-                Some(format!("{message} - r=Retry"))
-            }
-            crate::model::keyspace::KeyspaceStatus::Paused { .. } => {
-                Some("Scan paused at client cache limit".into())
-            }
-            crate::model::keyspace::KeyspaceStatus::Stale => {
-                Some("Showing stale keys; press r to refresh".into())
-            }
-            _ => None,
+    let editing = tab
+        .find
+        .as_ref()
+        .is_some_and(|find| find.phase == RedisFindPhase::Editing);
+    let can_scan = keys_focused && !editing;
+    use crate::model::keyspace::KeyspaceStatus;
+    let status = match &tab.keyspace.status {
+        KeyspaceStatus::Partial => Some("Partial scan".into()),
+        KeyspaceStatus::Paused { .. } => Some("Cache full".into()),
+        KeyspaceStatus::Stale => Some("Stale keys".into()),
+        KeyspaceStatus::Failed(message) => {
+            let message = crate::security::sanitize_terminal_text(message);
+            Some(if can_scan {
+                format!("r Retry · {message}")
+            } else {
+                format!("{message} · Retry scan")
+            })
         }
+        KeyspaceStatus::Loading => Some("Loading keys…".into()),
+        _ if tab
+            .find
+            .as_ref()
+            .is_some_and(|find| !editing && find.matches.is_empty()) =>
+        {
+            Some("No local match".into())
+        }
+        KeyspaceStatus::NotLoaded | KeyspaceStatus::Idle if rows.is_empty() => {
+            Some("Not loaded".into())
+        }
+        KeyspaceStatus::CompleteEmpty => Some("No matching keys".into()),
+        KeyspaceStatus::Complete if rows.is_empty() => Some("No keys".into()),
+        _ => None,
     };
     let status_rows = if matches!(
         tab.keyspace.status,
@@ -98,7 +100,7 @@ pub fn render(
     } else {
         u16::from(status.is_some())
     };
-    let search_rows = u16::from(query.is_some());
+    let search_rows = u16::from(tab.find.is_some());
     let row_area = Rect::new(
         keys_area.x,
         keys_area.y.saturating_add(search_rows),
@@ -123,7 +125,7 @@ pub fn render(
         .map(|(index, row)| {
             render_row(
                 row,
-                selected_id.as_ref() == Some(&row.id),
+                tab.tree.selected.as_ref() == Some(&row.id),
                 ui,
                 tab.id,
                 row_area,
@@ -150,35 +152,23 @@ pub fn render(
     } else {
         frame.render_widget(Paragraph::new(keys), row_area);
     }
-    if let Some(query) = query {
+    if let Some(find) = &tab.find {
         let search_area = Rect::new(keys_area.x, keys_area.y, keys_area.width, 1);
         ui.hit_regions.push(crate::ui::HitRegion {
             area: search_area,
             target: crate::ui::HitTarget::RedisFindInput(tab.id),
         });
-        let prefix = if phase == Some(crate::model::redis_browser::RedisFindPhase::Editing) {
-            "/ "
+        let style = Style::new().fg(theme.action).bg(theme.surface);
+        if editing && keys_focused {
+            super::render_text_input(frame, search_area, "/ Local ", &find.query, style, ui);
         } else {
-            "? "
-        };
-        let input = format!("{prefix}{query}");
-        frame.render_widget(
-            Paragraph::new(input).style(Style::new().fg(theme.action).bg(theme.surface)),
-            search_area,
-        );
-        if phase == Some(crate::model::redis_browser::RedisFindPhase::Editing) {
-            let prefix_width = prefix.cell_width();
-            let query_width = query.cell_width();
-            let cursor_x = search_area.x.saturating_add(
-                prefix_width + query_width.min(search_area.width.saturating_sub(prefix_width)),
-            );
-            ui.cursor = Some(crate::ui::CursorSpec {
-                position: ratatui::layout::Position::new(
-                    cursor_x.min(search_area.right().saturating_sub(1)),
-                    search_area.y,
-                ),
-                style: crate::ui::CursorStyle::Bar,
-            });
+            let query = crate::security::sanitize_terminal_text(find.query.value());
+            let label = if editing {
+                format!("/ Local {query}")
+            } else {
+                format!("Local {} · {query}", find.matches.len())
+            };
+            frame.render_widget(Paragraph::new(label).style(style), search_area);
         }
     }
     if let Some(geometry) = crate::ui::scrollbar::geometry(
@@ -627,13 +617,37 @@ fn preview_format_label(format: crate::value_preview::PreviewFormat, automatic: 
     }
 }
 
-fn keys_title(tab: &crate::model::redis_browser::RedisBrowserTab) -> String {
-    format!(
+fn scan_label(pattern: &[u8], width: u16) -> String {
+    let pattern = display_bytes(pattern);
+    let full = format!("Server MATCH {pattern}");
+    if full.cell_width() <= width {
+        full
+    } else {
+        super::truncate_to_cell_width(&format!("MATCH {pattern}"), width)
+    }
+}
+
+fn keys_title(tab: &crate::model::redis_browser::RedisBrowserTab, width: u16) -> String {
+    let full = format!(
         "Keys · DB {} · {} loaded · {}",
         tab.target.database,
         tab.keyspace.keys.len(),
         keyspace_status_label(&tab.keyspace.status)
-    )
+    );
+    if full.cell_width() <= width {
+        full
+    } else {
+        let compact = format!(
+            "Keys DB{} {} loaded",
+            tab.target.database,
+            tab.keyspace.keys.len()
+        );
+        if compact.cell_width() <= width {
+            compact
+        } else {
+            format!("Keys {} loaded", tab.keyspace.keys.len())
+        }
+    }
 }
 
 fn keyspace_status_label(status: &crate::model::keyspace::KeyspaceStatus) -> &'static str {
@@ -647,22 +661,6 @@ fn keyspace_status_label(status: &crate::model::keyspace::KeyspaceStatus) -> &'s
         KeyspaceStatus::Paused { .. } => "paused",
         KeyspaceStatus::Stale => "stale",
         KeyspaceStatus::Failed(_) => "failed",
-    }
-}
-
-fn keyspace_empty_text(status: &crate::model::keyspace::KeyspaceStatus) -> String {
-    use crate::model::keyspace::KeyspaceStatus;
-    match status {
-        KeyspaceStatus::NotLoaded | KeyspaceStatus::Idle => "Not loaded — Enter to load".into(),
-        KeyspaceStatus::Loading => "Loading keys…".into(),
-        KeyspaceStatus::Partial => "No keys in batch — press r to continue".into(),
-        KeyspaceStatus::CompleteEmpty => "No matching keys".into(),
-        KeyspaceStatus::Complete => "No keys".into(),
-        KeyspaceStatus::Failed(message) => format!("{message} - r=Retry"),
-        KeyspaceStatus::Paused { loaded } => {
-            format!("Client cache limit reached ({loaded} loaded)")
-        }
-        KeyspaceStatus::Stale => "Showing stale keys; refresh to reload".into(),
     }
 }
 

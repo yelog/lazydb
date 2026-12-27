@@ -18,8 +18,16 @@ temporary, and is removed when its owner closes.
 
 ## Search and paging
 
-Local find searches keys already received by the current browser. Redis MATCH
-patterns control a new server-side scan and start a new scan generation.
+The Keys pane shows the server's `SCAN MATCH` pattern. Press `/` to search
+only the keys already loaded in this browser. Type or paste the search text
+and press `Enter`. Use `n` and `N` to move through matches from the current
+selection. Press `Esc` to clear the local filter. A local miss during a partial
+scan leaves the server pattern and cursor intact. Follow the `r` hint to
+continue or refresh a scan when available.
+
+Deleting a folder applies to the entire server prefix, including keys hidden
+by local search. Check the key count before confirming. If deletion stops
+partway through, refresh to verify the remaining keys before retrying.
 
 Value previews are typed and bounded. Strings use byte ranges; Hashes and Sets
 use cursors; Lists and Sorted Sets use ranges. A page can be partial and can

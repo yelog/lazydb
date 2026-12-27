@@ -6,7 +6,8 @@ use lazydb::{
     app::App,
     cli::MotionMode,
     config::AppConfig,
-    db::redis::types::{RedisKeyId, RedisTarget},
+    db::redis::types::{KeyScanBatch, RedisKeyId, RedisTarget, ScanPosition},
+    identity::ConnectionIdentity,
     input::{keymap::Keymap, mouse::map_mouse},
     model::{
         keyspace::KeyspaceStatus,
@@ -55,6 +56,261 @@ fn redis_tab(app: &App) -> &RedisBrowserTab {
         panic!("Redis tab must remain at index 1");
     };
     tab
+}
+
+fn redis_screen(app: &App, width: u16) -> String {
+    let mut terminal = Terminal::new(TestBackend::new(width, 24)).unwrap();
+    terminal.draw(|frame| ui::render(frame, app)).unwrap();
+    let buffer = terminal.backend().buffer();
+    (0..24)
+        .map(|y| {
+            (0..width)
+                .map(|x| buffer[(x, y)].symbol())
+                .collect::<String>()
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+#[test]
+fn local_find_keeps_the_server_match_pattern_and_never_scans() {
+    let mut app = redis_app();
+    let WorkspaceTab::RedisBrowser(tab) = &mut app.tabs[1] else {
+        unreachable!()
+    };
+    tab.keyspace.pattern = b"group:*".to_vec();
+    let before = redis_screen(&app, 80);
+    assert!(
+        before.contains("Server MATCH group:*") && before.contains("/ Find loaded"),
+        "{before}"
+    );
+
+    assert!(app.update(Action::RedisFindOpen).is_empty());
+    for ch in "first".chars() {
+        assert!(app.update(Action::RedisFindInsert(ch)).is_empty());
+    }
+    let editing = redis_screen(&app, 56);
+    assert!(
+        editing.contains("/ Local first") && editing.contains("Enter Find loaded"),
+        "{editing}"
+    );
+    assert!(!editing.contains("Rescan server"));
+    assert!(app.update(Action::RedisFindConfirm).is_empty());
+    for width in [56, 80, 120] {
+        let result = redis_screen(&app, width);
+        for label in ["Local 1 · first", "MATCH group:*", "Esc Clear local"] {
+            assert!(result.contains(label), "{result}");
+        }
+    }
+    assert!(app.update(Action::RedisFindCancel).is_empty());
+    assert_eq!(redis_tab(&app).keyspace.pattern, b"group:*");
+    assert!(redis_tab(&app).find.is_none());
+}
+
+#[test]
+fn local_find_paste_and_next_match_follow_the_actual_cursor() {
+    let mut app = redis_app();
+    app.update(Action::RedisFindOpen);
+    let event = KeyEvent::new(KeyCode::Char('G'), KeyModifiers::SHIFT);
+    let insert = Keymap::default().map(event, &app).unwrap();
+    assert_eq!(insert, Action::RedisFindInsert('G'));
+    app.update(insert);
+    let paste = lazydb::input::keymap::map_paste("roup:".into(), &app);
+    assert_eq!(paste.len(), 1);
+    for action in paste {
+        assert!(app.update(action).is_empty());
+    }
+    assert_eq!(
+        redis_tab(&app).find.as_ref().unwrap().query.value(),
+        "Group:"
+    );
+    app.update(Action::RedisFindConfirm);
+    assert_eq!(
+        redis_tab(&app).tree.selected_key(),
+        Some(b"group:first".as_slice())
+    );
+    app.update(Action::RedisMoveSelection(1));
+    assert_eq!(
+        redis_tab(&app).tree.selected_key(),
+        Some(b"group:second".as_slice())
+    );
+    app.update(Action::RedisFindNext);
+    assert_eq!(
+        redis_tab(&app).tree.selected_key(),
+        Some(b"group:first".as_slice())
+    );
+    assert!(lazydb::input::keymap::map_paste("other".into(), &app).is_empty());
+}
+
+#[test]
+fn failed_group_delete_keeps_unconfirmed_keys_in_local_search() {
+    let mut app = redis_app();
+    app.update(Action::RedisFindOpen);
+    app.update(Action::RedisFindPaste("group".into()));
+    app.update(Action::RedisFindConfirm);
+    let tab = redis_tab(&app);
+    app.update(Action::RedisDeleteBatchCompleted {
+        tab_id: tab.id,
+        target: tab.target.clone(),
+        keys: vec![b"group:first".to_vec(), b"group:second".to_vec()],
+        deleted: 1,
+        missing: 0,
+        failed: Some("interrupted".into()),
+    });
+    let tab = redis_tab(&app);
+    assert_eq!(tab.find.as_ref().unwrap().matches.len(), 1);
+    assert_eq!(tab.tree.selected_key(), Some(b"group:second".as_slice()));
+}
+
+#[test]
+fn offline_and_read_only_deletes_do_not_enter_confirmation() {
+    let mut app = redis_app();
+    let tab = redis_tab(&app);
+    let tab_id = tab.id;
+    let mut profile = lazydb::profile::import_connection_url("redis://localhost/0", Some("cache"))
+        .unwrap()
+        .profile;
+    profile.id = tab.target.profile_id;
+    profile.read_only = true;
+    app.select_redis_key(tab_id, Some(KeyTreeNodeId::Prefix(b"group:".to_vec())));
+    assert!(app.update(Action::RedisDeleteKey).is_empty());
+    assert!(app.overlay.is_none());
+    app.select_redis_key(tab_id, Some(KeyTreeNodeId::Key(b"plain".to_vec())));
+    app.profiles.push(profile);
+    assert!(app.update(Action::RedisDeleteKey).is_empty());
+    assert!(app.overlay.is_none());
+}
+
+#[test]
+fn local_miss_keeps_partial_scan_visible_and_hides_scan_while_loading() {
+    let mut app = redis_app();
+    let WorkspaceTab::RedisBrowser(tab) = &mut app.tabs[1] else {
+        unreachable!()
+    };
+    tab.keyspace.status = KeyspaceStatus::Partial;
+    let original = KeyTreeNodeId::Key(b"plain".to_vec());
+    tab.select(Some(original.clone()));
+    app.update(Action::RedisFindOpen);
+    app.update(Action::RedisFindInsert('z'));
+    app.update(Action::RedisFindConfirm);
+    let partial = redis_screen(&app, 56);
+    for label in ["Local 0 · z", "Server MATCH *", "r Scan more"] {
+        assert!(partial.contains(label), "{partial}");
+    }
+    assert!(!partial.contains("No matching keys"));
+    assert!(redis_tab(&app).tree.selected.is_none());
+    assert!(app.update(Action::RedisDeleteKey).is_empty());
+    assert!(app.overlay.is_none());
+    assert!(app.update(Action::RedisPrimarySelection).is_empty());
+    assert!(redis_tab(&app).opened_key.is_none());
+    let WorkspaceTab::RedisBrowser(tab) = &mut app.tabs[1] else {
+        unreachable!()
+    };
+    tab.keyspace.status = KeyspaceStatus::Loading;
+    let loading = redis_screen(&app, 56);
+    assert!(
+        loading.contains("Loading keys") && !loading.contains("r Scan more"),
+        "{loading}"
+    );
+    app.update(Action::RedisFindCancel);
+    assert_eq!(redis_tab(&app).tree.selected, Some(original));
+}
+
+#[test]
+fn replacing_a_scan_recomputes_local_matches_before_selecting_a_key() {
+    let mut app = redis_app();
+    app.update(Action::RedisFindOpen);
+    for ch in "first".chars() {
+        app.update(Action::RedisFindInsert(ch));
+    }
+    app.update(Action::RedisFindConfirm);
+    let WorkspaceTab::RedisBrowser(tab) = &mut app.tabs[1] else {
+        unreachable!()
+    };
+    assert_eq!(tab.tree.selected_key(), Some(b"group:first".as_slice()));
+    let connection = ConnectionIdentity {
+        profile_id: tab.target.profile_id,
+        generation: 1,
+    };
+    tab.keyspace.refresh();
+    let identity = tab.keyspace.start_scan(connection).unwrap();
+    app.update(Action::RedisKeysLoaded(KeyScanBatch {
+        identity,
+        keys: vec![b"other".to_vec()],
+        next: ScanPosition::Continue(42),
+    }));
+    assert!(redis_tab(&app).visible_ids().is_empty());
+    assert!(redis_tab(&app).tree.selected.is_none());
+    app.update(Action::RedisDeleteKey);
+    assert!(app.overlay.is_none());
+
+    let WorkspaceTab::RedisBrowser(tab) = &mut app.tabs[1] else {
+        unreachable!()
+    };
+    let identity = tab.keyspace.start_scan(connection).unwrap();
+    app.update(Action::RedisKeysLoaded(KeyScanBatch {
+        identity,
+        keys: vec![b"fresh:first".to_vec()],
+        next: ScanPosition::Continue(9),
+    }));
+    assert_eq!(
+        redis_tab(&app).tree.selected_key(),
+        Some(b"fresh:first".as_slice())
+    );
+    assert_eq!(redis_tab(&app).find.as_ref().unwrap().matches.len(), 1);
+    let WorkspaceTab::RedisBrowser(tab) = &mut app.tabs[1] else {
+        unreachable!()
+    };
+    let identity = tab.keyspace.start_scan(connection).unwrap();
+    app.update(Action::RedisKeysLoaded(KeyScanBatch {
+        identity,
+        keys: vec![b"another:first".to_vec()],
+        next: ScanPosition::Complete,
+    }));
+    assert_eq!(redis_tab(&app).find.as_ref().unwrap().matches.len(), 2);
+    assert!(
+        redis_tab(&app)
+            .visible_ids()
+            .contains(&KeyTreeNodeId::Key(b"another:first".to_vec()))
+    );
+    assert_eq!(
+        redis_tab(&app).tree.selected_key(),
+        Some(b"fresh:first".as_slice())
+    );
+}
+
+#[test]
+fn local_navigation_uses_the_filtered_tree_for_scrolling_and_folder_children() {
+    let mut app = redis_app();
+    let WorkspaceTab::RedisBrowser(tab) = &mut app.tabs[1] else {
+        unreachable!()
+    };
+    tab.scroll = 10;
+    tab.viewport_rows = 2;
+    app.update(Action::RedisFindOpen);
+    for ch in "second".chars() {
+        app.update(Action::RedisFindInsert(ch));
+    }
+    app.update(Action::RedisFindConfirm);
+    app.update(Action::RedisKeysScroll(10));
+    assert_eq!(redis_tab(&app).scroll, 0);
+    let folder = KeyTreeNodeId::Prefix(b"group:".to_vec());
+    app.update(Action::RedisCollapseSelection);
+    assert_eq!(redis_tab(&app).tree.selected.as_ref(), Some(&folder));
+    app.update(Action::RedisCollapseSelection);
+    assert_eq!(redis_tab(&app).visible_ids(), [folder]);
+    app.update(Action::RedisExpandSelection);
+    app.update(Action::RedisExpandSelection);
+    assert_eq!(
+        redis_tab(&app).tree.selected_key(),
+        Some(b"group:second".as_slice())
+    );
+    app.update(Action::RedisFindCancel);
+    let tab = redis_tab(&app);
+    assert!(
+        tab.visible_ids()
+            .contains(tab.tree.selected.as_ref().unwrap())
+    );
 }
 
 fn render(app: &App) -> (UiState, Rect) {

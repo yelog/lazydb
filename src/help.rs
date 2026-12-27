@@ -1854,7 +1854,13 @@ static SHORTCUT_CATALOG: &[Shortcut] = &[
         "hjkl",
         "move through Redis keys"
     ),
-    row!(RedisKeysFind, [RedisKeys], "/", "find Redis keys", display),
+    row!(
+        RedisKeysFind,
+        [RedisKeys],
+        "/",
+        "find loaded keys locally",
+        display
+    ),
     row!(
         RedisKeysExpand,
         [RedisKeys, RedisKeysFindConfirmed],
@@ -1915,7 +1921,7 @@ static SHORTCUT_CATALOG: &[Shortcut] = &[
         RedisKeysRefresh,
         [RedisKeys],
         "r",
-        "refresh the Redis key scan",
+        "continue or refresh the server SCAN with the same MATCH",
         display
     ),
     row!(
@@ -1929,7 +1935,7 @@ static SHORTCUT_CATALOG: &[Shortcut] = &[
         RedisFindConfirm,
         [RedisKeysFindEditing],
         "Enter",
-        "confirm the Redis key search",
+        "search loaded keys without changing server MATCH",
         display
     ),
     row!(

@@ -3371,14 +3371,25 @@ impl Runtime {
                     })
                     .map(|(_, active)| active.database.clone())
             };
+            let prepare_failed = |message: String| {
+                let _ = sender.send(Action::RedisDeletePreparationFailed {
+                    tab_id,
+                    target: crate::model::workspace::RedisDeleteTarget::Prefix {
+                        target: target.clone(),
+                        prefix: prefix.clone(),
+                    },
+                    message,
+                });
+            };
             let Some(DatabaseConnection::Redis(adapter)) = database else {
-                return;
+                return prepare_failed("Redis connection is not active".into());
             };
             let mut cursor = 0;
             let mut all_keys = Vec::new();
             loop {
-                let Ok((next, keys)) = adapter.scan_keys(cursor, b"*", 200).await else {
-                    return;
+                let (next, keys) = match adapter.scan_keys(cursor, b"*", 200).await {
+                    Ok(page) => page,
+                    Err(error) => return prepare_failed(error.to_string()),
                 };
                 let matches = keys
                     .into_iter()
@@ -3386,6 +3397,9 @@ impl Runtime {
                     .collect::<Vec<_>>();
                 all_keys.extend(matches);
                 if next == 0 {
+                    // SCAN can return the same key more than once.
+                    all_keys.sort_unstable();
+                    all_keys.dedup();
                     let _ = sender.send(Action::RedisDeletePrepared {
                         tab_id,
                         target: crate::model::workspace::RedisDeleteTarget::Prefix {
@@ -3394,8 +3408,6 @@ impl Runtime {
                         },
                         keys: std::mem::take(&mut all_keys),
                     });
-                }
-                if next == 0 {
                     break;
                 }
                 cursor = next;
@@ -3424,6 +3436,14 @@ impl Runtime {
                 })
                 .map(|(_, active)| active.database.clone());
             let Some(DatabaseConnection::Redis(adapter)) = database else {
+                let _ = sender.send(Action::RedisDeleteBatchCompleted {
+                    tab_id,
+                    target,
+                    keys,
+                    deleted: 0,
+                    missing: 0,
+                    failed: Some("Redis connection is not active".into()),
+                });
                 return;
             };
             let mut deleted = 0;

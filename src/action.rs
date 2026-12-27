@@ -1636,6 +1636,11 @@ pub enum Action {
         target: crate::model::workspace::RedisDeleteTarget,
         keys: Vec<Vec<u8>>,
     },
+    RedisDeletePreparationFailed {
+        tab_id: Uuid,
+        target: crate::model::workspace::RedisDeleteTarget,
+        message: String,
+    },
     RedisDeleteBatchCompleted {
         tab_id: Uuid,
         target: crate::db::redis::types::RedisTarget,
@@ -1760,6 +1765,7 @@ pub enum Action {
     },
     RedisRetryScan,
     RedisFindOpen,
+    RedisFindPaste(String),
     RedisFindInsert(char),
     RedisFindBackspace,
     RedisFindDelete,
