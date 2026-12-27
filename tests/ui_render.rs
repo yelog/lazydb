@@ -6396,7 +6396,7 @@ fn sql_result_edit_uses_the_cell_modal_and_only_exposes_update_shortcuts() {
     app.active_console_mut().grid.selected_column = 1;
     let ready = render(&app, 140, 34);
     assert!(ready.contains("EDITABLE 1/2"), "{ready}");
-    assert!(ready.contains("edit selected cell"), "{ready}");
+    assert!(ready.contains("e Edit"), "{ready}");
     assert_eq!(
         keys.map(key(KeyCode::Backspace), &app),
         Some(Action::RelationClearCell)
@@ -9187,19 +9187,16 @@ fn sql_query_bar_is_inert_until_derived_execution_exists() {
 }
 
 #[test]
-fn sql_data_before_first_execution_has_a_quiet_disabled_query_bar() {
+fn sql_data_before_first_execution_offers_run_without_fake_filters_or_pagination() {
     let mut app = fixture();
     app.active_console_mut().outcome = None;
     let (output, state) = render_with_state(&app, 120, 36);
 
-    assert!(output.contains("WHERE"), "{output}");
-    assert!(output.contains("ORDER BY"), "{output}");
-    assert!(
-        output.contains("Run a query to populate the data viewport"),
-        "{output}"
-    );
-    assert!(!output.contains("not implemented yet"), "{output}");
-    assert!(!output.contains("Run a read-only query first"), "{output}");
+    let result = output.split_once("RESULT SET").unwrap().1;
+    assert!(result.contains("F5 Run"), "{output}");
+    assert!(!result.contains("WHERE"), "{output}");
+    assert!(!result.contains("ORDER BY"), "{output}");
+    assert!(!output.contains("0-0 of 0"), "{output}");
     assert!(
         !state
             .hit_regions
@@ -10332,7 +10329,118 @@ fn omni_tiny_terminal_is_safe_and_keeps_escape_available() {
 fn disconnected_explorer_points_to_the_profile_manager() {
     let output = render(&App::new(Vec::new()), 120, 36);
     assert!(output.contains("No profiles"));
-    assert!(output.contains("NEW"));
+    assert!(output.contains("New connection"));
+}
+
+#[test]
+fn first_launch_offers_connection_or_offline_sql_at_every_supported_width() {
+    for (width, height) in [(56, 20), (80, 24), (120, 30), (160, 40)] {
+        let mut app = App::new(vec![]);
+        app.focus = Focus::Explorer;
+        let (text, state) = render_with_state(&app, width, height);
+        let body = text
+            .lines()
+            .take(height as usize - 1)
+            .collect::<Vec<_>>()
+            .join("\n");
+        for hint in ["Enter New connection", "Tab Write SQL", "F2 Find"] {
+            assert!(body.contains(hint), "{width} missing {hint}: {text}");
+        }
+        assert!(!text.contains("0-0 of 0"), "{text}");
+        let mut keys = Keymap::default();
+        let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+        let click = |target: HitTarget| {
+            let r = state
+                .hit_regions
+                .iter()
+                .find(|r| r.target == target)
+                .unwrap();
+            map_mouse(
+                MouseEvent {
+                    kind: MouseEventKind::Down(MouseButton::Left),
+                    column: r.area.x + r.area.width / 2,
+                    row: r.area.y,
+                    modifiers: KeyModifiers::NONE,
+                },
+                &state,
+                &app,
+            )
+        };
+        assert_eq!(
+            click(HitTarget::ExplorerRow(ExplorerNodeId::EmptyProfiles)),
+            Some(Action::ProfileStartNew)
+        );
+        for code in [KeyCode::Tab, KeyCode::F(2)] {
+            assert_eq!(
+                click(HitTarget::Shortcut(vec![key(code)])),
+                keys.map(key(code), &app)
+            );
+        }
+        let action = keys.map(key(KeyCode::Tab), &app).unwrap();
+        assert!(app.update(action).is_empty());
+        assert_eq!(app.focus, Focus::Editor);
+        assert!(app.active_console().execution_target.is_none());
+        assert!(app.connection.pending_generation.is_none());
+    }
+}
+
+#[test]
+fn an_offline_console_with_only_redis_profiles_does_not_offer_to_run_sql() {
+    let profile = import_connection_url("redis://localhost/0", Some("cache"))
+        .unwrap()
+        .profile;
+    let mut app = App::new(vec![profile]);
+    app.update(Action::NewConsole);
+    app.focus = Focus::Editor;
+    let output = render(&app, 120, 30);
+    assert!(output.contains("Write SQL offline"), "{output}");
+    assert!(output.contains("Shift-Tab Explorer"), "{output}");
+    assert!(!output.contains("F5 Run"), "{output}");
+}
+
+#[test]
+fn explorer_without_tabs_offers_the_next_action_on_compact_and_wide_screens() {
+    let profile = import_connection_url(":memory:", Some("local"))
+        .unwrap()
+        .profile;
+    let mut disconnected = App::new(vec![profile]);
+    disconnected.focus = Focus::Explorer;
+    let mut connected = fixture();
+    connected.update(Action::CloseTab(connected.active_console().id));
+    for (app, message) in [
+        (&disconnected, "Select a connection"),
+        (&connected, "Find a table"),
+    ] {
+        for width in [56, 80, 120, 160] {
+            let (text, state) = render_with_state(app, width, 24);
+            assert!(text.contains(message), "{width}: {text}");
+            for (code, label, expected) in [
+                (2, "F2 Find", Action::OpenOmni),
+                (6, "F6 Consoles", Action::OpenSqlEditorList),
+            ] {
+                assert!(text.contains(label), "{width}: {text}");
+                let keys = vec![KeyEvent::new(KeyCode::F(code), KeyModifiers::NONE)];
+                let button = state
+                    .hit_regions
+                    .iter()
+                    .find(|r| r.target == HitTarget::Shortcut(keys.clone()) && r.area.y < 23)
+                    .unwrap();
+                assert_eq!(
+                    map_mouse(
+                        MouseEvent {
+                            kind: MouseEventKind::Down(MouseButton::Left),
+                            column: button.area.x,
+                            row: button.area.y,
+                            modifiers: KeyModifiers::NONE,
+                        },
+                        &state,
+                        app
+                    ),
+                    Some(expected)
+                );
+            }
+        }
+    }
 }
 
 #[test]

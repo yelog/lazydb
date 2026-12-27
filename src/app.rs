@@ -1025,6 +1025,12 @@ impl App {
         }]
     }
 
+    pub(crate) fn has_editor_profile(&self) -> bool {
+        self.profiles
+            .iter()
+            .any(|profile| profile.kind.is_relational() || profile.kind.is_search_rest())
+    }
+
     pub fn is_editor_target_switch_pending(&self) -> bool {
         self.pending_editor_target_switch.is_some()
     }

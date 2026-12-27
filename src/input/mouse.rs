@@ -1033,6 +1033,9 @@ pub fn map_mouse(event: MouseEvent, ui: &UiState, app: &App) -> Option<Action> {
                     Some(Action::NotificationHistorySelect(index))
                 }
                 HitTarget::SqlHistoryRow(_) | HitTarget::SqlHistoryGroup(_) => None,
+                HitTarget::ExplorerRow(crate::model::explorer::ExplorerNodeId::EmptyProfiles) => {
+                    Some(Action::ProfileStartNew)
+                }
                 HitTarget::ExplorerRow(id) => {
                     if ui.track_explorer_click(&id, Instant::now()) {
                         Some(Action::ExplorerPrimary)
@@ -1172,6 +1175,12 @@ pub fn map_mouse(event: MouseEvent, ui: &UiState, app: &App) -> Option<Action> {
                 HitTarget::PrincipalView(view) => Some(Action::SetPrincipalView(view)),
                 HitTarget::DashboardView(page) => Some(Action::DashboardSetPage(page)),
                 HitTarget::RelationRetry => Some(Action::RefreshActiveRelation),
+                // A click from the last running frame must never replay Ctrl-c
+                // as Quit after the query finishes.
+                HitTarget::QueryCancel => app
+                    .active_console_opt()
+                    .is_some_and(|tab| tab.query_running())
+                    .then_some(Action::CancelActiveQuery),
                 HitTarget::RelationCancel => Some(Action::CancelActiveRelationRequest),
                 HitTarget::DataQueryInput(input) => Some(Action::FocusDataQueryInput(input)),
                 HitTarget::PaneResize(split) => {
@@ -1936,6 +1945,7 @@ fn focus_at(ui: &UiState, column: u16, row: u16) -> Option<Focus> {
         | HitTarget::OpenNotificationHistoryAt(_)
         | HitTarget::OpenTextDetail(_)
         | HitTarget::NotificationHistoryRow(_)
+        | HitTarget::QueryCancel
         | HitTarget::Help
         | HitTarget::UpdateCenter
         | HitTarget::UpdateButton { .. }

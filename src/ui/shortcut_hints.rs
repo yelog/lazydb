@@ -13,6 +13,27 @@ use unicode_width::UnicodeWidthChar;
 
 use super::{HitRegion, HitTarget, Theme, UiState, wrap_cells};
 
+pub(super) fn bound(
+    app: &crate::app::App,
+    command: &str,
+    label: &'static str,
+) -> Option<ShortcutHint<'static>> {
+    let keys = app.key_bindings.sequence_for(command)?;
+    let display = keys
+        .iter()
+        .map(|key| {
+            // Crossterm names Shift-Tab "BackTab" internally.
+            if key.code == crossterm::event::KeyCode::BackTab && key.modifiers.is_empty() {
+                "Shift-Tab".to_owned()
+            } else {
+                crate::config::keybinding_display(key)
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ");
+    Some(ShortcutHint::with_keys(display, label, keys))
+}
+
 const SEPARATOR: &str = "   ";
 
 #[derive(Clone, Debug, Eq, PartialEq)]

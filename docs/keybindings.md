@@ -240,6 +240,17 @@ Relation Data while edits or transaction restrictions are pending.
 
 ## Global
 
+The footer shows the next actions for the focused pane. For example, a grid
+with local edits puts review and undo first. If a query finishes just before
+you click its cancel hint, the click is ignored.
+Use `F1` for the full list and `F2` for commands and objects. The footer
+and workspace shortcuts follow your configured bindings.
+
+On first launch, press `Enter` in the empty Explorer to add a connection,
+or `Tab` to write SQL offline. With saved profiles, select a connection and
+press `Enter`. After closing the last tab, use `F2` to find a table or
+`F6` to open a console.
+
 | Keys | Behavior |
 | --- | --- |
 | `F1` | Open contextual Help |

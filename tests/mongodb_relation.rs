@@ -3724,6 +3724,28 @@ fn s7b_a_committed_delete_is_never_emitted_twice() {
 }
 
 #[test]
+fn mongodb_grid_distinguishes_marking_review_and_pending_deletion() {
+    let (mut app, _) = mongo_app_with_page(bike_documents());
+    app.focus = Focus::Results;
+    let before = render_app(&app, 56, 16);
+    assert!(before.contains("dd Mark for deletion"), "{before}");
+    assert!(!before.contains("d Delete now"));
+    assert!(press_delete(&mut app, 0).is_empty());
+    assert!(press_delete(&mut app, 2).is_empty());
+    for width in [56, 80, 120] {
+        let marked = render_app(&app, width, 24);
+        for label in ["LOCAL · 2 marked for deletion", "Ctrl-s Review", "u Undo"] {
+            assert!(marked.contains(label), "{marked}");
+        }
+    }
+    let delete = one_documents_delete_command(&app.update(Action::RelationCommit));
+    assert_eq!(delete.ids.len(), 2);
+    let pending = render_app(&app, 56, 16);
+    assert!(pending.contains("DELETING DOCUMENTS"), "{pending}");
+    assert!(!pending.contains("Ctrl-s Review") && !pending.contains("u Undo"));
+}
+
+#[test]
 fn mongodb_partial_and_unknown_deletes_stay_visible_until_marks_are_discarded() {
     for (outcome, label) in [
         (

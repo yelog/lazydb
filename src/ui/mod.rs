@@ -6,6 +6,7 @@ pub mod data_grid;
 mod data_ops;
 pub(crate) mod dialog;
 pub(crate) mod dialog_footer;
+mod empty;
 pub(crate) mod execution_confirm;
 pub(crate) mod explain;
 mod favorites;
@@ -194,6 +195,7 @@ pub enum HitTarget {
     PrincipalView(crate::model::principal::PrincipalView),
     DashboardView(crate::model::dashboard::DashboardPage),
     RelationRetry,
+    QueryCancel,
     RelationCancel,
     DataQueryInput(crate::model::data_query::DataQueryInput),
     PaneResize(PaneSplit),
@@ -994,12 +996,12 @@ impl WorkspaceEmptyState {
 
     const fn instruction(self, compact: bool) -> &'static str {
         match (self, compact) {
-            (Self::Profiles, false) => "Select NEW in Explorer, then press Enter.",
+            (Self::Profiles, false) => "Press Enter in Explorer to add a connection.",
             (Self::ActiveConnection, false) => "Select a connection in Explorer, then press Enter.",
-            (Self::OpenTabs, false) => "Open a tab from Explorer or the console list.",
-            (Self::Profiles, true) => "Select NEW in Explorer; press Enter.",
-            (Self::ActiveConnection, true) => "Select a connection; press Enter.",
-            (Self::OpenTabs, true) => "Open a tab from Explorer or consoles.",
+            (Self::OpenTabs, false) => "Find a table or open a console.",
+            (Self::Profiles, true) => "Enter to add a connection.",
+            (Self::ActiveConnection, true) => "Select a connection and press Enter.",
+            (Self::OpenTabs, true) => "Find a table or open a console.",
         }
     }
 }
@@ -1034,85 +1036,44 @@ fn render_empty_workspace(
     frame: &mut Frame<'_>,
     area: Rect,
     workspace: WorkspaceEmptyState,
+    app: &App,
     theme: Theme,
+    state: &mut UiState,
 ) {
     if area.is_empty() {
         return;
     }
-
-    let spacious = area.width >= 47 && area.height >= 11;
-    let medium = area.width >= 40 && area.height >= 5;
-    let compact = !spacious && !medium;
-    let lines = if spacious {
-        LAZYDB_ASCII
-            .iter()
-            .map(|line| {
-                Line::from(Span::styled(
-                    *line,
-                    Style::new()
-                        .fg(theme.muted)
-                        .bg(theme.background)
-                        .add_modifier(Modifier::DIM),
-                ))
-            })
-            .chain([
-                Line::from(""),
-                Line::from(Span::styled(
-                    workspace.title(),
-                    Style::new()
-                        .fg(theme.text)
-                        .bg(theme.background)
-                        .add_modifier(Modifier::BOLD),
-                )),
-                Line::from(Span::styled(
-                    workspace.instruction(false),
-                    Style::new().fg(theme.muted).bg(theme.background),
-                )),
-            ])
-            .collect::<Vec<_>>()
-    } else if medium {
-        vec![
-            Line::from(Span::styled(
-                workspace.title(),
-                Style::new()
-                    .fg(theme.text)
-                    .bg(theme.background)
-                    .add_modifier(Modifier::BOLD),
-            )),
-            Line::from(Span::styled(
-                workspace.instruction(false),
-                Style::new().fg(theme.muted).bg(theme.background),
-            )),
-        ]
-    } else if compact {
-        vec![
-            Line::from(Span::styled(
-                workspace.title(),
-                Style::new()
-                    .fg(theme.text)
-                    .bg(theme.background)
-                    .add_modifier(Modifier::BOLD),
-            )),
-            Line::from(Span::styled(
-                workspace.instruction(true),
-                Style::new().fg(theme.muted).bg(theme.background),
-            )),
-        ]
-    } else {
-        Vec::new()
-    };
-    let content_height = lines.len().min(usize::from(area.height)) as u16;
-    let content = Rect::new(area.x, area.y, area.width, content_height);
-    let top = area
-        .y
-        .saturating_add(area.height.saturating_sub(content_height) / 2);
-    let content = Rect::new(content.x, top, content.width, content.height);
+    let mut lines = Vec::new();
+    if area.width >= 47 && area.height >= 11 {
+        let dim = Style::new().fg(theme.muted).add_modifier(Modifier::DIM);
+        lines.extend(LAZYDB_ASCII.map(|line| Line::styled(line, dim)));
+        lines.push(Line::default());
+    }
+    lines.push(Line::styled(
+        workspace.title(),
+        Style::new().fg(theme.text).add_modifier(Modifier::BOLD),
+    ));
+    lines.push(Line::styled(
+        workspace.instruction(area.width < 50),
+        Style::new().fg(theme.muted),
+    ));
+    let height = lines.len() as u16;
+    let top = area.y + area.height.saturating_sub(height + 2) / 2;
     frame.render_widget(
-        Paragraph::new(Text::from(lines))
+        Paragraph::new(lines)
             .alignment(Alignment::Center)
             .style(Style::new().bg(theme.background)),
-        content,
+        Rect::new(area.x, top, area.width, height.min(area.height)),
     );
+    if top + height + 1 < area.bottom() {
+        empty::workspace_hints(
+            frame,
+            Rect::new(area.x, top + height + 1, area.width, 1),
+            app,
+            theme,
+            state,
+        );
+    }
 }
 
 pub fn render(frame: &mut Frame<'_>, app: &App) {
@@ -1435,7 +1396,7 @@ fn render_with_state_at(
         }
         if let Some(workspace) = empty_workspace {
             if let Some(area) = workspace_empty_area(layout) {
-                render_empty_workspace(frame, area, workspace, theme);
+                render_empty_workspace(frame, area, workspace, app, theme, state);
             }
         } else {
             if let Some(area) = layout.editor {
@@ -2955,30 +2916,25 @@ fn render_explorer(
         return;
     }
     let viewport = app.explorer.viewport(inner.height as usize);
+    let full_width = area.width == frame.area().width;
+    if matches!(viewport.rows.as_slice(), [row] if row.id == crate::model::explorer::ExplorerNodeId::EmptyProfiles)
+    {
+        empty::profiles(frame, inner, app, theme, state);
+        if full_width {
+            empty::below_tree(frame, inner, 2, app, theme, state);
+        }
+        return;
+    }
     if viewport.pinned.is_empty() && viewport.rows.is_empty() {
         let message = if app.connection.status == ConnectionStatus::Connecting {
             "Synchronizing catalog..."
-        } else if app.connection.status == ConnectionStatus::Connected {
-            "No visible objects"
         } else {
-            "No active connection\n\nPress Enter for a new connection or a for the add menu"
+            "No visible objects"
         };
         frame.render_widget(
-            Paragraph::new(message)
-                .style(Style::new().fg(theme.muted).bg(theme.surface))
-                .wrap(Wrap { trim: true }),
+            Paragraph::new(message).style(Style::new().fg(theme.muted).bg(theme.surface)),
             inner,
         );
-        if app.explorer.selected_id()
-            == Some(&crate::model::explorer::ExplorerNodeId::EmptyProfiles)
-        {
-            state.hit_regions.push(HitRegion {
-                area: Rect::new(inner.x, inner.y, inner.width, 1),
-                target: HitTarget::ExplorerRow(
-                    crate::model::explorer::ExplorerNodeId::EmptyProfiles,
-                ),
-            });
-        }
         return;
     }
 
@@ -3030,6 +2986,9 @@ fn render_explorer(
             .into_iter()
             .map(|visible| explorer_list_item(visible, app, theme, icons, None)),
     );
+    if full_width && app.tabs.is_empty() {
+        empty::below_tree(frame, inner, items.len() as u16, app, theme, state);
+    }
     frame.render_widget(
         List::new(items).style(Style::new().bg(theme.surface)),
         inner,
@@ -4587,36 +4546,33 @@ fn render_result_tabs(
     } else {
         app.active_console_opt()
             .and_then(|tab| tab.displayed_result_page())
-            .map_or_else(
-                || "no result".to_owned(),
-                |(outcome, page)| {
-                    let mut text = format!(
-                        "{} rows  ·  {} ms{}",
-                        outcome.stats.row_count,
-                        outcome.stats.total().as_millis(),
-                        if outcome.stats.truncated {
-                            "  ·  truncated"
-                        } else {
-                            ""
-                        }
-                    );
-                    if outcome.stats.truncated && outcome.stats.row_count == 0 {
-                        text.push_str(&format!(
-                            "  ·  row {} exceeds preview limit",
-                            page.offset.saturating_add(1)
-                        ));
+            .map_or_else(String::new, |(outcome, page)| {
+                let mut text = format!(
+                    "{} rows  ·  {} ms{}",
+                    outcome.stats.row_count,
+                    outcome.stats.total().as_millis(),
+                    if outcome.stats.truncated {
+                        "  ·  truncated"
+                    } else {
+                        ""
                     }
-                    if let Some(job) = &outcome.stats.bigquery {
-                        if let Some(bytes) = job.total_bytes_billed {
-                            text.push_str(&format!("  ·  {bytes} bytes billed"));
-                        }
-                        if job.cache_hit == Some(true) {
-                            text.push_str("  ·  cache hit");
-                        }
+                );
+                if outcome.stats.truncated && outcome.stats.row_count == 0 {
+                    text.push_str(&format!(
+                        "  ·  row {} exceeds preview limit",
+                        page.offset.saturating_add(1)
+                    ));
+                }
+                if let Some(job) = &outcome.stats.bigquery {
+                    if let Some(bytes) = job.total_bytes_billed {
+                        text.push_str(&format!("  ·  {bytes} bytes billed"));
                     }
-                    text
-                },
-            )
+                    if job.cache_hit == Some(true) {
+                        text.push_str("  ·  cache hit");
+                    }
+                }
+                text
+            })
     };
     let regions = render_tab_selectors(
         frame,
@@ -4705,6 +4661,14 @@ fn render_data(frame: &mut Frame<'_>, area: Rect, app: &App, theme: Theme, state
     }
     let inner = block.inner(area);
     frame.render_widget(block, area);
+    if tab.displayed_result_page().is_none()
+        && !tab.query_running()
+        && tab.query_status == QueryStatus::Idle
+        && tab.query.error.is_none()
+    {
+        empty::result(frame, inner, app, theme, state);
+        return;
+    }
     let query_height = if app.active_console_is_search_rest() || tab.has_multiple_results() {
         0
     } else {
