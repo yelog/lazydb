@@ -339,6 +339,11 @@ impl App {
             return Err(NO_ROWS.into());
         }
         let replay = (|| -> Result<Replay, String> {
+            if matches!(tab, WorkspaceTab::Relation(t) if t.related.is_some()) {
+                return Err(
+                    "Relationship parameters cannot be replayed. Export loaded rows only.".into(),
+                );
+            }
             if stale {
                 return Err("Last successful data. Refresh before re-querying.".into());
             }

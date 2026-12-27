@@ -391,3 +391,62 @@ async fn sqlite_replay_requires_a_second_review_and_writes_beyond_the_page() {
     assert_eq!(content.lines().count(), 10006);
     assert_eq!(content.lines().last(), Some("10005"));
 }
+
+#[test]
+fn related_rows_export_only_loaded_values_and_never_replays_an_unfiltered_table() {
+    use crate::model::related_rows::{RelatedFilter, Source};
+    let mut app = relation();
+    let WorkspaceTab::Relation(t) = &mut app.tabs[app.active_tab] else {
+        panic!()
+    };
+    let source = Source {
+        tab: t.id,
+        generation: 0,
+        revision: 0,
+        edit_revision: 0,
+        catalog_epoch: None,
+        request: 0,
+        row: 0,
+        column: 0,
+        active_connection: app.connection.active_identity(),
+        connection: app.connection.active_identity().unwrap(),
+        scope: app.profiles[0].catalog_scope.clone(),
+        relation: t.descriptor.key.object_id.clone(),
+        name: t.descriptor.qualified_name.clone(),
+    };
+    let candidate = ForeignKeySelectorOption {
+        constraint_name: "fk".into(),
+        source_columns: vec!["code".into()],
+        referenced_relation: source.name.clone(),
+        referenced_columns: vec!["customer".into()],
+    };
+    let filter = RelatedFilter::build(
+        &source,
+        &crate::model::related_rows::Choice::outgoing(candidate),
+        &["code".into()],
+        &["TEXT".into()],
+        &[CellValue::Text("a;--b".into())],
+        DatabaseKind::Sqlite,
+    )
+    .unwrap();
+    t.related = Some(std::sync::Arc::new(filter));
+    let mut f = app.export_form(false).unwrap();
+    assert!(
+        f.identity
+            .replay
+            .as_ref()
+            .unwrap_err()
+            .contains("loaded rows")
+    );
+    assert!(!f.detail.contains("a;--b"));
+    f.scope = Scope::Page;
+    assert!(app.prepare_export(&f).is_ok());
+    let dir = tempfile::tempdir().unwrap();
+    let mut f = app.export_form(true).unwrap();
+    let path = dir.path().join("all.csv");
+    f.path.set(path.display().to_string());
+    f.reviewed_destination = Some(crate::export::file::destination(&path).unwrap());
+    f.review = true;
+    f.scope = Scope::All;
+    assert!(app.prepare_export(&f).is_err());
+}

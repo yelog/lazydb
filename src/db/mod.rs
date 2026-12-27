@@ -32,6 +32,7 @@ pub mod principal_drop;
 pub mod query;
 pub mod redis;
 pub mod relation_plan;
+pub mod relationships;
 pub mod snowflake;
 pub mod sqlite;
 pub mod transaction;

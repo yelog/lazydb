@@ -301,3 +301,135 @@ fn add_table(app: &mut App, profile_id: Uuid, name: &str) -> CatalogId {
     tree.insert_subtree(vec![database, schema, table]).unwrap();
     table_id
 }
+
+#[test]
+fn related_rows_self_reference_preserves_each_tab_and_two_returns() {
+    use lazydb::{
+        db::{
+            catalog::{ForeignKeyLink, LinkPage},
+            query::{ColumnMeta, QueryOutcome, QueryStats, ResultSet},
+            relationships::LookupResult,
+            value::CellValue,
+        },
+        model::{
+            relation::{RelationLoad, RelationSnapshot},
+            tab::WorkspaceTab,
+            text_input::TextInputEdit,
+            workspace::Overlay,
+        },
+    };
+    let profile = import_connection_url("sqlite::memory:", Some("tree"))
+        .unwrap()
+        .profile;
+    let profile_id = profile.id;
+    let mut app = App::new(vec![profile]);
+    let commands = app.update(Action::RequestConnect(profile_id));
+    let [Command::Connect { generation, .. }] = commands.as_slice() else {
+        panic!()
+    };
+    app.update(Action::ConnectionSucceeded {
+        profile_id,
+        generation: *generation,
+        server: server(DatabaseKind::Sqlite),
+        mutation_capabilities: Default::default(),
+    });
+    let relation = add_table(&mut app, profile_id, "people");
+    let apply = |app: &mut App, commands: Vec<Command>, row: i64| {
+        let request = commands
+            .into_iter()
+            .find_map(|c| match c {
+                Command::LoadRelationPreview(r) | Command::LoadRelatedPreview(r, _) => Some(r),
+                _ => None,
+            })
+            .expect("expected one page");
+        let snapshot = lazydb::db::RelationPreview {
+            sql: "SELECT * FROM people".into(),
+            pagination: lazydb::model::pagination::ResultPagination::from_page(request.page, 1),
+            row_versions: None,
+            result: QueryOutcome {
+                stats: QueryStats::new(Default::default(), Default::default(), 1),
+                result_sets: vec![ResultSet {
+                    columns: ["id", "parent"]
+                        .map(|name| ColumnMeta {
+                            name: name.into(),
+                            type_name: "INTEGER".into(),
+                        })
+                        .into(),
+                    rows: vec![vec![CellValue::Integer(row), CellValue::Integer(row - 1)]],
+                    affected_rows: 0,
+                }],
+            },
+        };
+        app.update(Action::RelationSucceeded {
+            request,
+            snapshot: Box::new(RelationSnapshot::Preview(snapshot)),
+        });
+    };
+    let commands = app.update(Action::ExecuteSemanticCommand {
+        id: CommandId::OpenRelation,
+        context: CommandContext {
+            catalog_id: Some(relation.clone()),
+            ..Default::default()
+        },
+    });
+    apply(&mut app, commands, 5);
+    let source = app.tabs[app.active_tab].id();
+    let mut ids = vec![source];
+    let name = QualifiedName {
+        database: Some(":memory:".into()),
+        schema: Some("main".into()),
+        object: "people".into(),
+    };
+    for row in [4, 3] {
+        app.update(Action::OpenOmni);
+        for c in ">外键".chars() {
+            app.update(Action::OmniEdit(TextInputEdit::Insert(c)));
+        }
+        let commands = app.update(Action::OmniConfirm);
+        let [Command::LookupRelationships(lookup)] = commands.as_slice() else {
+            panic!("missing Related Rows {commands:?}")
+        };
+        app.update(Action::RelatedRowsLoaded {
+            id: lookup.id,
+            result: Ok(LookupResult::Page(LinkPage {
+                revision: "1".into(),
+                next_table: None,
+                links: vec![ForeignKeyLink {
+                    constraint: "fk_parent".into(),
+                    from: name.clone(),
+                    to: name.clone(),
+                    column_pairs: Some(vec![("parent".into(), "id".into())]),
+                }],
+            })),
+        });
+        let Some(Overlay::RelatedRows(picker)) = &app.overlay else {
+            panic!()
+        };
+        assert_eq!(picker.choices.len(), 2);
+        assert!(!picker.choices[0].incoming && picker.choices[1].incoming);
+        let commands = app.update(Action::ConfirmForeignKeySelector);
+        assert_eq!(
+            commands
+                .iter()
+                .filter(|c| matches!(c, Command::LoadRelatedPreview(..)))
+                .count(),
+            1
+        );
+        apply(&mut app, commands, row);
+        assert!(!ids.contains(&app.tabs[app.active_tab].id()));
+        ids.push(app.tabs[app.active_tab].id());
+    }
+    for expected in [ids[1], ids[0]] {
+        app.update(Action::OpenOmni);
+        for c in ">back".chars() {
+            app.update(Action::OmniEdit(TextInputEdit::Insert(c)));
+        }
+        let commands = app.update(Action::OmniConfirm);
+        assert!(commands.is_empty(), "{commands:?}");
+        let WorkspaceTab::Relation(t) = &app.tabs[app.active_tab] else {
+            panic!()
+        };
+        assert_eq!(t.id, expected);
+        assert!(matches!(t.data, RelationLoad::Ready(_)));
+    }
+}

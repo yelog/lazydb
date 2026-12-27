@@ -9,10 +9,9 @@ use crate::{
     db::{
         DatabaseConnection, DatabaseError,
         catalog::{
-            CatalogEntry, CatalogKind, CatalogMetadata, CatalogRequest, CatalogRequestKey,
-            CatalogSearchHit, CatalogSearchObjectScope, CatalogSearchPage, CatalogSearchRequest,
-            CatalogTarget, ConstraintMetadata, DdlProvenance, MAX_CATALOG_PAGE_SIZE,
-            MAX_CATALOG_SEARCH_RESULTS, OptionalMetadata, QualifiedName,
+            CatalogEntry, CatalogKind, CatalogMetadata, CatalogSearchHit, CatalogSearchObjectScope,
+            CatalogSearchPage, CatalogSearchRequest, ConstraintMetadata, DdlProvenance,
+            OptionalMetadata, QualifiedName,
         },
     },
     identity::ConnectionIdentity,
@@ -258,47 +257,17 @@ async fn exact_relation(
     name: &str,
 ) -> Result<CatalogEntry, AgentError> {
     let requested = parse_name(name)?;
-    let (mut matches, truncated) = match connection {
-        DatabaseConnection::Sqlite(db) => (
-            db.exact_relations(&requested, &profile.catalog_scope)
-                .await
-                .map_err(database_error)?,
-            false,
-        ),
-        DatabaseConnection::Postgres(db) => (
-            db.exact_relations(&requested, &profile.catalog_scope)
-                .await
-                .map_err(database_error)?,
-            false,
-        ),
-        _ => {
-            let page = search(
-                connection,
-                profile,
-                requested.object.clone(),
-                CatalogSearchObjectScope::RelationsOnly,
-                MAX_CATALOG_SEARCH_RESULTS,
-            )
-            .await?;
-            // The catalog search ranks fuzzy matches. Never infer identity from that order.
-            let matches = page
-                .hits
-                .into_iter()
-                .filter(|hit| {
-                    let qualified = &hit.entry.qualified_name;
-                    let namespace = qualified.schema.as_ref().or(qualified.database.as_ref());
-                    hit.entry.kind.is_relation()
-                        && qualified.object == requested.object
-                        && (requested.schema.is_none() || requested.schema.as_ref() == namespace)
-                        && (requested.database.is_none()
-                            || requested.database == qualified.database)
-                })
-                .take(5)
-                .map(|hit| hit.entry)
-                .collect::<Vec<_>>();
-            (matches, page.truncated)
-        }
-    };
+    let (mut matches, truncated) = connection
+        .exact_scoped_relations(
+            ConnectionIdentity {
+                profile_id: profile.id,
+                generation: 0,
+            },
+            &requested,
+            &profile.catalog_scope,
+        )
+        .await
+        .map_err(database_error)?;
     if matches.len() > 1 {
         let candidates = matches
             .iter()
@@ -331,25 +300,6 @@ async fn exact_relation(
     })
 }
 
-fn children_request(hit: &CatalogEntry, profile: &ConnectionProfile) -> CatalogRequest {
-    CatalogRequest {
-        key: CatalogRequestKey {
-            connection: ConnectionIdentity {
-                profile_id: profile.id,
-                generation: 0,
-            },
-            catalog_epoch: 0,
-            request_id: 1,
-            target: CatalogTarget::RelationChildren {
-                relation: hit.id.clone(),
-            },
-            cursor: None,
-        },
-        scope: profile.catalog_scope.clone(),
-        page_size: MAX_CATALOG_PAGE_SIZE,
-    }
-}
-
 fn object_info(hit: &CatalogEntry, profile: &ConnectionProfile) -> Value {
     let mut object = json!({
         "kind": hit.kind,
@@ -372,7 +322,7 @@ pub(super) async fn describe_object(
     max_bytes: usize,
 ) -> Result<ObjectDescription, AgentError> {
     let hit = exact_relation(connection, profile, name).await?;
-    let mut request = children_request(&hit, profile);
+    let mut request = crate::db::relationships::children_request(&hit, &profile.catalog_scope);
     let (ddl, ddl_provenance) = if include_ddl {
         let definition = connection
             .relation_ddl_with_scope(&hit.id, &profile.catalog_scope)

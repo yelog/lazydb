@@ -844,7 +844,10 @@ pub fn map_mouse(event: MouseEvent, ui: &UiState, app: &App) -> Option<Action> {
                     && !matches!(overlay, Overlay::TargetSelector { .. })
                     && !matches!(overlay, Overlay::DatabaseSelector(_))
                     && !matches!(overlay, Overlay::TransactionMenu { .. })
-                    && !matches!(overlay, Overlay::ForeignKeySelector { .. })
+                    && !matches!(
+                        overlay,
+                        Overlay::RelatedRows(_) | Overlay::ForeignKeySelector { .. }
+                    )
                     && !matches!(overlay, Overlay::TransactionExitConfirm { .. })
                     && !matches!(overlay, Overlay::CatalogEditorDiscardConfirm { .. })
                     && !matches!(overlay, Overlay::CatalogDropConfirm { .. })

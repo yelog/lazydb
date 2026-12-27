@@ -62,7 +62,14 @@ impl App {
             if let Some(request) = old_ddl_request {
                 commands.push(Command::CancelRelationRequest(request));
             }
-            if dirty || !relation_is_in_scope(tab, &scope) {
+            if dirty
+                || !relation_is_in_scope(tab, &scope)
+                || tab.related.as_ref().is_some_and(|filter| {
+                    filter.connection != connection
+                        || filter.candidate.referenced_relation != tab.descriptor.qualified_name
+                        || !crate::db::relationships::in_scope(&filter.source, &scope)
+                })
+            {
                 continue;
             }
             let kind = match tab.view {
@@ -91,7 +98,10 @@ impl App {
                         request: request.clone(),
                         previous: None,
                     };
-                    commands.push(Command::LoadRelationPreview(request));
+                    commands.push(match &tab.related {
+                        Some(filter) => Command::LoadRelatedPreview(request, filter.clone()),
+                        None => Command::LoadRelationPreview(request),
+                    });
                 }
                 RelationRequestKind::Ddl => {
                     tab.ddl = RelationLoad::Loading {
@@ -173,6 +183,25 @@ impl App {
                         || self.connection.target.as_ref() == target.as_ref())
             })
         });
+        // Relationship reads are already qualified. Keep the source session across
+        // schemas and never transfer a key to a newly connected instance.
+        let connection = if let Some(WorkspaceTab::Relation(tab)) = self.tabs.get(self.active_tab)
+            && let Some(filter) = &tab.related
+        {
+            if !self.session_is_connected(filter.connection)
+                || !crate::db::relationships::in_scope(&filter.source, &profile.catalog_scope)
+                || filter.candidate.referenced_relation != tab.descriptor.qualified_name
+            {
+                self.notify_warning(
+                    "Related rows",
+                    "Source session or table changed. Open the relationship again",
+                );
+                return Vec::new();
+            }
+            Some(filter.connection)
+        } else {
+            connection
+        };
         let Some(connection) = connection else {
             let Some(target) = target.or_else(|| {
                 (!database_is_specified)
@@ -259,7 +288,7 @@ impl App {
         tab.next_request_id = tab.next_request_id.saturating_add(1);
         match kind {
             RelationRequestKind::Preview => {
-                let boundary = if forward
+                let boundary = if forward && tab.related.is_none()
                     && tab.descriptor.kind == CatalogKind::Table
                     // A commit can change the last key without reloading the preview.
                     && tab.edit.as_ref().is_none_or(|edit| edit.display_revision == 0)
@@ -293,7 +322,10 @@ impl App {
                     .into_iter()
                     .chain([match boundary {
                         Some(key) => Command::LoadRelationPreviewAfter(request, key),
-                        None => Command::LoadRelationPreview(request),
+                        None => match &tab.related {
+                            Some(filter) => Command::LoadRelatedPreview(request, filter.clone()),
+                            None => Command::LoadRelationPreview(request),
+                        },
                     }])
                     .collect()
             }
@@ -732,6 +764,15 @@ impl App {
                 tab.short_page_offsets.record(tab.pagination);
                 tab.data_revision = tab.data_revision.wrapping_add(1);
                 tab.loaded_request = Some(Box::new(request.clone()));
+                let cleared = tab.clear_related_request.take() == Some(request.request_id);
+                if cleared {
+                    tab.related = None;
+                }
+                if let Some(origin) = tab.related_origin.take()
+                    && self.active_tab == tab_index
+                {
+                    self.navigation_history.push(*origin);
+                }
                 tab.grid.selection_anchor = None;
                 tab.grid.selected_row = 0;
                 tab.grid.row_offset = 0;
@@ -743,6 +784,12 @@ impl App {
                         scope: request.scope.clone(),
                     },
                 });
+                if cleared && self.active_tab == tab_index {
+                    self.notify_info(
+                        "Related rows",
+                        "Relationship removed. Results now include all rows matching your WHERE.",
+                    );
+                }
             }
             (RelationRequestKind::Ddl, Ok(RelationSnapshot::Ddl(snapshot))) => {
                 if matches!(&tab.ddl, RelationLoad::Loading { request: pending, .. } if pending == &request)
@@ -780,6 +827,8 @@ impl App {
                 }
             }
             (RelationRequestKind::Preview, Err(message)) => {
+                tab.related_origin = None;
+                tab.clear_related_request = None;
                 if let RelationLoad::Loading {
                     previous,
                     request: pending,
@@ -849,6 +898,13 @@ impl App {
             && (self.sessions.get_by_identity(request.connection).is_some()
                 || self.connection.active_identity() == Some(request.connection))
             && tab.descriptor.key == request.relation
+            && tab.related.as_ref().is_none_or(|filter| {
+                self.profiles.iter().any(|p| {
+                    p.id == request.connection.profile_id
+                        && p.catalog_scope == request.scope
+                        && crate::db::relationships::in_scope(&filter.source, &p.catalog_scope)
+                })
+            })
             && match request.kind {
                 RelationRequestKind::Preview => {
                     matches!(&tab.data, RelationLoad::Loading { request: pending, .. } if pending == request)

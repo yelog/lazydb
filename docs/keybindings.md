@@ -754,6 +754,7 @@ cannot be parsed.
 | `gg/G`, `H/M/L`, page controls | Move rows and viewport |
 | `Enter` | Open Record View for the selected row |
 | `gf` | Follow the selected foreign-key cell to the referenced relation |
+| `gF` | Browse Related Rows for the current row, including incoming references on SQLite and PostgreSQL |
 | `y` | Copy current cell to the clipboard |
 | `Y` | Copy current row as TSV |
 | `f` | View selected cell as formatted JSON |
@@ -776,6 +777,21 @@ review it before committing. This shortcut is unavailable in MongoDB collections
 When the selected column belongs to more than one foreign key, `gf` opens a
 selector. Use `j/k` or the arrow keys to move, `Enter` to follow the selected
 relation, and `Esc` or `q` to cancel.
+
+In Relation Data browse mode, press `gF` or choose `F2` → `>Related Rows` (外键,
+关联行). `→` lists tables this row references and `←` lists tables that reference
+it. SQLite and PostgreSQL support both directions. MySQL, MariaDB, TiDB and
+SQL Server support outgoing references. Each constraint has its own entry.
+Use `/` to search loaded entries, then `Enter` to finish searching. Choose
+**Continue searching** for another catalog page, even if the last page
+was empty. A NULL or missing key disables the corresponding entry.
+
+Each jump opens a session-only tab. The FK line shows the column mapping.
+WHERE further narrows the relationship. `F2` → `>Clear Relationship Filter`
+broadens the results to all rows matching your WHERE. Export is limited to
+loaded rows while a relationship filter is active. Finish pending edits and
+transactions in both tables before navigating. `F2` → `>back` returns to the
+previous tab without rerunning its query.
 
 `y` copies the current cell immediately. `Y` copies the current row as TSV.
 `[` and `]` are prefixes for tab navigation.

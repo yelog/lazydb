@@ -1782,6 +1782,12 @@ pub enum Action {
     GridAlignSelectedRow(crate::model::tab::GridRowAlignment),
     GridViewportChanged(crate::model::tab::DataGridViewport),
     FollowForeignKey,
+    RelatedRows,
+    RelatedRowsSearch(Option<char>),
+    RelatedRowsLoaded {
+        id: Uuid,
+        result: Result<crate::db::relationships::LookupResult, String>,
+    },
     OpenRecordView,
     ToggleRecordViewMode,
     RecordViewMoveFields(isize),
@@ -2129,6 +2135,11 @@ pub enum Command {
         baseline: Option<CatalogObjectDefinition>,
     },
     ExecuteCatalogMutation(CatalogMutationPlan),
+    LookupRelationships(crate::db::relationships::Lookup),
+    LoadRelatedPreview(
+        crate::model::relation::RelationRequest,
+        std::sync::Arc<crate::model::related_rows::RelatedFilter>,
+    ),
     LoadRelationPreview(crate::model::relation::RelationRequest),
     LoadRelationPreviewAfter(
         crate::model::relation::RelationRequest,

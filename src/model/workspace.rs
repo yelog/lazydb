@@ -232,6 +232,7 @@ pub enum Overlay {
     TransactionMenu {
         selected: usize,
     },
+    RelatedRows(Box<super::related_rows::Picker>),
     ForeignKeySelector {
         candidates: Vec<ForeignKeySelectorOption>,
         selected: usize,

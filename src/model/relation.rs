@@ -234,6 +234,11 @@ pub struct RelationTab {
     pub(crate) loaded_request: Option<Box<RelationRequest>>,
     pub grid: DataGridState,
     pub query: RelationQueryState,
+    /// A relationship jump stays separate from ordinary tabs after its filter is cleared.
+    pub(crate) session_only: bool,
+    pub related: Option<std::sync::Arc<super::related_rows::RelatedFilter>>,
+    pub(crate) clear_related_request: Option<u64>,
+    pub(crate) related_origin: Option<Box<super::navigation::WorkspaceLocation>>,
     pub edit: Option<RelationEditSession>,
     /// The BSON documents behind the DATA grid rows of a MongoDB collection, in
     /// grid order. The grid only keeps the mapped `CellValue`s, so the modal
@@ -416,6 +421,10 @@ impl RelationTab {
             data_revision: 0,
             loaded_request: None,
             grid: DataGridState::default(),
+            session_only: false,
+            related: None,
+            clear_related_request: None,
+            related_origin: None,
             query: RelationQueryState {
                 capability: crate::model::data_query::DataQueryCapability::Relation,
                 ..RelationQueryState::default()

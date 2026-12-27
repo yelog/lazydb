@@ -999,7 +999,19 @@ impl SqliteAdapter {
         &self,
         relation: &CatalogId,
         options: &crate::model::relation::RelationPreviewOptions,
+        page: crate::model::pagination::PageRequest,
+    ) -> Result<crate::db::RelationPreview, DatabaseError> {
+        self.preview_bound(relation, &self.catalog_scope, options, page, &[])
+            .await
+    }
+
+    pub(super) async fn preview_bound(
+        &self,
+        relation: &CatalogId,
+        scope: &CatalogScope,
+        options: &crate::model::relation::RelationPreviewOptions,
         mut page: crate::model::pagination::PageRequest,
+        keys: &[CellValue],
     ) -> Result<crate::db::RelationPreview, DatabaseError> {
         let _permit = self.acquire_operation().await?;
         let target = CatalogTarget::RelationChildren {
@@ -1013,7 +1025,7 @@ impl SqliteAdapter {
         let (schema, name, _) = self
             .verified_relation_id(&mut connection, relation, &target)
             .await?;
-        if !self.catalog_scope.allows_schema(&self.database, &schema) {
+        if !scope.allows_schema(&self.database, &schema) {
             return Err(catalog_target_not_found(&target));
         }
         let origin = self.export_origin(&mut connection).await;
@@ -1055,10 +1067,17 @@ impl SqliteAdapter {
         append_preview_options(&mut base_sql, options);
         let total = if page.resolve_total {
             let count_sql = relation_count_sql(&base_sql);
-            let count = sqlx::query_scalar::<_, i64>(AssertSqlSafe(count_sql))
+            let mut count_query = sqlx::query(AssertSqlSafe(count_sql));
+            for value in keys {
+                count_query = bind_cell(count_query, value)
+                    .map_err(|e| DatabaseError::configuration(e.to_string()))?;
+            }
+            let count: i64 = count_query
                 .fetch_one(&mut *connection)
                 .await
-                .map_err(|e| DatabaseError::from_sqlx(e, ErrorCategory::Sql))?;
+                .map_err(|e| DatabaseError::from_sqlx(e, ErrorCategory::Sql))?
+                .try_get(0)
+                .map_err(decode_error)?;
             let total = u64::try_from(count).map_err(|_| {
                 DatabaseError::configuration("SQLite returned an invalid relation row count")
             })?;
@@ -1086,6 +1105,10 @@ impl SqliteAdapter {
             .collect();
         preview.prepared_metadata(columns);
         let mut query = statement.query();
+        for value in keys {
+            query =
+                bind_cell(query, value).map_err(|e| DatabaseError::configuration(e.to_string()))?;
+        }
         if let Some((_, key)) = boundary {
             query = query.bind(key);
         }

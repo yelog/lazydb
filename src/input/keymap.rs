@@ -1202,6 +1202,22 @@ impl Keymap {
                 _ => None,
             };
         }
+        if let Some(Overlay::RelatedRows(picker)) = &app.overlay {
+            self.pending = None;
+            return match event.code {
+                KeyCode::Esc => Some(Action::CancelForeignKeySelector),
+                KeyCode::Enter => Some(Action::ConfirmForeignKeySelector),
+                KeyCode::Backspace if picker.searching => Some(Action::RelatedRowsSearch(None)),
+                KeyCode::Char(c) if picker.searching && !c.is_control() => {
+                    Some(Action::RelatedRowsSearch(Some(c)))
+                }
+                KeyCode::Char('/') => Some(Action::RelatedRowsSearch(None)),
+                KeyCode::Char('q') => Some(Action::CancelForeignKeySelector),
+                KeyCode::Down | KeyCode::Char('j') => Some(Action::MoveForeignKeySelector(1)),
+                KeyCode::Up | KeyCode::Char('k') => Some(Action::MoveForeignKeySelector(-1)),
+                _ => None,
+            };
+        }
         if matches!(app.overlay, Some(Overlay::ForeignKeySelector { .. })) {
             self.pending = None;
             return match event.code {
@@ -4648,7 +4664,7 @@ fn map_pending(
             && matches!(event.code, KeyCode::Char('R' | 'Y')))
         || (pending == Pending::Goto
             && event.modifiers == KeyModifiers::SHIFT
-            && event.code == KeyCode::Char('T'))
+            && matches!(event.code, KeyCode::Char('T' | 'F')))
         || matches!(pending, Pending::Window { .. });
     if pending == Pending::Leader {
         let sequence = [KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE), event];
@@ -4694,6 +4710,19 @@ fn map_pending(
             );
             crate::model::workspace::redis_pane_resize(app.focus, keys_focused, operator, count)
                 .map(Action::ResizePane)
+        }
+        (Pending::Goto, KeyCode::Char('F'))
+            if is_relation_data_focus(app)
+                && relation_grid_is_browse(app)
+                && app.selected_export_rows().is_none()
+                && bindings
+                    .matching_command(&[
+                        KeyEvent::new(KeyCode::Char('g'), KeyModifiers::NONE),
+                        KeyEvent::new(KeyCode::Char('F'), KeyModifiers::NONE),
+                    ])
+                    .is_none() =>
+        {
+            Some(Action::RelatedRows)
         }
         (Pending::Goto, KeyCode::Char('f'))
             if is_relation_data_focus(app) && relation_grid_is_browse(app) =>

@@ -423,15 +423,27 @@ fn follow_foreign_key_opens_referenced_relation_with_composite_filter() {
     app.active_tab = app.tabs.len() - 1;
     app.focus = lazydb::model::workspace::Focus::Results;
 
-    app.update(Action::FollowForeignKey);
+    let commands = app.update(Action::FollowForeignKey);
+    assert_eq!(
+        commands
+            .iter()
+            .filter(|c| matches!(c, Command::LoadRelatedPreview(_, _)))
+            .count(),
+        1
+    );
+    assert!(!commands.iter().any(|c| matches!(
+        c,
+        Command::LoadRelationPreview(_) | Command::LoadRelationPreviewAfter(_, _)
+    )));
 
     let WorkspaceTab::Relation(tab) = &app.tabs[app.active_tab] else {
         panic!("expected referenced relation tab")
     };
     assert_eq!(tab.descriptor.qualified_name.object, "parent");
+    assert_eq!(tab.query.where_input.value(), "");
     assert_eq!(
-        tab.query.where_input.value(),
-        "\"tenant_id\" = 7 AND \"parent_id\" = 42"
+        tab.related.as_ref().unwrap().candidate.referenced_columns,
+        ["tenant_id", "parent_id"]
     );
 }
 
@@ -666,7 +678,11 @@ fn follow_foreign_key_selects_second_candidate_and_filters_the_selected_target()
         panic!("expected the selected referenced relation tab")
     };
     assert_eq!(tab.descriptor.qualified_name.object, "accounts");
-    assert_eq!(tab.query.where_input.value(), "\"id\" = 42");
+    assert_eq!(tab.query.where_input.value(), "");
+    assert_eq!(
+        tab.related.as_ref().unwrap().candidate.referenced_columns,
+        ["id"]
+    );
 }
 
 #[test]
@@ -883,7 +899,11 @@ fn follow_foreign_key_retries_after_relation_metadata_finishes_loading() {
         panic!("expected referenced relation tab")
     };
     assert_eq!(tab.descriptor.qualified_name.object, "parent");
-    assert_eq!(tab.query.where_input.value(), "\"id\" = 42");
+    assert_eq!(tab.query.where_input.value(), "");
+    assert_eq!(
+        tab.related.as_ref().unwrap().candidate.referenced_columns,
+        ["id"]
+    );
 }
 
 #[test]

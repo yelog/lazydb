@@ -1,5 +1,8 @@
 use super::*;
-use crate::db::catalog::{ForeignKeyLink, LinkPage, LinkRequest};
+use crate::db::{
+    catalog::LinkRequest,
+    relationships::{in_scope, supports_incoming},
+};
 use rmcp::schemars;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
@@ -70,66 +73,6 @@ fn cursor_for(binding: &[u8], table: u32, edge: u32) -> String {
     format!("{table}.{edge}.{:x}", hash.finalize())
 }
 
-fn in_scope(name: &QualifiedName, profile: &ConnectionProfile) -> bool {
-    let (Some(db), Some(schema)) = (&name.database, &name.schema) else {
-        return false;
-    };
-    profile.catalog_scope.allows_schema(db, schema)
-}
-
-async fn outgoing_links(
-    connection: &DatabaseConnection,
-    profile: &ConnectionProfile,
-    hit: &CatalogEntry,
-    request: LinkRequest,
-) -> Result<LinkPage, AgentError> {
-    let mut query = children_request(hit, profile);
-    let mut links = Vec::new();
-    loop {
-        let children = connection
-            .load_catalog_page(&query)
-            .await
-            .map_err(database_error)?;
-        for entry in children.entries {
-            if let CatalogMetadata::Constraint(ConstraintMetadata::ForeignKey {
-                columns,
-                referenced_relation,
-                referenced_columns,
-            }) = entry.metadata
-                && in_scope(&referenced_relation, profile)
-            {
-                links.push(ForeignKeyLink {
-                    constraint: entry.qualified_name.object,
-                    from: hit.qualified_name.clone(),
-                    to: referenced_relation,
-                    column_pairs: (!columns.is_empty()
-                        && columns.len() == referenced_columns.len())
-                    .then(|| columns.into_iter().zip(referenced_columns).collect()),
-                });
-            }
-        }
-        let Some(cursor) = children.next_cursor else {
-            break;
-        };
-        query.key.cursor = Some(cursor);
-        query.key.request_id += 1;
-    }
-    links.sort_by(|a, b| a.constraint.cmp(&b.constraint));
-    let revision = format!(
-        "{:x}",
-        Sha256::digest(serde_json::to_vec(&links).expect("foreign key metadata"))
-    );
-    Ok(LinkPage {
-        revision,
-        links: links
-            .into_iter()
-            .skip(request.edge_offset as usize)
-            .take(request.limit + 1)
-            .collect(),
-        next_table: None,
-    })
-}
-
 fn too_large() -> AgentError {
     AgentError {
         code: AgentErrorCode::ResultTooLarge,
@@ -166,7 +109,7 @@ pub(in crate::agent) async fn relationships(
     let (table_offset, edge_offset) = offsets(cursor)?;
     let hit = exact_relation(connection, profile, name).await?;
     target.schema = hit.qualified_name.schema.clone();
-    if !in_scope(&hit.qualified_name, profile) {
+    if !in_scope(&hit.qualified_name, &profile.catalog_scope) {
         return Err(AgentError {
             code: AgentErrorCode::ObjectNotFound,
             message: "Relation is outside the selected scope.".into(),
@@ -179,38 +122,22 @@ pub(in crate::agent) async fn relationships(
         edge_offset,
         limit,
     };
-    let supports_incoming = matches!(
-        connection,
-        DatabaseConnection::Postgres(_) | DatabaseConnection::Sqlite(_)
-    );
     let coverage = RelationshipCoverage {
         outgoing: request
             .outgoing
             .then(|| MetadataStatus::for_driver(profile.kind).foreign_keys),
-        incoming: request.incoming.then_some(if supports_incoming {
-            Coverage::Complete
-        } else {
-            Coverage::Unsupported
-        }),
+        incoming: request
+            .incoming
+            .then_some(if supports_incoming(profile.kind) {
+                Coverage::Complete
+            } else {
+                Coverage::Unsupported
+            }),
     };
-    let page = match connection {
-        DatabaseConnection::Sqlite(db) => db
-            .foreign_key_links(&hit, &profile.catalog_scope, request)
-            .await
-            .map_err(database_error)?,
-        DatabaseConnection::Postgres(db) => db
-            .foreign_key_links(&hit, &profile.catalog_scope, request)
-            .await
-            .map_err(database_error)?,
-        _ if coverage.outgoing == Some(Coverage::Complete) => {
-            outgoing_links(connection, profile, &hit, request).await?
-        }
-        _ => LinkPage {
-            revision: String::new(),
-            links: Vec::new(),
-            next_table: None,
-        },
-    };
+    let page = connection
+        .relationship_page(&hit, &profile.catalog_scope, request)
+        .await
+        .map_err(database_error)?;
     let binding = serde_json::to_vec(&(
         &target,
         &hit.id,

@@ -693,3 +693,331 @@ fn refreshing_loading_relation_cancels_exact_previous_request_first() {
         lazydb::action::Command::LoadRelationPreview(next)
     ] if previous == &pending && next.request_id == 1));
 }
+
+#[tokio::test]
+async fn related_rows_bind_composite_keys_through_paging_refresh_and_back() {
+    use lazydb::{
+        action::Command,
+        commands::{CommandContext, CommandId},
+        db::{DatabaseConnection, catalog::QualifiedName, value::CellValue},
+        model::{
+            pagination::{PageRequest, PageSize, TotalRows},
+            workspace::{Focus, Overlay},
+        },
+    };
+    let temp = TempDir::new().unwrap();
+    let profile = lazydb::profile::import_connection_url(
+        &format!("sqlite://{}", temp.path().join("rows.db").display()),
+        None,
+    )
+    .unwrap()
+    .profile;
+    let profile_id = profile.id;
+    let database = profile
+        .database
+        .clone()
+        .unwrap_or_else(|| ":memory:".into());
+    let db = DatabaseConnection::connect(&profile, None).await.unwrap();
+    // Children use a different collation. Reverse lookup must use the parent
+    // key's rules both when paging and when counting the last page.
+    db.execute("CREATE TABLE customers(code TEXT COLLATE NOCASE, tenant INTEGER, PRIMARY KEY(tenant,code));
+        CREATE TABLE orders(n INTEGER PRIMARY KEY, customer_id TEXT, tenant INTEGER, FOREIGN KEY (tenant,customer_id) REFERENCES customers(tenant,code));
+        INSERT INTO customers VALUES('a;--b''',7),('a;--b''',9);
+        WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM seq WHERE n<24)
+        INSERT INTO orders SELECT n,CASE WHEN n%2=0 THEN 'A;--B''' ELSE 'a;--b''' END,7 FROM seq;
+        INSERT INTO orders VALUES(99,'a;--b''',9);").await.unwrap();
+    let source_id = CatalogId::new(
+        profile_id,
+        CatalogKind::Table,
+        [database.as_str(), "main", "customers"],
+    );
+    let options = lazydb::model::relation::RelationPreviewOptions {
+        where_clause: Some("tenant = 7".into()),
+        order_by_clause: None,
+    };
+    let snapshot = db
+        .preview_relation(&source_id, &options, PageRequest::first(PageSize::Ten))
+        .await
+        .unwrap();
+    db.close().await;
+    let (sender, mut receiver) = mpsc::unbounded_channel();
+    let mut runtime = Runtime::new(
+        vec![profile.clone()],
+        HashSet::new(),
+        Default::default(),
+        None,
+        ProfileStore::new(temp.path().join("connections.toml")),
+        Arc::new(NativeSecretStore),
+        sender,
+    );
+    let mut app = App::new(vec![profile.clone()]);
+    for command in app.update(Action::RequestConnect(profile_id)) {
+        runtime.dispatch(command);
+    }
+    let event = timeout(Duration::from_secs(5), receiver.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        matches!(event, Action::ConnectionSucceeded { .. }),
+        "{event:?}"
+    );
+    app.update(event);
+    let connection = app.connection.active_identity().unwrap();
+    let mut source = RelationTab::with_descriptor(
+        RelationDescriptor {
+            key: RelationKey {
+                profile_id,
+                object_id: source_id,
+            },
+            qualified_name: QualifiedName {
+                database: Some(database),
+                schema: Some("main".into()),
+                object: "customers".into(),
+            },
+            title: "customers".into(),
+            kind: CatalogKind::Table,
+        },
+        RelationView::Data,
+    );
+    source.grid.selected_column = 1;
+    source.grid.column_offset = 1;
+    source.query.submitted = options;
+    source.query.where_input.set("tenant = 7");
+    source.data = RelationLoad::Ready(OwnedSnapshot::new(
+        snapshot,
+        connection,
+        profile.catalog_scope.clone(),
+    ));
+    let source_tab = source.id;
+    app.tabs.push(WorkspaceTab::Relation(source));
+    app.active_tab = app.tabs.len() - 1;
+    app.focus = Focus::Results;
+
+    // Reject a response after the cursor moved.
+    let mut commands = app.update(Action::RelatedRows);
+    assert!(matches!(
+        commands.as_slice(),
+        [Command::LookupRelationships(_)]
+    ));
+    runtime.dispatch(commands.pop().unwrap());
+    let first = timeout(Duration::from_secs(5), receiver.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    if let WorkspaceTab::Relation(t) = &mut app.tabs[app.active_tab] {
+        t.grid.selected_column = 0;
+    }
+    app.update(first);
+    assert!(app.overlay.is_none());
+    if let WorkspaceTab::Relation(t) = &mut app.tabs[app.active_tab] {
+        t.grid.selected_column = 1;
+    }
+    let mut commands = app.update(Action::ExecuteSemanticCommand {
+        id: CommandId::RelatedRows,
+        context: CommandContext {
+            tab_id: Some(source_tab),
+            ..Default::default()
+        },
+    });
+    runtime.dispatch(commands.pop().unwrap());
+    let response = timeout(Duration::from_secs(5), receiver.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    app.update(response);
+    let Some(Overlay::RelatedRows(picker)) = &app.overlay else {
+        panic!("picker missing")
+    };
+    assert_eq!(picker.choices.len(), 1, "{picker:?}");
+    assert!(picker.choices[0].incoming);
+    assert_eq!(
+        picker.choices[0].candidate.source_columns,
+        ["tenant", "code"]
+    );
+    let mut commands = app.update(Action::ConfirmForeignKeySelector);
+    assert!(matches!(
+        commands.as_slice(),
+        [Command::LookupRelationships(_)]
+    ));
+    runtime.dispatch(commands.pop().unwrap());
+    let resolved = timeout(Duration::from_secs(5), receiver.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    let commands = app.update(resolved);
+    assert_eq!(
+        commands
+            .iter()
+            .filter(|c| matches!(c, Command::LoadRelatedPreview(_, _)))
+            .count(),
+        1
+    );
+    assert!(!commands.iter().any(|c| matches!(
+        c,
+        Command::LoadRelationPreview(_) | Command::LoadRelationPreviewAfter(_, _)
+    )));
+    let mut commands = commands;
+    for step in 0..6 {
+        let request = commands
+            .into_iter()
+            .find(|c| matches!(c, Command::LoadRelatedPreview(_, _)))
+            .unwrap();
+        runtime.dispatch(request);
+        let read = timeout(Duration::from_secs(5), receiver.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let Action::RelationSucceeded { snapshot, .. } = &read else {
+            panic!("{read:?}")
+        };
+        let RelationSnapshot::Preview(preview) = snapshot.as_ref() else {
+            panic!()
+        };
+        assert!(
+            preview
+                .sql
+                .contains("EXISTS (SELECT 1 FROM \"main\".\"customers\""),
+            "{}",
+            preview.sql
+        );
+        assert_eq!(preview.sql.matches(" = ?").count(), 2, "{}", preview.sql);
+        assert!(!preview.sql.contains("a;--b"));
+        let rows = &preview.result.result_sets[0].rows;
+        assert!(!rows.is_empty() && rows.iter().all(|row| row[2] == CellValue::Integer(7)));
+        if step == 3 {
+            assert_eq!(preview.pagination.total, TotalRows::Exact(24));
+            assert_eq!(rows.len(), 4);
+        }
+        if step == 5 {
+            assert!(preview.sql.contains("AND (n = 1 OR n = 99)"));
+            assert_eq!(rows.len(), 1);
+        }
+        app.update(read);
+        commands = match step {
+            0 => app.update(Action::SetRelationPageSize(PageSize::Ten)),
+            1 => app.update(Action::RelationNextPage),
+            2 => app.update(Action::RelationLastPage),
+            3 => app.update(Action::RelationPreviousPage),
+            4 => {
+                let WorkspaceTab::Relation(t) = &mut app.tabs[app.active_tab] else {
+                    panic!()
+                };
+                t.query.where_input.set("n = 1 OR n = 99");
+                t.query.order_by_input.set("n DESC");
+                app.update(Action::SubmitDataQuery)
+            }
+            _ => Vec::new(),
+        };
+    }
+    let WorkspaceTab::Relation(t) = &app.tabs[app.active_tab] else {
+        panic!()
+    };
+    let relation_tab = t.id;
+    let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(145, 38)).unwrap();
+    terminal
+        .draw(|frame| lazydb::ui::render(frame, &app))
+        .unwrap();
+    let buffer = terminal.backend().buffer();
+    let lines = (0..38)
+        .map(|y| {
+            (0..145)
+                .map(|x| buffer[(x, y)].symbol())
+                .collect::<String>()
+        })
+        .collect::<Vec<_>>();
+    assert!(lines.iter().any(|line| line.contains("FK · main.customers (tenant, code) ← (tenant, customer_id)")), "{lines:#?}");
+    assert!(
+        lines
+            .iter()
+            .any(|line| line.contains("DATA") && line.contains("DDL"))
+    );
+    let applied = t.query.submitted.clone();
+    let filter = t.related.clone().unwrap();
+    let assert_session_only = |app: &App| {
+        let snapshot = app.workspace_snapshot();
+        let saved = |id| {
+            snapshot.profiles.iter().flat_map(|p| &p.tabs).any(|tab| {
+                matches!(tab, lazydb::persistence::workspace::PersistedTab::Relation(t) if t.id == id)
+            })
+        };
+        assert!(saved(source_tab));
+        assert!(!saved(relation_tab));
+    };
+    assert_session_only(&app);
+    // Keep the relationship and user WHERE until an unfiltered replacement succeeds.
+    // Simulate a completion that races a cancel, then a failed read, then success.
+    for attempt in 0..3 {
+        let commands = app.update(Action::ExecuteSemanticCommand {
+            id: CommandId::ClearRelatedFilter,
+            context: CommandContext {
+                tab_id: Some(relation_tab),
+                ..Default::default()
+            },
+        });
+        let [Command::LoadRelationPreview(request)] = commands.as_slice() else {
+            panic!("expected a preview without relationship bindings");
+        };
+        assert_eq!(request.options, applied);
+        assert_eq!(request.connection, connection);
+        assert_session_only(&app);
+        let WorkspaceTab::Relation(t) = &app.tabs[app.active_tab] else {
+            panic!()
+        };
+        assert_eq!(t.related.as_ref(), Some(&filter));
+        if attempt == 1 {
+            app.update(Action::RelationFailed {
+                request: request.clone(),
+                message: "preview unavailable".into(),
+            });
+        } else {
+            runtime.dispatch(Command::LoadRelationPreview(request.clone()));
+            let result = timeout(Duration::from_secs(5), receiver.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(matches!(&result, Action::RelationSucceeded { snapshot, .. }
+                if matches!(&**snapshot, RelationSnapshot::Preview(p)
+                    if p.result.result_sets[0].rows.len() == 2)));
+            if attempt == 0 {
+                app.update(Action::CancelActiveRelationRequest);
+            }
+            app.update(result);
+        }
+        assert_session_only(&app);
+        let WorkspaceTab::Relation(t) = &app.tabs[app.active_tab] else {
+            panic!()
+        };
+        assert_eq!(t.query.submitted, applied);
+        if attempt == 2 {
+            assert!(t.related.is_none());
+            assert!(matches!(t.data, RelationLoad::Ready(_)));
+            break;
+        }
+        assert_eq!(t.related.as_ref(), Some(&filter));
+        let commands = app.update(Action::RefreshActiveRelation);
+        assert!(matches!(commands.as_slice(),
+            [Command::LoadRelatedPreview(r, f)] if r.options == applied && f == &filter));
+        runtime.dispatch(commands.into_iter().next().unwrap());
+        let result = timeout(Duration::from_secs(5), receiver.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        app.update(result);
+    }
+    assert!(
+        app.update(Action::ExecuteSemanticCommand {
+            id: CommandId::ReturnToPreviousLocation,
+            context: CommandContext::default()
+        })
+        .is_empty()
+    );
+    let WorkspaceTab::Relation(t) = &app.tabs[app.active_tab] else {
+        panic!()
+    };
+    assert_eq!(t.id, source_tab);
+    assert_eq!(t.grid.selected_column, 1);
+    assert_eq!(t.grid.column_offset, 1);
+    assert_eq!(t.query.where_input.value(), "tenant = 7");
+    runtime.shutdown().await;
+}

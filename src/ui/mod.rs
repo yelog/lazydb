@@ -32,6 +32,7 @@ pub(crate) mod redis_dashboard;
 pub mod redis_object_editor;
 pub mod redis_table_editor;
 pub mod redis_value;
+mod related_rows;
 pub mod relation;
 mod result_export;
 pub(crate) mod scrollbar;
@@ -1930,7 +1931,9 @@ fn overlay_key(overlay: &Overlay) -> animation::OverlayKey {
         Overlay::RelationTransactionConfirm(_) => animation::OverlayKey::RelationTransactionConfirm,
         Overlay::ClearTransactionOutcome { .. } => animation::OverlayKey::ClearTransactionOutcome,
         Overlay::TransactionMenu { .. } => animation::OverlayKey::TransactionMenu,
-        Overlay::ForeignKeySelector { .. } => animation::OverlayKey::TransactionMenu,
+        Overlay::RelatedRows(_) | Overlay::ForeignKeySelector { .. } => {
+            animation::OverlayKey::TransactionMenu
+        }
         Overlay::TargetSelector { .. } => animation::OverlayKey::TargetSelector,
         Overlay::DatabaseSelector(_) => animation::OverlayKey::DatabaseSelector,
         Overlay::DeleteConsole { .. } => animation::OverlayKey::DeleteConsole,
@@ -5809,6 +5812,9 @@ fn render_overlay(
         }
         Overlay::TransactionMenu { selected } => {
             render_transaction_menu(frame, area, app, *selected, theme, state);
+        }
+        Overlay::RelatedRows(picker) => {
+            related_rows::render(frame, area, app, picker, theme, state)
         }
         Overlay::ForeignKeySelector {
             candidates,

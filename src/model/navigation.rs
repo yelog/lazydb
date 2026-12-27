@@ -12,6 +12,19 @@ pub struct WorkspaceLocation {
     pub tab_id: Uuid,
     pub target: Option<ExecutionTarget>,
     pub title: String,
+    pub(crate) relation: Option<Box<RelationPosition>>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct RelationPosition {
+    pub page: u64,
+    pub revision: u64,
+    pub edit_revision: u64,
+    pub row: usize,
+    pub column: String,
+    pub row_offset: usize,
+    pub column_offset: usize,
+    pub fingerprint: u64,
 }
 
 impl WorkspaceLocation {
@@ -23,6 +36,7 @@ impl WorkspaceLocation {
                 .as_console()
                 .and_then(|console| console.execution_target.clone()),
             title: tab.title().to_owned(),
+            relation: None,
         }
     }
 }
@@ -34,9 +48,11 @@ pub struct NavigationHistory {
 
 impl NavigationHistory {
     pub fn push(&mut self, location: WorkspaceLocation) {
-        if self.back.back().is_some_and(|previous| {
-            previous.profile_id == location.profile_id && previous.tab_id == location.tab_id
-        }) {
+        if let Some(previous) = self.back.back_mut()
+            && previous.profile_id == location.profile_id
+            && previous.tab_id == location.tab_id
+        {
+            *previous = location;
             return;
         }
         if self.back.len() == HISTORY_LIMIT {

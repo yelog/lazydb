@@ -20,6 +20,8 @@ pub enum CommandId {
     OpenConsoleManager,
     NewTemporaryConsole,
     NewConsole,
+    RelatedRows,
+    ClearRelatedFilter,
     OpenRelation,
     ShowRelationDdl,
     FormatSql,
@@ -89,6 +91,8 @@ pub enum UserIntent {
         profile_id: Option<Uuid>,
         target: Option<ExecutionTarget>,
     },
+    RelatedRows,
+    ClearRelatedFilter,
     OpenRelation {
         catalog_id: CatalogId,
         view: crate::model::relation::RelationView,
@@ -206,6 +210,26 @@ pub const COMMANDS: &[CommandSpec] = &[
         title: "New Console",
         aliases: &["create console", "new sql editor"],
         category: "Console",
+    },
+    CommandSpec {
+        id: CommandId::RelatedRows,
+        title: "Related Rows",
+        aliases: &[
+            "foreign key",
+            "incoming",
+            "outgoing",
+            "关联行",
+            "外键",
+            "引用",
+            "被引用",
+        ],
+        category: "Navigation",
+    },
+    CommandSpec {
+        id: CommandId::ClearRelatedFilter,
+        title: "Clear Relationship Filter (expand results)",
+        aliases: &["clear related filter", "清除关联筛选", "扩大范围"],
+        category: "Navigation",
     },
     CommandSpec {
         id: CommandId::OpenRelation,
@@ -336,6 +360,7 @@ pub fn command_for_help(id: crate::help::HelpShortcutId) -> Option<CommandId> {
         Help::RunAllSql => CommandId::RunBuffer,
         Help::CloseTab => CommandId::CloseTab,
         Help::OpenSqlEditors => CommandId::OpenConsoleManager,
+        Help::RelatedRows => CommandId::RelatedRows,
         Help::ExplorerPreview => CommandId::OpenRelation,
         Help::ExplorerDdl => CommandId::ShowRelationDdl,
         Help::EditorFormat => CommandId::FormatSql,
@@ -397,6 +422,8 @@ pub fn intent_for_command(id: CommandId, context: &CommandContext) -> Option<Use
             profile_id: context.profile_id,
             target: context.target.clone(),
         },
+        CommandId::RelatedRows => UserIntent::RelatedRows,
+        CommandId::ClearRelatedFilter => UserIntent::ClearRelatedFilter,
         CommandId::OpenRelation | CommandId::ShowRelationDdl => {
             let view = if id == CommandId::OpenRelation {
                 crate::model::relation::RelationView::Data
@@ -432,6 +459,9 @@ pub fn intent_for_command(id: CommandId, context: &CommandContext) -> Option<Use
 
 pub fn availability(id: CommandId, context: &CommandContext) -> CommandAvailability {
     match id {
+        CommandId::RelatedRows | CommandId::ClearRelatedFilter if context.tab_id.is_none() => {
+            CommandAvailability::Disabled("Select a row in Relation Data")
+        }
         CommandId::CopyAs
         | CommandId::ExportResults
         | CommandId::RunStatement

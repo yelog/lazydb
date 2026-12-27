@@ -1081,6 +1081,34 @@ fn render_data(
     let Some(WorkspaceTab::Relation(tab)) = app.tabs.get(app.active_tab) else {
         return;
     };
+    let area = if let Some(filter) = &tab.related
+        && area.height > 1
+    {
+        let candidate = &filter.candidate;
+        let source = filter
+            .source
+            .schema
+            .iter()
+            .chain(std::iter::once(&filter.source.object))
+            .cloned()
+            .collect::<Vec<_>>()
+            .join(".");
+        let label = format!(
+            " FK · {source} ({}) {} ({}) · {} · F2 clear expands rows",
+            candidate.source_columns.join(", "),
+            if filter.incoming { "←" } else { "→" },
+            candidate.referenced_columns.join(", "),
+            candidate.constraint_name
+        );
+        frame.render_widget(
+            Paragraph::new(sanitize_terminal_text(&label))
+                .style(Style::new().fg(theme.accent).bg(theme.surface_raised)),
+            Rect::new(area.x, area.y, area.width, 1),
+        );
+        Rect::new(area.x, area.y + 1, area.width, area.height - 1)
+    } else {
+        area
+    };
     let native_rest = app.profiles.iter().any(|profile| {
         profile.id == tab.descriptor.key.profile_id && profile.kind.is_search_rest()
     });

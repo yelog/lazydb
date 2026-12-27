@@ -364,6 +364,7 @@ impl App {
             .filter_map(|tab| {
                 Some(match tab {
                     WorkspaceTab::Sql(tab) => PersistedTab::Console { console_id: tab.id },
+                    WorkspaceTab::Relation(tab) if tab.session_only => return None,
                     WorkspaceTab::Relation(tab) => PersistedTab::Relation(
                         crate::persistence::workspace::PersistedRelationTab {
                             id: tab.id,

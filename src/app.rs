@@ -12,6 +12,7 @@ mod persistence;
 mod query_preview;
 mod query_result_edit;
 mod recovery;
+mod related_rows;
 mod relation_edit;
 mod relations;
 mod result_export;
@@ -68,6 +69,7 @@ use crate::{
             ProfileCatalogDiscovery, ProfileField, ProfileManagerPage, ProfileManagerState,
             ProfileMessageLevel, ProfileOperation,
         },
+        related_rows::Choice as ForeignKeyChoice,
         relation::{
             RelationDescriptor, RelationKey, RelationLoad, RelationRequest, RelationRequestKind,
             RelationSnapshot, RelationTab, RelationView, automatic_relation_column_widths,
@@ -120,30 +122,19 @@ type ForeignKeyCandidate = ForeignKeySelectorOption;
 
 #[derive(Clone, Debug)]
 struct ForeignKeyNavigationContext {
-    tab_id: Uuid,
-    relation_id: crate::db::catalog::CatalogId,
-    selected_row: usize,
-    selected_column: usize,
+    source: crate::model::related_rows::Source,
     selected_column_name: String,
     result_columns: Vec<String>,
+    result_types: Vec<String>,
     row_values: Vec<CellValue>,
 }
 
-#[derive(Clone, Debug)]
-struct PendingForeignKeyRetry {
-    tab_id: Uuid,
-    relation: crate::db::catalog::CatalogId,
-    connection: Option<ConnectionIdentity>,
-    selected_row: usize,
-    selected_column: usize,
-    result_columns: Vec<String>,
-    row_values: Vec<CellValue>,
-}
+type PendingForeignKeyRetry = crate::model::related_rows::Source;
 
 #[derive(Clone, Debug)]
 struct ForeignKeyNavigationTarget {
     relation: crate::db::catalog::CatalogId,
-    where_clause: String,
+    filter: crate::model::related_rows::RelatedFilter,
 }
 
 #[derive(Debug)]
@@ -153,9 +144,8 @@ enum ForeignKeyNavigationError {
     MetadataMissing(Box<PendingForeignKeyRetry>),
     NoForeignKey,
     MultipleForeignKeys(Vec<ForeignKeyCandidate>),
-    NullValue,
     Unsupported(String),
-    TargetMissing(QualifiedName),
+    TargetMissing(Box<ForeignKeyChoice>),
 }
 
 fn foreign_key_candidates(
@@ -3221,6 +3211,7 @@ impl App {
                 crate::model::tab::GridRowAlignment::Bottom,
             )],
             Id::ResultsOpenRecordView | Id::RelationOpenRecordView => vec![Action::OpenRecordView],
+            Id::RelatedRows => vec![Action::RelatedRows],
             Id::RelationFollowForeignKey => vec![Action::FollowForeignKey],
             Id::ResultsCopyCell | Id::RelationCopyCell => vec![Action::CopyGridCell],
             Id::ResultsJsonCell => vec![Action::ViewJsonCell],
@@ -3378,6 +3369,11 @@ impl App {
                 OmniItemAction::Command(CommandId::ReturnToPreviousLocation),
             );
             item.kind = crate::model::omni::OmniItemKind::Action;
+            item.keywords = crate::commands::command(CommandId::ReturnToPreviousLocation)
+                .aliases
+                .iter()
+                .map(|alias| (*alias).to_owned())
+                .collect();
             item.context.profile_id = location.profile_id;
             item.context.target = location.target.clone();
             item.context.tab_id = Some(location.tab_id);
@@ -3397,7 +3393,9 @@ impl App {
                     omni.data_origin.clone()
                 } else if matches!(
                     spec.id,
-                    CommandId::CopyAs
+                    CommandId::RelatedRows
+                        | CommandId::ClearRelatedFilter
+                        | CommandId::CopyAs
                         | CommandId::ExportResults
                         | CommandId::RunStatement
                         | CommandId::RunBuffer
@@ -3423,7 +3421,8 @@ impl App {
                     .collect();
                 item.context = context.clone();
                 item.availability = self
-                    .data_command_availability(spec.id, &context)
+                    .related_availability(spec.id, &context)
+                    .or_else(|| self.data_command_availability(spec.id, &context))
                     .unwrap_or_else(|| crate::commands::availability(spec.id, &context));
                 items.push(item);
             }
@@ -3954,7 +3953,8 @@ impl App {
         use crate::commands::{CommandAvailability, UserIntent};
 
         if let CommandAvailability::Disabled(reason) = self
-            .data_command_availability(id, &context)
+            .related_availability(id, &context)
+            .or_else(|| self.data_command_availability(id, &context))
             .unwrap_or_else(|| crate::commands::availability(id, &context))
         {
             self.notify_warning("Command unavailable", reason);
@@ -4050,6 +4050,8 @@ impl App {
                 }
                 self.update(Action::OpenTransactionControl)
             }
+            UserIntent::RelatedRows => self.update(Action::RelatedRows),
+            UserIntent::ClearRelatedFilter => self.clear_related_filter(),
             UserIntent::ReturnToPreviousLocation => self.return_to_previous_location(),
             UserIntent::SaveSqlFavorite => self.open_save_favorite(),
             UserIntent::SqlFavorites => {
@@ -4203,7 +4205,7 @@ impl App {
         if let Some(index) = self
             .tabs
             .iter()
-            .position(|tab| matches!(tab, WorkspaceTab::Relation(tab) if tab.descriptor.key == key))
+            .position(|tab| matches!(tab, WorkspaceTab::Relation(tab) if tab.descriptor.key == key && !tab.session_only))
         {
             self.active_tab = index;
             if let WorkspaceTab::Relation(tab) = &mut self.tabs[index] {
@@ -4281,6 +4283,9 @@ impl App {
         if let Some(index) = self.tabs.iter().position(|tab| tab.id() == location.tab_id) {
             self.active_tab = index;
             self.normalize_focus();
+            if let Some(position) = &location.relation {
+                self.restore_related_position(position);
+            }
             return Vec::new();
         }
         if location.profile_id.is_some() && location.profile_id != self.active_workspace_profile {
@@ -4441,6 +4446,18 @@ impl App {
     }
 
     fn update_inner(&mut self, action: Action) -> Vec<Command> {
+        if matches!(self.overlay, Some(Overlay::RelatedRows(_)))
+            && matches!(
+                action,
+                Action::RelatedRowsSearch(_)
+                    | Action::MoveForeignKeySelector(_)
+                    | Action::SelectForeignKeySelector(_)
+                    | Action::ConfirmForeignKeySelector
+                    | Action::CancelForeignKeySelector
+            )
+        {
+            return self.related_picker_action(action);
+        }
         if self.pending_redis_leave.is_some()
             && matches!(
                 action,
@@ -4471,6 +4488,7 @@ impl App {
                 Action::OpenOmni
                     | Action::ToggleHelpPanel
                     | Action::HelpPanelSettingsWriteFailed(_)
+                    | Action::RelatedRowsLoaded { .. }
                     | Action::OmniEdit(_)
                     | Action::OmniPaste(_)
                     | Action::OmniMove(_)
@@ -4536,6 +4554,7 @@ impl App {
                         | Action::CopyRecordViewCell
                         | Action::CopyRecordViewRow { .. }
                         | Action::ViewRecordViewValue
+                        | Action::RelatedRows
                         | Action::FollowForeignKey
                         | Action::OpenRecordView
                         | Action::OpenTextDetail(_)
@@ -8056,6 +8075,9 @@ impl App {
                 self.open_record_view(mode);
                 Vec::new()
             }
+            Action::RelatedRows => self.open_related_rows(None),
+            Action::RelatedRowsSearch(_) => Vec::new(),
+            Action::RelatedRowsLoaded { id, result } => self.related_rows_loaded(id, result),
             Action::FollowForeignKey => self.follow_foreign_key(),
             Action::SelectForeignKeySelector(index) => {
                 let Some(Overlay::ForeignKeySelector {
@@ -8095,7 +8117,7 @@ impl App {
                 let Some(candidate) = candidates.get(selected).cloned() else {
                     return Vec::new();
                 };
-                self.follow_foreign_key_candidate(candidate)
+                self.follow_foreign_key_candidate(ForeignKeyChoice::outgoing(candidate))
             }
             Action::CancelForeignKeySelector => {
                 if matches!(self.overlay, Some(Overlay::ForeignKeySelector { .. })) {
@@ -13418,7 +13440,11 @@ impl App {
                     return Vec::new();
                 };
                 let request = match tab.view {
-                    RelationView::Data => cancel_pending_relation(&mut tab.data),
+                    RelationView::Data => {
+                        tab.related_origin = None;
+                        tab.clear_related_request = None;
+                        cancel_pending_relation(&mut tab.data)
+                    }
                     RelationView::Ddl => cancel_pending_relation(&mut tab.ddl),
                 };
                 request
@@ -24230,7 +24256,7 @@ impl App {
         self.handle_foreign_key_navigation(self.active_foreign_key_navigation())
     }
 
-    fn follow_foreign_key_candidate(&mut self, candidate: ForeignKeyCandidate) -> Vec<Command> {
+    fn follow_foreign_key_candidate(&mut self, candidate: ForeignKeyChoice) -> Vec<Command> {
         let result = self
             .active_foreign_key_context()
             .and_then(|context| self.foreign_key_navigation_target(&context, &candidate));
@@ -24276,23 +24302,12 @@ impl App {
                 });
                 return Vec::new();
             }
-            Err(ForeignKeyNavigationError::NullValue) => {
-                self.notify_info("Foreign key", "NULL does not identify a referenced row");
-                return Vec::new();
-            }
             Err(ForeignKeyNavigationError::Unsupported(message)) => {
                 self.notify_warning("Foreign key", message);
                 return Vec::new();
             }
-            Err(ForeignKeyNavigationError::TargetMissing(name)) => {
-                self.notify_warning(
-                    "Foreign key",
-                    format!(
-                        "Referenced table {} is not available in the catalog",
-                        qualified_name_display(&name)
-                    ),
-                );
-                return Vec::new();
+            Err(ForeignKeyNavigationError::TargetMissing(candidate)) => {
+                return self.open_related_rows(Some(*candidate));
             }
         };
         self.execute_foreign_key_navigation(navigation)
@@ -24307,11 +24322,14 @@ impl App {
                 tab,
                 WorkspaceTab::Relation(tab)
                     if tab.descriptor.key.object_id == navigation.relation
+                        || (tab.descriptor.key.profile_id == navigation.relation.profile_id()
+                            && tab.descriptor.qualified_name == navigation.filter.candidate.referenced_relation)
             ) && matches!(
                 tab,
                 WorkspaceTab::Relation(tab)
                     if relation_has_pending_edits(tab)
                         || tab.transaction_state != TransactionState::Idle
+                        || tab.transaction_snapshot.is_some()
             )
         }) {
             self.notify_warning(
@@ -24321,16 +24339,39 @@ impl App {
             return Vec::new();
         }
 
-        self.record_active_location();
-        let mut commands = self.open_foreign_key_relation(&navigation.relation, RelationView::Data);
-        let Some(WorkspaceTab::Relation(tab)) = self.tabs.get_mut(self.active_tab) else {
-            return commands;
+        let origin = self.related_origin();
+        let name = navigation.filter.candidate.referenced_relation.clone();
+        let descriptor = RelationDescriptor {
+            key: RelationKey {
+                profile_id: navigation.relation.profile_id(),
+                object_id: navigation.relation.clone(),
+            },
+            title: name.object.clone(),
+            qualified_name: name,
+            kind: CatalogKind::Table,
         };
-        tab.query.where_input.set(&navigation.where_clause);
-        tab.query.error = None;
-        tab.query.focus = None;
-        tab.query.completion = None;
-        commands.extend(self.submit_relation_query());
+        let mut tab = RelationTab::with_descriptor(descriptor, RelationView::Data);
+        tab.session_only = true;
+        tab.related = Some(std::sync::Arc::new(navigation.filter));
+        tab.related_origin = Some(Box::new(origin));
+        self.editor.open_read_only(tab.ddl_editor_id, "");
+        let previous = self.active_tab;
+        self.active_tab = self.tabs.len();
+        self.tabs.push(WorkspaceTab::Relation(tab));
+        self.focus = Focus::Results;
+        let mut commands = self.load_active_relation(true);
+        if commands.is_empty() {
+            if let Some(WorkspaceTab::Relation(tab)) = self.tabs.pop() {
+                self.editor.close_console(tab.ddl_editor_id);
+            }
+            self.active_tab = previous;
+            self.notify_warning(
+                "Foreign key",
+                "Target unavailable. Refresh the source first",
+            );
+        } else {
+            commands.extend(self.load_relation_columns_if_missing(&navigation.relation));
+        }
         commands
     }
 
@@ -24338,22 +24379,10 @@ impl App {
         &self,
     ) -> Result<ForeignKeyNavigationTarget, ForeignKeyNavigationError> {
         let context = self.active_foreign_key_context()?;
-        let children = self.relation_children_snapshot(&context.relation_id);
-        if children.is_empty() && !self.relation_children_loaded(&context.relation_id) {
+        let children = self.relation_children_snapshot(&context.source.relation);
+        if children.is_empty() && !self.relation_children_loaded(&context.source.relation) {
             return Err(ForeignKeyNavigationError::MetadataMissing(Box::new(
-                PendingForeignKeyRetry {
-                    tab_id: context.tab_id,
-                    connection: self
-                        .explorer
-                        .catalog_sessions
-                        .get(&context.relation_id.profile_id())
-                        .copied(),
-                    relation: context.relation_id,
-                    selected_row: context.selected_row,
-                    selected_column: context.selected_column,
-                    result_columns: context.result_columns,
-                    row_values: context.row_values,
-                },
+                context.source,
             )));
         }
         let Some(column) = children
@@ -24374,10 +24403,16 @@ impl App {
         else {
             return Err(ForeignKeyNavigationError::NoForeignKey);
         };
-        let candidates = foreign_key_candidates(column, &children);
+        let mut candidates = foreign_key_candidates(column, &children);
+        candidates.retain(|item| {
+            crate::db::relationships::in_scope(&item.referenced_relation, &context.source.scope)
+        });
         match candidates.as_slice() {
             [] => Err(ForeignKeyNavigationError::NoForeignKey),
-            [candidate] => self.foreign_key_navigation_target(&context, candidate),
+            [candidate] => self.foreign_key_navigation_target(
+                &context,
+                &ForeignKeyChoice::outgoing(candidate.clone()),
+            ),
             _ => Err(ForeignKeyNavigationError::MultipleForeignKeys(candidates)),
         }
     }
@@ -24388,28 +24423,10 @@ impl App {
         if self.focus != Focus::Results || self.overlay.is_some() {
             return Err(ForeignKeyNavigationError::Inactive);
         }
-        let (tab_id, relation_id, selected_row, selected_column) = {
-            let Some(WorkspaceTab::Relation(tab)) = self.tabs.get(self.active_tab) else {
-                return Err(ForeignKeyNavigationError::Inactive);
-            };
-            if tab.view != RelationView::Data
-                || tab.query.focus.is_some()
-                || matches!(tab.data, RelationLoad::Loading { .. })
-            {
-                return Err(ForeignKeyNavigationError::Inactive);
-            }
-            if tab.transaction_state != TransactionState::Idle || relation_has_pending_edits(tab) {
-                return Err(ForeignKeyNavigationError::Blocked(
-                    "Commit or discard relation edits before navigating".into(),
-                ));
-            }
-            (
-                tab.id,
-                tab.descriptor.key.object_id.clone(),
-                tab.grid.selected_row,
-                tab.grid.selected_column,
-            )
-        };
+        let source = self
+            .related_source()
+            .map_err(|err| ForeignKeyNavigationError::Blocked(err.into()))?;
+        let selected_column = source.column;
         let Some((columns, row, _, _)) = self.active_record_snapshot() else {
             return Err(ForeignKeyNavigationError::Inactive);
         };
@@ -24431,10 +24448,11 @@ impl App {
         }
 
         Ok(ForeignKeyNavigationContext {
-            tab_id,
-            relation_id,
-            selected_row,
-            selected_column,
+            source,
+            result_types: columns
+                .iter()
+                .map(|column| column.type_name.clone())
+                .collect(),
             selected_column_name,
             result_columns,
             row_values,
@@ -24444,55 +24462,18 @@ impl App {
     fn foreign_key_navigation_target(
         &self,
         context: &ForeignKeyNavigationContext,
-        candidate: &ForeignKeyCandidate,
+        choice: &ForeignKeyChoice,
     ) -> Result<ForeignKeyNavigationTarget, ForeignKeyNavigationError> {
-        let values = candidate
-            .source_columns
-            .iter()
-            .map(|source_column| {
-                let index = context
-                    .result_columns
-                    .iter()
-                    .position(|column| column == source_column)
-                    .or_else(|| {
-                        context
-                            .result_columns
-                            .iter()
-                            .position(|column| column.eq_ignore_ascii_case(source_column))
-                    })
-                    .ok_or_else(|| {
-                        ForeignKeyNavigationError::Unsupported(format!(
-                            "Source column {source_column} is missing from the relation result"
-                        ))
-                    })?;
-                context.row_values.get(index).cloned().ok_or_else(|| {
-                    ForeignKeyNavigationError::Unsupported(format!(
-                        "Source column {source_column} has no value in the selected row"
-                    ))
-                })
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        let Some(where_clause) = sql::relation_filter_for_values(
-            &candidate.referenced_columns,
-            &values,
-            self.sql_history_dialect(Some(context.relation_id.profile_id())),
-        )
-        .map_err(|error| ForeignKeyNavigationError::Unsupported(error.to_string()))?
-        else {
-            return Err(ForeignKeyNavigationError::NullValue);
-        };
-        let Some(relation) = self.find_catalog_relation(
-            context.relation_id.profile_id(),
-            &candidate.referenced_relation,
-        ) else {
-            return Err(ForeignKeyNavigationError::TargetMissing(
-                candidate.referenced_relation.clone(),
-            ));
-        };
-        Ok(ForeignKeyNavigationTarget {
-            relation,
-            where_clause,
-        })
+        let filter = self
+            .related_filter(context, choice)
+            .map_err(ForeignKeyNavigationError::Unsupported)?;
+        let relation = self
+            .find_catalog_relation(
+                context.source.relation.profile_id(),
+                &choice.candidate.referenced_relation,
+            )
+            .ok_or_else(|| ForeignKeyNavigationError::TargetMissing(Box::new(choice.clone())))?;
+        Ok(ForeignKeyNavigationTarget { relation, filter })
     }
 
     fn relation_children_request_active(&self, relation: &crate::db::catalog::CatalogId) -> bool {
@@ -24518,45 +24499,10 @@ impl App {
             self.pending_foreign_key_retry = Some(retry);
             return Vec::new();
         }
-        if !self.foreign_key_retry_context_matches(&retry) {
+        if self.related_source().as_ref() != Ok(retry.as_ref()) {
             return Vec::new();
         }
         self.follow_foreign_key()
-    }
-
-    fn foreign_key_retry_context_matches(&self, retry: &PendingForeignKeyRetry) -> bool {
-        if self.focus != Focus::Results
-            || self.active_tab >= self.tabs.len()
-            || self.tabs[self.active_tab].id() != retry.tab_id
-        {
-            return false;
-        }
-        if let Some(connection) = retry.connection
-            && (self.explorer.catalog_sessions.get(&connection.profile_id) != Some(&connection)
-                || self.sessions.get_by_identity(connection).is_none())
-        {
-            return false;
-        }
-        let Some(WorkspaceTab::Relation(tab)) = self.tabs.get(self.active_tab) else {
-            return false;
-        };
-        if tab.descriptor.key.object_id != retry.relation
-            || tab.grid.selected_row != retry.selected_row
-            || tab.grid.selected_column != retry.selected_column
-        {
-            return false;
-        }
-        let Some((columns, row, _, _)) = self.active_record_snapshot() else {
-            return false;
-        };
-        let result_columns = columns
-            .iter()
-            .map(|column| column.name.clone())
-            .collect::<Vec<_>>();
-        let row_values = (0..result_columns.len())
-            .filter_map(|index| row.get(index).cloned())
-            .collect::<Vec<_>>();
-        result_columns == retry.result_columns && row_values == retry.row_values
     }
 
     fn relation_children_snapshot(
@@ -24665,55 +24611,6 @@ impl App {
         })
     }
 
-    fn open_foreign_key_relation(
-        &mut self,
-        relation: &crate::db::catalog::CatalogId,
-        view: RelationView,
-    ) -> Vec<Command> {
-        if self
-            .explorer
-            .normalized
-            .profiles
-            .get(&relation.profile_id())
-            .and_then(|profile| profile.catalog.get(relation))
-            .is_some()
-        {
-            return self.open_catalog_relation(relation, view);
-        }
-        if let Some(entry) = self
-            .explorer
-            .completion_indexes
-            .get(&relation.profile_id())
-            .and_then(|index| index.entries().iter().find(|entry| entry.id == *relation))
-            .cloned()
-        {
-            let descriptor = RelationDescriptor {
-                key: RelationKey {
-                    profile_id: relation.profile_id(),
-                    object_id: relation.clone(),
-                },
-                qualified_name: entry.qualified_name.clone(),
-                kind: entry.kind,
-                title: entry.qualified_name.object.clone(),
-            };
-            return self.open_relation_descriptor(descriptor, view);
-        }
-        if let Some(index) = self.tabs.iter().position(|tab| {
-            matches!(
-                tab,
-                WorkspaceTab::Relation(tab) if tab.descriptor.key.object_id == *relation
-            )
-        }) {
-            self.active_tab = index;
-            if let WorkspaceTab::Relation(tab) = &mut self.tabs[index] {
-                tab.view = view;
-            }
-            self.focus = Focus::Results;
-            return self.load_active_relation(false);
-        }
-        Vec::new()
-    }
-
     fn open_selected_relation(&mut self, view: RelationView) -> Vec<Command> {
         let Some(ExplorerNodeId::Catalog(selected_id)) = self.explorer.selected_id().cloned()
         else {
@@ -24759,7 +24656,7 @@ impl App {
             matches!(
                 tab,
                 WorkspaceTab::Relation(existing)
-                    if existing.descriptor.key == key
+                    if existing.descriptor.key == key && !existing.session_only
             )
         }) {
             self.active_tab = index;
@@ -25636,18 +25533,6 @@ fn relation_is_in_scope(tab: &RelationTab, scope: &crate::profile::CatalogScope)
                 .as_deref()
                 .is_none_or(|schema| scope.allows_schema(database, schema))
     })
-}
-
-fn qualified_name_display(name: &QualifiedName) -> String {
-    [
-        name.database.as_deref(),
-        name.schema.as_deref(),
-        Some(name.object.as_str()),
-    ]
-    .into_iter()
-    .flatten()
-    .collect::<Vec<_>>()
-    .join(".")
 }
 
 fn relation_has_pending_edits(tab: &RelationTab) -> bool {

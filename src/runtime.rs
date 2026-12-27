@@ -1056,11 +1056,36 @@ impl Runtime {
                 baseline,
             } => self.plan_catalog_mutation(request, draft, baseline),
             Command::ExecuteCatalogMutation(plan) => self.execute_catalog_mutation(plan),
+            Command::LookupRelationships(lookup) => {
+                let connection = Arc::clone(&self.connection);
+                let sender = self.event_sender.clone();
+                self.background_tasks.push(tokio::spawn(async move {
+                    let result = match active_database(connection, lookup.connection).await {
+                        Some(db) => match timeout(
+                            EXPLORER_METADATA_TIMEOUT,
+                            db.lookup_relationship(&lookup),
+                        )
+                        .await
+                        {
+                            Ok(result) => result.map_err(|err| err.to_string()),
+                            Err(_) => Err("Relationship lookup timed out".into()),
+                        },
+                        None => Err("Connection changed".into()),
+                    };
+                    let _ = sender.send(Action::RelatedRowsLoaded {
+                        id: lookup.id,
+                        result,
+                    });
+                }));
+            }
+            Command::LoadRelatedPreview(request, filter) => {
+                self.load_relation(request, None, Some(filter))
+            }
             Command::LoadRelationPreview(request) | Command::LoadRelationDdl(request) => {
-                self.load_relation(request, None)
+                self.load_relation(request, None, None)
             }
             Command::LoadRelationPreviewAfter(request, boundary) => {
-                self.load_relation(request, Some(boundary))
+                self.load_relation(request, Some(boundary), None)
             }
             Command::CancelRelationRequest(request) => {
                 if let Some(task) = self.relation_tasks.remove(&request) {
@@ -5452,6 +5477,7 @@ impl Runtime {
         &mut self,
         request: crate::model::relation::RelationRequest,
         boundary: Option<crate::db::preview_seek::Boundary>,
+        related: Option<Arc<crate::model::related_rows::RelatedFilter>>,
     ) {
         if request.relation.profile_id != request.connection.profile_id
             || !request.relation.object_id.kind.is_relation()
@@ -5514,6 +5540,12 @@ impl Runtime {
                 return;
             };
             let result = match task_request.kind {
+                crate::model::relation::RelationRequestKind::Preview if related.is_some() => {
+                    database
+                        .preview_related(&task_request, related.as_deref().unwrap())
+                        .await
+                        .map(crate::model::relation::RelationSnapshot::Preview)
+                }
                 crate::model::relation::RelationRequestKind::Preview => database
                     .preview_relation_with_boundary(
                         &task_request.relation.object_id,

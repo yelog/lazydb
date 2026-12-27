@@ -2985,6 +2985,13 @@ fn relation_browse_opens_record_view_with_enter_and_leaves_v_unbound() {
         keymap.map(key(KeyCode::Char('f')), &app),
         Some(Action::FollowForeignKey)
     );
+    for modifiers in [KeyModifiers::NONE, KeyModifiers::SHIFT] {
+        assert_eq!(keymap.map(key(KeyCode::Char('g')), &app), None);
+        assert_eq!(
+            keymap.map(KeyEvent::new(KeyCode::Char('F'), modifiers), &app),
+            Some(Action::RelatedRows)
+        );
+    }
     assert_eq!(keymap.map(v, &app), None);
     assert_eq!(
         keymap.map(KeyEvent::new(KeyCode::Enter, KeyModifiers::SHIFT), &app),

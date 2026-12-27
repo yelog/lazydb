@@ -234,7 +234,7 @@ impl DatabaseConnection {
             match self {
                 Self::Postgres(adapter) => {
                     return adapter
-                        .preview_page(relation, scope, options, page, Some(boundary))
+                        .preview_page(relation, scope, options, page, Some(boundary), &[])
                         .await;
                 }
                 Self::MySql(adapter) => {

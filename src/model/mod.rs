@@ -41,6 +41,7 @@ pub mod redis_object_editor;
 pub mod redis_preview;
 pub mod redis_table_editor;
 pub mod redis_value_edit;
+pub mod related_rows;
 pub mod relation;
 pub mod relation_edit;
 pub mod relation_review;

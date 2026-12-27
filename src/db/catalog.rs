@@ -269,8 +269,8 @@ pub struct QualifiedName {
 }
 
 /// One complete FK. Unresolvable implicit keys are never inferred by name.
-#[derive(Debug, Serialize)]
-pub(crate) struct ForeignKeyLink {
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct ForeignKeyLink {
     pub constraint: String,
     pub from: QualifiedName,
     pub to: QualifiedName,
@@ -279,8 +279,8 @@ pub(crate) struct ForeignKeyLink {
 
 /// SQLite bounds reverse lookup by tables as well as edges. Other drivers
 /// paginate edges only and keep the table offset at zero.
-#[derive(Clone, Copy)]
-pub(crate) struct LinkRequest {
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct LinkRequest {
     pub outgoing: bool,
     pub incoming: bool,
     pub table_offset: u32,
@@ -288,7 +288,8 @@ pub(crate) struct LinkRequest {
     pub limit: usize,
 }
 
-pub(crate) struct LinkPage {
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct LinkPage {
     pub revision: String,
     pub links: Vec<ForeignKeyLink>,
     pub next_table: Option<u32>,

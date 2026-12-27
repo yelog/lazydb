@@ -1055,7 +1055,7 @@ impl PostgresAdapter {
         options: &crate::model::relation::RelationPreviewOptions,
         page: crate::model::pagination::PageRequest,
     ) -> Result<crate::db::RelationPreview, DatabaseError> {
-        self.preview_page(relation, scope, options, page, None)
+        self.preview_page(relation, scope, options, page, None, &[])
             .await
     }
 
@@ -5963,7 +5963,7 @@ LIMIT 2001
         options: &crate::model::relation::RelationPreviewOptions,
         page: crate::model::pagination::PageRequest,
     ) -> Result<crate::db::RelationPreview, DatabaseError> {
-        self.preview_page(relation, &self.catalog_scope, options, page, None)
+        self.preview_page(relation, &self.catalog_scope, options, page, None, &[])
             .await
     }
 
@@ -5974,6 +5974,7 @@ LIMIT 2001
         options: &crate::model::relation::RelationPreviewOptions,
         mut page: crate::model::pagination::PageRequest,
         boundary: Option<&Boundary>,
+        bindings: &[CellValue],
     ) -> Result<crate::db::RelationPreview, DatabaseError> {
         let mut connection = self.pool.acquire().await.map_err(sql_error)?;
         let target = CatalogTarget::RelationChildren {
@@ -6009,10 +6010,17 @@ LIMIT 2001
             let mut business_sql = format!("SELECT * FROM {qualified}");
             append_preview_options(&mut business_sql, options);
             let count_sql = relation_count_sql(&business_sql);
-            let count = sqlx::query_scalar::<_, i64>(AssertSqlSafe(count_sql))
+            let mut count_query = sqlx::query(AssertSqlSafe(count_sql));
+            for value in bindings {
+                count_query = bind_cell(count_query, value, "text")
+                    .map_err(|e| DatabaseError::configuration(e.to_string()))?;
+            }
+            let count: i64 = count_query
                 .fetch_one(&mut *connection)
                 .await
-                .map_err(sql_error)?;
+                .map_err(sql_error)?
+                .try_get(0)
+                .map_err(decode_error)?;
             let total = u64::try_from(count).map_err(|_| {
                 catalog_internal("PostgreSQL returned an invalid relation row count")
             })?;
@@ -6054,6 +6062,10 @@ LIMIT 2001
         preview.prepared_metadata(columns);
         let mut row_versions = supports_xmin.then(Vec::new);
         let mut query = statement.query();
+        for value in bindings {
+            query = bind_cell(query, value, "text")
+                .map_err(|e| DatabaseError::configuration(e.to_string()))?;
+        }
         for n in keys.unwrap_or_default() {
             query = query.bind(n);
         }

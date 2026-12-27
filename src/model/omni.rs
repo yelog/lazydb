@@ -243,6 +243,25 @@ impl OmniState {
         if let Some(profile_id) = scope {
             self.profile_scope = Some(profile_id);
         }
+        // Exact commands and aliases win over a previously selected prefix
+        // match (for example, typing >back must not run Backup Database).
+        if self.filter == OmniFilter::Commands {
+            let query = self.parsed_query();
+            if let Some(item) = self.items.iter().find(|item| {
+                matches!(item.id, OmniItemId::Command(_))
+                    && self
+                        .profile_scope
+                        .is_none_or(|id| item.context.profile_id == Some(id))
+                    && (item.title.eq_ignore_ascii_case(&query)
+                        || item
+                            .keywords
+                            .iter()
+                            .any(|word| word.eq_ignore_ascii_case(&query)))
+            }) {
+                self.selected = Some(item.id.clone());
+                return;
+            }
+        }
         self.reconcile_selection(false);
     }
 
@@ -291,7 +310,13 @@ impl OmniState {
                     let title = item.title.to_lowercase();
                     let score = if query.is_empty() {
                         0
-                    } else if title == query.to_lowercase() {
+                    } else if title == query.to_lowercase()
+                        || (self.filter == OmniFilter::Commands
+                            && item
+                                .keywords
+                                .iter()
+                                .any(|word| word.eq_ignore_ascii_case(&query)))
+                    {
                         4
                     } else if title.starts_with(&query.to_lowercase()) {
                         3

@@ -247,7 +247,9 @@ fn shortcut_context_with_overlay(app: &App, include_help: bool) -> ShortcutConte
                     ShortcutContext::ClearTransactionOutcomeConfirmation
                 }
                 Overlay::TransactionMenu { .. } => ShortcutContext::Message,
-                Overlay::ForeignKeySelector { .. } => ShortcutContext::Message,
+                Overlay::RelatedRows(_) | Overlay::ForeignKeySelector { .. } => {
+                    ShortcutContext::Message
+                }
                 Overlay::TargetSelector { .. } => ShortcutContext::TargetSelector,
                 Overlay::DatabaseSelector(_) => ShortcutContext::DatabaseSelector,
                 Overlay::DeleteConsole { .. } => ShortcutContext::DeleteConsoleConfirmation,
@@ -500,6 +502,7 @@ pub enum HelpShortcutId {
     ResultsAlignBottom,
     ResultsOpenRecordView,
     RelationOpenRecordView,
+    RelatedRows,
     RelationFollowForeignKey,
     ResultsCopyCell,
     RelationCopyCell,
@@ -893,6 +896,7 @@ const fn footer_priority(id: HelpShortcutId) -> Option<u8> {
         | EditorNormal
         | ResultsOpenRecordView
         | RelationOpenRecordView
+        | RelatedRows
         | RelationFollowForeignKey
         | OutputCopy
         | RelationDdlCopy
@@ -2140,6 +2144,15 @@ static SHORTCUT_CATALOG: &[Shortcut] = &[
         "open Record View",
         RecordViewAvailable,
         executable
+    ),
+    row!(
+        RelatedRows,
+        [RelationDataBrowse],
+        "gF",
+        "Related Rows · incoming and outgoing foreign keys",
+        RelationData,
+        Goto,
+        "F"
     ),
     row!(
         RelationFollowForeignKey,
