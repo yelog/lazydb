@@ -115,7 +115,7 @@ fn clickhouse_fixture() -> (String, thread::JoinHandle<Vec<String>>) {
                     "200 OK",
                     "version()\tcurrentDatabase()\tcurrentUser()\nString\tString\tString\n25.8.1\tanalytics\tdefault\n",
                 );
-            } else if sql.contains("FROM system.tables UNION ALL") {
+            } else if sql.contains("SELECT database, name, native_kind, comment FROM") {
                 respond(
                     &mut stream,
                     "200 OK",
@@ -220,8 +220,17 @@ async fn clickhouse_agent_selects_visible_profile_queries_with_budget_and_search
     let requests = server.join().unwrap();
     assert!(requests[0].contains("currentDatabase()"));
     assert!(requests[1].contains("FORMAT TabSeparatedWithNamesAndTypes"));
-    assert!(requests[3].contains("system.tables UNION ALL"));
-    assert!(requests[3].contains("database = 'analytics'"));
+    let search = &requests[3];
+    let describe = &requests[5];
+    for sql in [search, describe] {
+        assert!(sql.contains("FROM system.tables"));
+        assert!(sql.contains("database = 'analytics'"));
+    }
+    assert!(search.contains("UNION ALL"));
+    for source in ["system.dictionaries", "system.functions"] {
+        assert!(search.contains(source));
+        assert!(!describe.contains(source));
+    }
 }
 
 #[test]
