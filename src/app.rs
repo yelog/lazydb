@@ -13184,7 +13184,7 @@ impl App {
                     );
                     return Vec::new();
                 }
-                if tab.query_status.is_running() {
+                if tab.query_running() {
                     self.notify_warning("LazyDB", "Cannot change target while a query is running");
                     return Vec::new();
                 }
@@ -13292,7 +13292,7 @@ impl App {
                 let Some(tab) = self.active_console_opt() else {
                     return Vec::new();
                 };
-                if tab.query_status.is_running()
+                if tab.query_running()
                     || matches!(
                         tab.transaction_state,
                         TransactionState::Starting
@@ -13318,7 +13318,7 @@ impl App {
                 let Some(tab) = self.active_console_opt() else {
                     return Vec::new();
                 };
-                if tab.query_status.is_running()
+                if tab.query_running()
                     || matches!(
                         tab.transaction_state,
                         TransactionState::Starting
@@ -13938,13 +13938,14 @@ impl App {
                         WorkspaceTab::Relation(tab) if tab.view == RelationView::Data => {
                             if !matches!(tab.query.capability, DataQueryCapability::Relation)
                                 || matches!(tab.data, RelationLoad::Loading { .. })
+                                || relation_page_blocked_by_edits(tab)
                             {
                                 return None;
                             }
                             Some((
                                 tab.query.order_by_input.value().to_owned(),
                                 &self.relation_result()?.columns,
-                                self.sql_dialect(),
+                                self.data_query_dialect(),
                             ))
                         }
                         WorkspaceTab::Sql(tab)
@@ -13989,12 +13990,16 @@ impl App {
                 else {
                     return Vec::new();
                 };
-                match self.tabs.get_mut(self.active_tab) {
-                    Some(WorkspaceTab::Relation(tab)) => {
-                        tab.query.order_by_input.set(next_order_by)
-                    }
-                    Some(WorkspaceTab::Sql(tab)) => tab.query.order_by_input.set(next_order_by),
-                    _ => return Vec::new(),
+                let Some(query) = self.active_data_query_mut() else {
+                    return Vec::new();
+                };
+                let draft = query.has_draft();
+                query.order_by_input.set(next_order_by);
+                if draft {
+                    query.focus.get_or_insert(DataQueryInput::OrderBy);
+                    query.completion = None;
+                    self.focus = Focus::Results;
+                    return Vec::new();
                 }
                 self.update(Action::SubmitDataQuery)
             }
@@ -14763,9 +14768,7 @@ impl App {
                         && console.execution_connection == Some(connection)
                     {
                         console.execution_connection = None;
-                        if console.query_status.is_running() {
-                            console.query_status = QueryStatus::OutcomeUnknown;
-                        }
+                        console.interrupt_result_load();
                         if console.transaction_state != TransactionState::Idle {
                             console.transaction_state = TransactionState::OutcomeUnknown;
                             console.transaction_generation =
@@ -14841,8 +14844,8 @@ impl App {
                                 .is_some_and(|target| target.profile_id == connection.profile_id));
                     if connection_matches {
                         tab.execution_connection = None;
-                        if tab.query_status.is_running() {
-                            tab.query_status = QueryStatus::OutcomeUnknown;
+                        if tab.query_running() {
+                            tab.interrupt_result_load();
                             append_console_output_to_editor(
                                 &mut self.editor,
                                 tab,
@@ -15248,7 +15251,15 @@ impl App {
                     return Vec::new();
                 };
                 tab.query_status = QueryStatus::Failed;
+                let retained = tab.query.capability == DataQueryCapability::Sql
+                    && tab.displayed_result_page().is_some();
+                if retained {
+                    tab.query.error = Some(crate::security::sanitize_terminal_text(&message));
+                }
                 append_failed_execution_output(&mut self.editor, tab, generation, message);
+                if retained {
+                    tab.result_view = ResultView::Data;
+                }
                 Vec::new()
             }
             Action::DerivedQueryFinished {
@@ -15442,6 +15453,18 @@ impl App {
                     connection,
                     TransactionState::Active,
                 ) {
+                    if let Some(tab) = self
+                        .tabs
+                        .iter_mut()
+                        .find(|tab| tab.id() == tab_id)
+                        .and_then(WorkspaceTab::as_console_mut)
+                        && tab.derived.is_some()
+                    {
+                        if tab.derived.as_ref().is_some_and(|derived| derived.running) {
+                            tab.accept_derived_page(outcome, Some(pagination));
+                        }
+                        return Vec::new();
+                    }
                     let impact = self
                         .tabs
                         .iter()
@@ -15548,7 +15571,11 @@ impl App {
                         .and_then(WorkspaceTab::as_console_mut)
                         .unwrap();
                     tab.query_status = QueryStatus::Failed;
-                    tab.query.error = Some(crate::security::sanitize_terminal_text(&message));
+                    if tab.derived.as_ref().is_some_and(|derived| derived.running) {
+                        tab.reject_derived_page(&message);
+                    } else {
+                        tab.query.error = Some(crate::security::sanitize_terminal_text(&message));
+                    }
                     if aborts_on_statement_error
                         && let Ok(next) = transaction::transition(
                             tab_snapshot(tab),
@@ -20957,8 +20984,7 @@ impl App {
 
     fn has_running_query(&self) -> bool {
         self.tabs.iter().any(|tab| {
-            tab.as_console()
-                .is_some_and(|tab| tab.query_status.is_running())
+            tab.as_console().is_some_and(ConsoleTab::query_running)
                 || matches!(tab, WorkspaceTab::Relation(relation) if match relation.view {
                     RelationView::Data => matches!(relation.data, RelationLoad::Loading { .. }),
                     RelationView::Ddl => matches!(relation.ddl, RelationLoad::Loading { .. }),
@@ -24773,6 +24799,22 @@ impl App {
         self.open_selected_relation(RelationView::Ddl)
     }
 
+    pub(crate) fn data_query_dialect(&self) -> SqlDialect {
+        match self.tabs.get(self.active_tab) {
+            Some(WorkspaceTab::Relation(tab)) => self
+                .profiles
+                .iter()
+                .find(|profile| profile.id == tab.descriptor.key.profile_id)
+                .map_or(SqlDialect::Generic, |profile| {
+                    SqlDialect::for_database_kind(profile.kind)
+                }),
+            Some(WorkspaceTab::Sql(tab)) => tab
+                .displayed_result_source()
+                .map_or_else(|| self.editor_sql_dialect(), |source| source.dialect),
+            _ => self.sql_dialect(),
+        }
+    }
+
     fn active_data_query_mut(&mut self) -> Option<&mut crate::model::data_query::DataQueryState> {
         match self.tabs.get_mut(self.active_tab) {
             Some(WorkspaceTab::Relation(tab)) if tab.view == RelationView::Data => {
@@ -24931,7 +24973,7 @@ impl App {
     }
 
     fn accept_active_data_query_completion(&mut self) {
-        let dialect = self.sql_dialect();
+        let dialect = self.data_query_dialect();
         let accepted = self.active_data_query_mut().and_then(|query| {
             let completion = query.completion.take()?;
             let candidate = completion.candidates.get(completion.selected)?;
@@ -24965,7 +25007,6 @@ impl App {
     where
         F: FnOnce(&mut crate::model::text_input::TextInput),
     {
-        let mut clear_derived = false;
         if let Some(query) = self.active_data_query_mut()
             && matches!(
                 query.capability,
@@ -24978,14 +25019,6 @@ impl App {
                 DataQueryInput::OrderBy => edit(&mut query.order_by_input),
             }
             query.error = None;
-            if matches!(query.capability, DataQueryCapability::Sql) {
-                clear_derived = query.where_input.value().trim().is_empty()
-                    && query.order_by_input.value().trim().is_empty();
-                query.submitted = DataQueryOptions::default();
-            }
-        }
-        if clear_derived {
-            self.restore_cached_result();
         }
     }
 
@@ -25000,7 +25033,6 @@ impl App {
     }
 
     fn cancel_active_data_query(&mut self) {
-        let mut clear_derived = false;
         if let Some(query) = self.active_data_query_mut()
             && matches!(
                 query.capability,
@@ -25016,10 +25048,6 @@ impl App {
             query
                 .order_by_input
                 .set(query.submitted.order_by_clause.clone().unwrap_or_default());
-            clear_derived = matches!(query.capability, DataQueryCapability::Sql);
-        }
-        if clear_derived {
-            self.restore_cached_result();
         }
     }
 
@@ -25053,31 +25081,44 @@ impl App {
         let where_clause = tab.query.where_input.value().to_owned();
         let order_by_clause = tab.query.order_by_input.value().to_owned();
         if where_clause.trim().is_empty() && order_by_clause.trim().is_empty() {
+            if tab.outcome.is_none() && self.result_page_connection(tab).is_none() {
+                self.active_console_mut().query.error =
+                    Some("Result connection changed. Run the query again.".into());
+                return Vec::new();
+            }
             let console = self.active_console_mut();
-            console.query.submitted = DataQueryOptions::default();
             console.query.error = None;
             console.query.focus = None;
             console.query.completion = None;
             if console.outcome.is_none() {
-                console.derived = None;
-                return console.reload_result_page();
+                // After a write the base cache is invalid. Keep the filtered
+                // page and its applied clauses until the base page succeeds.
+                return console.reload_result_page(true);
             }
+            console.query.submitted = DataQueryOptions::default();
             self.restore_cached_result();
             return Vec::new();
         }
-        if let Err(error) = sql::build_derived_paginated_query(
+        let page = PageRequest::first(
+            tab.displayed_result_page()
+                .map_or(tab.pagination.page_size, |(_, pagination)| {
+                    pagination.page_size
+                }),
+        );
+        let query = match sql::build_derived_paginated_query(
             &last.draft.sql,
             &where_clause,
             &order_by_clause,
             last.draft.dialect,
-            crate::model::pagination::PageRequest::first(
-                crate::model::pagination::PageSize::default(),
-            ),
+            page,
         ) {
-            self.active_console_mut().query.error =
-                Some(crate::security::sanitize_terminal_text(&error.to_string()));
-            return Vec::new();
-        }
+            Ok(query) => query,
+            Err(error) => {
+                self.active_console_mut().query.error =
+                    Some(crate::security::sanitize_terminal_text(&error.to_string()));
+                return Vec::new();
+            }
+        };
         let tab_id = tab.id;
         let source_generation = tab.generation;
         let dialect = last.draft.dialect;
@@ -25087,40 +25128,38 @@ impl App {
             order_by_clause: (!order_by_clause.trim().is_empty())
                 .then_some(order_by_clause.clone()),
         };
-        let target = tab.execution_target.clone().unwrap();
+        let Some(target) = tab.execution_target.clone() else {
+            return Vec::new();
+        };
         let Some(connection) = self.result_page_connection(tab) else {
+            self.active_console_mut().query.error =
+                Some("Result connection changed. Run the query again.".into());
             return Vec::new();
         };
         let console = self.active_console_mut();
         console.result_edit = None;
-        console.query.submitted = options.clone();
         console.query.focus = None;
         console.query.completion = None;
         console.query.error = None;
         let derived_generation = console.next_derived_generation();
-        if console
-            .derived
-            .as_ref()
-            .is_some_and(|d| d.outcome.is_some())
-        {
-            // Dropping a derived page immediately reveals the cached base result.
-            console.grid.selection_anchor = None;
-        }
-        console.derived = Some(DerivedResultState {
+        // Keep the last completed page, its selection and its applied clauses
+        // until the replacement succeeds. Only the request uses the new draft.
+        let derived = console.derived.get_or_insert_with(|| DerivedResultState {
             short_page_offsets: Default::default(),
             source: last,
-            query: options,
+            query: DataQueryOptions::default(),
             generation: derived_generation,
             outcome: None,
             error: None,
             running: true,
-            pagination: crate::model::pagination::ResultPagination::from_page(
-                crate::model::pagination::PageRequest::first(
-                    crate::model::pagination::PageSize::default(),
-                ),
-                0,
-            ),
+            pagination: ResultPagination::from_page(page, 0),
         });
+        derived.query = options;
+        derived.generation = derived_generation;
+        derived.running = true;
+        if console.transaction_mode == TransactionMode::Manual {
+            return vec![console.start_manual_page(page, query.count_sql)];
+        }
         vec![Command::RunDerivedQueryPage {
             connection,
             target,
@@ -25132,14 +25171,12 @@ impl App {
             where_clause,
             order_by_clause,
             dialect,
-            page: crate::model::pagination::PageRequest::first(
-                crate::model::pagination::PageSize::default(),
-            ),
+            page,
         }]
     }
 
     fn submit_relation_query(&mut self) -> Vec<Command> {
-        let dialect = self.sql_dialect();
+        let dialect = self.data_query_dialect();
         let Some(WorkspaceTab::Relation(tab)) = self.tabs.get(self.active_tab) else {
             return Vec::new();
         };
@@ -25162,19 +25199,21 @@ impl App {
                 return Vec::new();
             }
         };
-        let previous_query = tab.query.clone();
-        let Some(WorkspaceTab::Relation(tab)) = self.tabs.get_mut(self.active_tab) else {
+        if matches!(&tab.data, RelationLoad::Loading { request, .. }
+            if request.options == options && request.page.offset == 0)
+        {
             return Vec::new();
-        };
-        tab.query.submitted = options;
-        let commands = self.load_active_relation(true);
-        if commands.is_empty() {
-            if let Some(WorkspaceTab::Relation(tab)) = self.tabs.get_mut(self.active_tab) {
-                tab.query = previous_query;
-            }
-            return commands;
         }
-        if let Some(WorkspaceTab::Relation(tab)) = self.tabs.get_mut(self.active_tab) {
+        // The preview request carries its own options. Keep the current page
+        // and its applied clauses intact while a replacement is in flight.
+        let first_page = tab
+            .loaded_request
+            .as_ref()
+            .map(|_| PageRequest::first(tab.pagination.page_size));
+        let commands = self.load_relation_with_options(true, first_page, false, Some(options));
+        if let Some(WorkspaceTab::Relation(tab)) = self.tabs.get_mut(self.active_tab)
+            && matches!(tab.data, RelationLoad::Loading { .. })
+        {
             tab.query.error = None;
             tab.query.focus = None;
             tab.query.completion = None;
@@ -25603,6 +25642,12 @@ fn relation_has_pending_edits(tab: &RelationTab) -> bool {
     })
 }
 
+pub(crate) fn relation_page_blocked_by_edits(tab: &RelationTab) -> bool {
+    relation_has_pending_edits(tab)
+        || tab.transaction_state != TransactionState::Idle
+        || tab.transaction_snapshot.is_some()
+}
+
 fn add_explorer_profile(
     explorer: &mut ExplorerState,
     profile: &ConnectionProfile,
@@ -25689,6 +25734,18 @@ fn apply_transaction_snapshot(tab: &mut ConsoleTab, snapshot: transaction::Trans
     tab.transaction_mode = snapshot.mode;
     tab.transaction_state = snapshot.state;
     tab.transaction_generation = snapshot.generation;
+    if matches!(
+        snapshot.state,
+        TransactionState::Idle | TransactionState::Aborted | TransactionState::OutcomeUnknown
+    ) && tab.query.capability == DataQueryCapability::Sql
+        && !tab.result_transaction_matches()
+    {
+        tab.query.focus = None;
+        tab.query.completion = None;
+        tab.query.capability = DataQueryCapability::Unavailable(
+            "Transaction changed. Run the query again before filtering or paging.".into(),
+        );
+    }
 }
 
 fn format_sql_output_entry(
@@ -27751,6 +27808,7 @@ mod tests {
             },
         });
         app.active_console_mut().query.where_input.set("id > 0");
+        app.active_console_mut().query.submitted.where_clause = Some("id > 0".into());
 
         let commands = app.update(Action::CycleDataColumnSort(0));
 

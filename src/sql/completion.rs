@@ -3215,7 +3215,10 @@ pub fn quote_identifier(value: &str, dialect: SqlDialect) -> String {
     if dialect == SqlDialect::BigQuery {
         return format!("`{}`", value.replace('\\', "\\\\").replace('`', "\\`"));
     }
-    let (quote, escaped) = if matches!(dialect, SqlDialect::MySql | SqlDialect::ClickHouse) {
+    let (quote, escaped) = if matches!(
+        dialect,
+        SqlDialect::MySql | SqlDialect::MariaDb | SqlDialect::ClickHouse
+    ) {
         ('`', value.replace('`', "``"))
     } else {
         ('"', value.replace('"', "\"\""))

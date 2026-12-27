@@ -121,6 +121,16 @@ impl App {
         requested_page: Option<crate::model::pagination::PageRequest>,
         forward: bool,
     ) -> Vec<Command> {
+        self.load_relation_with_options(refresh, requested_page, forward, None)
+    }
+
+    pub(super) fn load_relation_with_options(
+        &mut self,
+        refresh: bool,
+        requested_page: Option<PageRequest>,
+        forward: bool,
+        options: Option<DataQueryOptions>,
+    ) -> Vec<Command> {
         if self.active_relation_is_mongodb() {
             return self.load_active_mongo_relation(refresh, requested_page);
         }
@@ -214,6 +224,9 @@ impl App {
             if let Some(WorkspaceTab::Relation(tab)) = self.tabs.get_mut(self.active_tab) {
                 tab.preparation =
                     crate::model::relation::RelationPreparation::WaitingForSession { target };
+                if options.is_some() {
+                    tab.query.error = Some("Press Enter to apply after connecting".into());
+                }
             }
             return commands;
         };
@@ -232,7 +245,18 @@ impl App {
         let Some(WorkspaceTab::Relation(tab)) = self.tabs.get_mut(self.active_tab) else {
             return Vec::new();
         };
-        if refresh && requested_page.is_none() {
+        // Refresh requests page one, but the grid still displays the loaded
+        // page until success. Refreshing DDL should not reset the data grid.
+        let requested_page = if refresh
+            && requested_page.is_none()
+            && tab.view == RelationView::Data
+            && tab.loaded_request.is_some()
+        {
+            Some(PageRequest::first(tab.pagination.page_size))
+        } else {
+            requested_page
+        };
+        if refresh && requested_page.is_none() && tab.view == RelationView::Data {
             tab.pagination = crate::model::pagination::ResultPagination::from_page(
                 crate::model::pagination::PageRequest::first(tab.pagination.page_size),
                 0,
@@ -279,7 +303,7 @@ impl App {
             relation: tab.descriptor.key.clone(),
             kind,
             scope: profile.catalog_scope.clone(),
-            options: tab.query.submitted.clone(),
+            options: options.unwrap_or_else(|| tab.query.submitted.clone()),
             page: requested_page.unwrap_or(crate::model::pagination::PageRequest::at(
                 tab.pagination.page_size,
                 tab.pagination.offset,
@@ -667,10 +691,7 @@ impl App {
             if matches!(tab.data, RelationLoad::Loading { .. }) {
                 return Vec::new();
             }
-            if relation_has_pending_edits(tab)
-                || tab.transaction_state != TransactionState::Idle
-                || tab.transaction_snapshot.is_some()
-            {
+            if relation_page_blocked_by_edits(tab) {
                 self.notify_warning(
                     "Relation",
                     "Commit or discard relation edits before changing pages",
@@ -761,6 +782,7 @@ impl App {
                     None
                 };
                 tab.pagination = snapshot.pagination;
+                tab.query.submitted.clone_from(&request.options);
                 tab.short_page_offsets.record(tab.pagination);
                 tab.data_revision = tab.data_revision.wrapping_add(1);
                 tab.loaded_request = Some(Box::new(request.clone()));

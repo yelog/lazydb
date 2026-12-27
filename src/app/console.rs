@@ -908,9 +908,7 @@ impl App {
                 console_id: draft.console_id,
                 source_sql: draft.sql,
                 dialect: draft.dialect,
-                page: crate::model::pagination::PageRequest::first(
-                    crate::model::pagination::PageSize::default(),
-                ),
+                page: crate::model::pagination::PageRequest::first(tab.pagination.page_size),
             }]
         } else {
             vec![Command::RunQuery {
@@ -932,46 +930,66 @@ impl App {
         let Some(WorkspaceTab::Sql(tab)) = self.tabs.get(self.active_tab) else {
             return Vec::new();
         };
-        if tab.query_status.is_running() || tab.has_multiple_results() {
+        if tab.query_running() || tab.has_multiple_results() {
             return Vec::new();
         }
-        if let Some(derived) = tab.derived.as_ref() {
-            if derived.running || derived.outcome.is_none() {
-                return Vec::new();
+        let Some(last) = tab
+            .last_execution
+            .as_ref()
+            .filter(|last| last.result == ExecutionResult::Succeeded)
+        else {
+            return Vec::new();
+        };
+        let Some(connection) = self.result_page_connection(tab) else {
+            return Vec::new();
+        };
+        let (pagination, offsets) = match tab.derived.as_ref() {
+            Some(derived) if derived.outcome.is_some() => {
+                (derived.pagination, &derived.short_page_offsets)
             }
-            let page = match action {
-                Action::ResultFirstPage => derived.pagination.first_request(),
-                Action::ResultPreviousPage => {
-                    derived.short_page_offsets.previous(derived.pagination)
-                }
-                Action::ResultNextPage => derived.pagination.next_request(),
-                Action::ResultLastPage => derived.pagination.last_request(),
-                Action::SetResultPageSize(size) => {
-                    Some(crate::model::pagination::PageRequest::first(size))
-                }
-                _ => None,
-            };
-            let Some(page) = page else {
-                return Vec::new();
-            };
-            let Some(target) = tab.execution_target.clone() else {
-                return Vec::new();
-            };
-            let Some(connection) = self.result_page_connection(tab) else {
-                return Vec::new();
-            };
-            let tab_id = tab.id;
+            Some(_) => return Vec::new(),
+            None => (tab.pagination, &tab.short_page_offsets),
+        };
+        let page = match action {
+            Action::ResultFirstPage => pagination.first_request(),
+            Action::ResultPreviousPage => offsets.previous(pagination),
+            Action::ResultNextPage => pagination.next_request(),
+            Action::ResultLastPage => pagination.last_request(),
+            Action::SetResultPageSize(size) => Some(PageRequest::first(size)),
+            _ => None,
+        };
+        let Some(page) = page else { return Vec::new() };
+        let target = last.draft.target.clone();
+        let tab_id = tab.id;
+        if let Some(derived) = tab.derived.as_ref() {
             let source_generation = tab.generation;
             let source_sql = derived.source.draft.sql.clone();
             let dialect = derived.source.draft.dialect;
             let where_clause = derived.query.where_clause.clone().unwrap_or_default();
             let order_by_clause = derived.query.order_by_clause.clone().unwrap_or_default();
+            let manual = if tab.transaction_mode == TransactionMode::Manual {
+                let Ok(query) = sql::build_derived_paginated_query(
+                    &source_sql,
+                    &where_clause,
+                    &order_by_clause,
+                    dialect,
+                    page,
+                ) else {
+                    return Vec::new();
+                };
+                Some(query.count_sql)
+            } else {
+                None
+            };
             let tab = self.active_console_mut();
             tab.result_edit = None;
             let derived_generation = tab.next_derived_generation();
             let derived = tab.derived.as_mut().unwrap();
             derived.generation = derived_generation;
             derived.running = true;
+            if let Some(count_sql) = manual {
+                return vec![tab.start_manual_page(page, count_sql)];
+            }
             return vec![Command::RunDerivedQueryPage {
                 connection,
                 target,
@@ -986,81 +1004,16 @@ impl App {
                 page,
             }];
         }
-        let Some(last) = tab.last_execution.as_ref() else {
-            return Vec::new();
-        };
-        if tab.transaction_mode == TransactionMode::Manual
-            && tab.transaction_state == TransactionState::Active
-        {
-            let page = match action {
-                Action::ResultFirstPage => tab.pagination.first_request(),
-                Action::ResultPreviousPage => tab.short_page_offsets.previous(tab.pagination),
-                Action::ResultNextPage => tab.pagination.next_request(),
-                Action::ResultLastPage => tab.pagination.last_request(),
-                Action::SetResultPageSize(size) => {
-                    Some(crate::model::pagination::PageRequest::first(size))
-                }
-                _ => None,
-            };
-            let Some(page) = page else {
-                return Vec::new();
-            };
+        if tab.transaction_mode == TransactionMode::Manual {
             let Ok(query) = sql::build_paginated_query(&last.draft.sql, last.draft.dialect, page)
             else {
                 return Vec::new();
             };
-            let Some(target) = tab.execution_target.clone() else {
-                return Vec::new();
-            };
-            let Some(connection) = self.result_page_connection(tab) else {
-                return Vec::new();
-            };
-            let tab_id = tab.id;
-            let query_generation = tab.generation.saturating_add(1);
-            let transaction_generation = tab.transaction_generation;
-            let history_mode = last.draft.history_mode;
-            let source_sql = last.draft.sql.clone();
-            let dialect = last.draft.dialect;
-            let tab = self.active_console_mut();
-            tab.generation = query_generation;
-            tab.query_status = QueryStatus::Running;
-            return vec![Command::ManualExecutePage {
-                history_mode,
-                connection,
-                target,
-                tab_id,
-                console_id: tab.id,
-                query_generation,
-                transaction_generation,
-                source_sql,
-                dialect,
-                count_sql: query.count_sql,
-                page,
-            }];
+            return vec![
+                self.active_console_mut()
+                    .start_manual_page(page, query.count_sql),
+            ];
         }
-        if last.result != ExecutionResult::Succeeded || tab.query_status.is_running() {
-            return Vec::new();
-        }
-        let page = match action {
-            Action::ResultFirstPage => tab.pagination.first_request(),
-            Action::ResultPreviousPage => tab.short_page_offsets.previous(tab.pagination),
-            Action::ResultNextPage => tab.pagination.next_request(),
-            Action::ResultLastPage => tab.pagination.last_request(),
-            Action::SetResultPageSize(size) => {
-                Some(crate::model::pagination::PageRequest::first(size))
-            }
-            _ => None,
-        };
-        let Some(page) = page else {
-            return Vec::new();
-        };
-        let Some(target) = tab.execution_target.clone() else {
-            return Vec::new();
-        };
-        let Some(connection) = self.result_page_connection(tab) else {
-            return Vec::new();
-        };
-        let tab_id = tab.id;
         let generation = tab.generation.saturating_add(1);
         let history_mode = last.draft.history_mode;
         let source_sql = last.draft.sql.clone();
@@ -1090,13 +1043,7 @@ impl App {
 
     fn reset_sql_filter_for_base_execution(tab: &mut ConsoleTab) {
         tab.result_edit = None;
-        tab.query.where_input.set("");
-        tab.query.order_by_input.set("");
-        tab.query.submitted = DataQueryOptions::default();
-        tab.query.focus = None;
-        tab.query.error = None;
-        tab.query.capability = DataQueryCapability::AwaitingResult;
-        tab.query.completion = None;
+        tab.query = DataQueryState::default();
         if tab.derived.take().is_some() {
             tab.grid.selection_anchor = None;
         }
@@ -1204,6 +1151,12 @@ impl App {
                 ),
             );
         }
+        // A new SQL execution clears derived state at dispatch. Only clearing
+        // a filter without a cached base keeps the previous page until here.
+        if tab.derived.take().is_some() {
+            tab.query.submitted = DataQueryOptions::default();
+        }
+        tab.query.error = None;
         let multiple = outcome.result_sets.len() > 1;
         let first_table = outcome
             .result_sets
@@ -1289,7 +1242,9 @@ impl App {
             ),
         };
         tab.query_status = status;
-        tab.query.capability = unavailable_sql_filter_after_unsuccessful_execution();
+        if tab.query.capability != DataQueryCapability::Sql {
+            tab.query.capability = unavailable_sql_filter_after_unsuccessful_execution();
+        }
         let mut impact = None;
         if let Some(last) = tab.last_execution.as_mut()
             && last.draft.query_generation + 1 == generation
@@ -1330,14 +1285,8 @@ impl App {
                 return Vec::new();
             };
             let generation = derived.generation;
-            let has_page = derived.outcome.is_some();
             let tab = self.active_console_mut();
-            if has_page {
-                tab.derived.as_mut().unwrap().running = false;
-            } else {
-                tab.derived = None;
-                tab.query.submitted = DataQueryOptions::default();
-            }
+            tab.discard_derived_request();
             self.reset_result_edit(tab_id);
             self.append_console_output(
                 tab_id,
@@ -1372,7 +1321,10 @@ impl App {
         let tab = self.active_console_mut();
         let generation = tab.generation;
         tab.query_status = QueryStatus::CancelRequested;
-        tab.query.capability = unavailable_sql_filter_after_unsuccessful_execution();
+        // A cancelled page request leaves a previously successful SELECT intact.
+        if tab.query.capability != DataQueryCapability::Sql {
+            tab.query.capability = unavailable_sql_filter_after_unsuccessful_execution();
+        }
         self.append_console_output(
             tab_id,
             OutputEntry::plain(OutputKind::Cancelled, "Query cancellation requested"),
@@ -1415,37 +1367,123 @@ impl App {
         {
             return Vec::new();
         }
-        let Some(derived) = tab
+        if !tab
             .derived
-            .as_mut()
-            .filter(|derived| derived.running && derived.generation == derived_generation)
-        else {
+            .as_ref()
+            .is_some_and(|derived| derived.running && derived.generation == derived_generation)
+        {
             return Vec::new();
-        };
-        derived.running = false;
+        }
         match result {
             Ok((outcome, pagination)) => {
-                derived.error = None;
-                derived.outcome = Some(outcome);
-                tab.grid.selection_anchor = None;
-                tab.result_revision = tab.result_revision.wrapping_add(1);
-                if let Some(mut page) = pagination {
-                    derived.short_page_offsets.record(page);
-                    page.retain_known_total(derived.pagination.total);
-                    derived.pagination = page;
-                    tab.grid.selected_row = 0;
-                    tab.grid.row_offset = 0;
-                }
-                tab.query.error = None;
-                tab.result_view = ResultView::Data;
-                self.reset_result_edit(tab_id);
+                tab.accept_derived_page(outcome, pagination);
             }
-            Err(message) => {
-                let message = crate::security::sanitize_terminal_text(&message);
-                derived.error = Some(message.clone());
-                tab.query.error = Some(message);
+            Err(message) => tab.reject_derived_page(&message),
+        }
+        self.reset_result_edit(tab_id);
+        Vec::new()
+    }
+}
+
+impl ConsoleTab {
+    // Replies are ignored once the owning session has been retired. Release
+    // the pending preview here so the loaded page remains usable offline.
+    pub(super) fn interrupt_result_load(&mut self) {
+        if self.query_running() {
+            self.discard_derived_request();
+            self.query_status = QueryStatus::OutcomeUnknown;
+            if self.displayed_result_page().is_some() {
+                self.query.error =
+                    Some("Connection lost. Showing the last completed result.".into());
             }
         }
-        Vec::new()
+    }
+
+    pub(super) fn start_manual_page(&mut self, page: PageRequest, count_sql: String) -> Command {
+        let draft = &self
+            .last_execution
+            .as_ref()
+            .expect("validated result")
+            .draft;
+        self.generation = self.generation.saturating_add(1);
+        self.query_status = QueryStatus::Running;
+        let filter = self.derived.as_ref().map(|d| d.query.clone());
+        Command::ManualExecutePage {
+            // Like automatic filter previews, these may contain cell values
+            // and are not separate executions in the user's SQL history.
+            history_mode: if filter.is_some() {
+                crate::config::SqlHistoryMode::Off
+            } else {
+                draft.history_mode
+            },
+            connection: draft.connection,
+            target: draft.target.clone(),
+            tab_id: self.id,
+            console_id: self.id,
+            query_generation: self.generation,
+            transaction_generation: self.transaction_generation,
+            source_sql: draft.sql.clone(),
+            dialect: draft.dialect,
+            filter,
+            count_sql,
+            page,
+        }
+    }
+
+    pub(super) fn accept_derived_page(
+        &mut self,
+        outcome: crate::db::query::QueryOutcome,
+        pagination: Option<ResultPagination>,
+    ) {
+        let derived = self.derived.as_mut().expect("pending derived page");
+        let mut page = pagination.unwrap_or_else(|| {
+            ResultPagination::from_page(
+                PageRequest::first(derived.pagination.page_size),
+                outcome.stats.row_count,
+            )
+        });
+        if derived.query == self.query.submitted {
+            page.retain_known_total(derived.pagination.total);
+        } else {
+            self.query.submitted.clone_from(&derived.query);
+        }
+        derived.short_page_offsets.record(page);
+        derived.pagination = page;
+        derived.running = false;
+        derived.error = None;
+        derived.outcome = Some(outcome);
+        self.query_status = QueryStatus::Idle;
+        self.query.capability = DataQueryCapability::Sql;
+        self.grid.selection_anchor = None;
+        self.grid.selected_row = 0;
+        self.grid.row_offset = 0;
+        self.result_revision = self.result_revision.wrapping_add(1);
+        self.query.error = None;
+        self.result_view = ResultView::Data;
+    }
+
+    pub(super) fn reject_derived_page(&mut self, message: &str) {
+        let message = crate::security::sanitize_terminal_text(message);
+        // A failed page load makes the current query stale. A rejected
+        // replacement belongs to the draft, not to the last good page.
+        if let Some(derived) = &mut self.derived
+            && derived.query == self.query.submitted
+        {
+            derived.error = Some(message.clone());
+        }
+        self.discard_derived_request();
+        self.query.error = Some(message);
+    }
+
+    pub(super) fn discard_derived_request(&mut self) {
+        if let Some(derived) = &mut self.derived {
+            if derived.outcome.is_none() && self.outcome.is_some() {
+                // The base page must remain pageable after a failed first filter.
+                self.derived = None;
+            } else {
+                derived.running = false;
+                derived.query.clone_from(&self.query.submitted);
+            }
+        }
     }
 }

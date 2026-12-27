@@ -261,16 +261,34 @@ fn parse_source(source: &str, dialect: SqlDialect) -> Result<String, DerivedQuer
             "derived results require one read-only SELECT query".into(),
         ));
     }
-    let source = source.trim_end();
     if dialect == SqlDialect::Oracle {
-        Ok(source.to_owned())
-    } else {
-        Ok(source
-            .strip_suffix(';')
-            .unwrap_or(source)
-            .trim_end()
-            .to_owned())
+        return Ok(source.trim_end().to_owned());
     }
+    // Keep the original SQL for history. In the wrapper, only include the
+    // statement itself so a terminator before a trailing comment stays out.
+    let statement = source
+        .get(..risk.statements[0].range.end)
+        .ok_or_else(|| DerivedQueryError("source query has an invalid statement range".into()))?;
+    let statement = statement.strip_suffix(';').unwrap_or(statement).trim_end();
+    let mut wrapped = statement.to_owned();
+    // A line comment on the final line would consume the generated closing
+    // parenthesis, alias and LIMIT. Leave quoted comment markers untouched.
+    let tail = statement.rsplit('\n').next().unwrap_or_default();
+    if (tail.contains("--") || tail.contains('#') || tail.contains("//"))
+        && sqlparser::tokenizer::Tokenizer::new(parser_dialect(dialect), statement)
+            .tokenize()
+            .is_ok_and(|tokens| {
+                matches!(
+                    tokens.last(),
+                    Some(sqlparser::tokenizer::Token::Whitespace(
+                        sqlparser::tokenizer::Whitespace::SingleLineComment { .. }
+                    ))
+                )
+            })
+    {
+        wrapped.push('\n');
+    }
+    Ok(wrapped)
 }
 
 #[cfg(test)]
@@ -328,6 +346,46 @@ mod tests {
             .unwrap(),
             "SELECT * FROM (SELECT * FROM (SELECT id FROM users) AS __lazydb_result WHERE id > 1) AS __lazydb_page ORDER BY id DESC LIMIT 501 OFFSET 0"
         );
+    }
+
+    #[test]
+    fn page_and_count_wrappers_survive_trailing_comments_and_quoted_punctuation() {
+        for dialect in [
+            SqlDialect::Postgres,
+            SqlDialect::Sqlite,
+            SqlDialect::DuckDb,
+            SqlDialect::MySql,
+            SqlDialect::MariaDb,
+            SqlDialect::ClickHouse,
+            SqlDialect::SqlServer,
+        ] {
+            for suffix in [" -- tail", "; -- tail", "; /* tail */", " -- tail\n;"] {
+                let source = format!("SELECT '雪;--' AS label{suffix}");
+                let page = PageRequest::first(Default::default());
+                for query in [
+                    build_paginated_query(&source, dialect, page).unwrap(),
+                    build_derived_paginated_query(
+                        &source,
+                        "label = '雪;--'",
+                        "label ASC",
+                        dialect,
+                        page,
+                    )
+                    .unwrap(),
+                ] {
+                    for sql in [query.page_sql, query.count_sql] {
+                        assert!(sql.contains("SELECT '雪;--' AS label"), "{sql}");
+                        assert!(
+                            matches!(
+                                Parser::parse_sql(parser_dialect(dialect), &sql).as_deref(),
+                                Ok([Statement::Query(_)])
+                            ),
+                            "{dialect:?}: {sql}"
+                        );
+                    }
+                }
+            }
+        }
     }
 
     #[test]

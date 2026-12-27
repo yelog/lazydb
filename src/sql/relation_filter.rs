@@ -95,22 +95,15 @@ pub fn cycle_relation_column_sort(
 }
 
 fn order_by_column(name: &str, dialect: SqlDialect) -> OrderByExpr {
-    if dialect == SqlDialect::BigQuery {
-        return OrderByExpr::from(Ident::with_quote('`', name));
-    }
     let quote = if dialect == SqlDialect::SqlServer {
         '['
-    } else if dialect == SqlDialect::MySql {
+    } else if matches!(
+        dialect,
+        SqlDialect::MySql | SqlDialect::MariaDb | SqlDialect::BigQuery | SqlDialect::ClickHouse
+    ) {
         '`'
     } else {
         '"'
-    };
-    let name = if quote == '[' {
-        name.replace(']', "]]")
-    } else if quote == '`' {
-        name.replace('`', "``")
-    } else {
-        name.replace('"', "\"\"")
     };
     OrderByExpr::from(Ident::with_quote(quote, name))
 }
@@ -129,6 +122,44 @@ fn parse_order_by_items(
     }
 }
 
+fn contains_clause_separator(fragment: &str, dialect: SqlDialect) -> bool {
+    use sqlparser::tokenizer::{Token, Tokenizer, Whitespace};
+
+    if ![";", "--", "/*", "*/", "#"]
+        .into_iter()
+        .any(|marker| fragment.contains(marker))
+    {
+        return false;
+    }
+    // Keep delimiters in quoted data intact. Mask MySQL's executable comment
+    // prefix so the tokenizer reports it as a comment instead of expanding it.
+    let masked;
+    let fragment =
+        if matches!(dialect, SqlDialect::MySql | SqlDialect::MariaDb) && fragment.contains("/*!") {
+            masked = fragment.replace("/*!", "/*_");
+            &masked
+        } else {
+            fragment
+        };
+    let tokens = if dialect == SqlDialect::BigQuery {
+        super::bigquery::tokenize(fragment)
+    } else {
+        Tokenizer::new(super::dialect::parser_dialect(dialect), fragment).tokenize_with_location()
+    };
+    let Ok(tokens) = tokens else {
+        return true;
+    };
+    tokens.iter().any(|token| {
+        matches!(
+            token.token,
+            Token::SemiColon
+                | Token::Whitespace(
+                    Whitespace::SingleLineComment { .. } | Whitespace::MultiLineComment(_)
+                )
+        )
+    })
+}
+
 pub fn validate_relation_preview_options(
     where_clause: &str,
     order_by_clause: &str,
@@ -137,11 +168,7 @@ pub fn validate_relation_preview_options(
     let where_clause = normalize(where_clause);
     let order_by_clause = normalize(order_by_clause);
     for fragment in [&where_clause, &order_by_clause].into_iter().flatten() {
-        if fragment.contains(';')
-            || fragment.contains("--")
-            || fragment.contains("/*")
-            || fragment.contains("*/")
-        {
+        if contains_clause_separator(fragment, dialect) {
             return Err(RelationFilterError(
                 "comments and multiple statements are not allowed".into(),
             ));
@@ -287,10 +314,11 @@ fn format_order_by(items: &[OrderByExpr], dialect: SqlDialect) -> String {
     items
         .iter()
         .map(|item| {
-            if dialect == SqlDialect::BigQuery
-                && let Expr::Identifier(name) = &item.expr
+            if let Expr::Identifier(name) = &item.expr
+                && (name.quote_style.is_some() || dialect == SqlDialect::BigQuery)
             {
-                // sqlparser doubles backticks; GoogleSQL requires backslash escapes.
+                // Identifiers are unescaped when parsed. Quote them exactly
+                // once on every cycle, including SQL Server's closing bracket.
                 let mut item = item.clone();
                 item.expr = Expr::Identifier(Ident::new(quote_identifier(&name.value, dialect)));
                 item.to_string()
@@ -448,6 +476,30 @@ mod tests {
             cycle_relation_column_sort("", &["customer]id"], 0, SqlDialect::SqlServer).unwrap(),
             "[customer]]id] DESC"
         );
+    }
+
+    #[test]
+    fn sort_cycles_preserve_embedded_delimiters_and_priority() {
+        for (dialect, name, quoted) in [
+            (SqlDialect::SqlServer, "a]b", "[a]]b]"),
+            (SqlDialect::Postgres, "a\"\"b", "\"a\"\"\"\"b\""),
+            (SqlDialect::MariaDb, "a``b", "`a````b`"),
+            (SqlDialect::Sqlite, "a;b", "\"a;b\""),
+        ] {
+            let columns = ["id", name];
+            let mut order = "id ASC".to_owned();
+            for direction in ["DESC", "ASC"] {
+                order = cycle_relation_column_sort(&order, &columns, 1, dialect).unwrap();
+                assert_eq!(order, format!("id ASC, {quoted} {direction}"));
+                let projection =
+                    relation_column_sort_projection(&order, &columns, dialect).unwrap();
+                assert_eq!(projection[1].unwrap().priority, 1);
+            }
+            assert_eq!(
+                cycle_relation_column_sort(&order, &columns, 1, dialect).unwrap(),
+                "id ASC"
+            );
+        }
     }
 
     #[test]

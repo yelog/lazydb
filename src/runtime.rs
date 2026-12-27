@@ -1318,6 +1318,7 @@ impl Runtime {
                 transaction_generation,
                 source_sql,
                 dialect,
+                filter,
                 count_sql,
                 page,
             } => self.manual_execute_page(
@@ -1330,6 +1331,7 @@ impl Runtime {
                 transaction_generation,
                 source_sql,
                 dialect,
+                filter,
                 count_sql,
                 page,
             ),
@@ -6458,6 +6460,7 @@ impl Runtime {
         transaction_generation: u64,
         source_sql: String,
         dialect: crate::sql::SqlDialect,
+        filter: Option<crate::model::data_query::DataQueryOptions>,
         count_sql: String,
         page: crate::model::pagination::PageRequest,
     ) {
@@ -6472,6 +6475,7 @@ impl Runtime {
             transaction_generation,
             source_sql,
             dialect,
+            filter,
             count_sql,
             page,
             reply,
@@ -6676,6 +6680,7 @@ impl Runtime {
         transaction_generation: u64,
         source_sql: String,
         dialect: crate::sql::SqlDialect,
+        filter: Option<crate::model::data_query::DataQueryOptions>,
         count_sql: String,
         page: crate::model::pagination::PageRequest,
         reply: tokio::sync::oneshot::Sender<
@@ -6720,6 +6725,7 @@ impl Runtime {
                     }),
                 source_sql,
                 dialect,
+                filter,
                 count_sql,
                 page,
                 cancel: cancellation,
@@ -10362,6 +10368,7 @@ mod tests {
             4,
             "SELECT 1".into(),
             crate::sql::SqlDialect::Postgres,
+            None,
             "SELECT 1".into(),
             PageRequest::first(PageSize::Ten),
         );
@@ -10560,6 +10567,7 @@ mod tests {
             4,
             "SELECT 1".into(),
             crate::sql::SqlDialect::Postgres,
+            None,
             "SELECT 1".into(),
             PageRequest::first(PageSize::Ten),
         );

@@ -75,6 +75,37 @@ async fn ids(db: &DatabaseConnection, plan: &ExportPlan) -> Result<Vec<i64>, Str
 }
 
 #[tokio::test]
+async fn sqlite_replay_preserves_adjacent_quotes_in_grid_filters() {
+    let (_root, profile, db) = sqlite().await;
+    db.execute("INSERT INTO orders VALUES (4, 'Alice''''s', 74)")
+        .await
+        .unwrap();
+    let opts = DataQueryOptions {
+        where_clause: Some("\"note\" = 'Alice''''s'".into()),
+        order_by_clause: Some("\"id\" DESC".into()),
+    };
+    let id = CatalogId::new(
+        profile.id,
+        CatalogKind::Table,
+        [profile.database.as_deref().unwrap(), "main", "orders"],
+    );
+    let preview = db
+        .preview_relation(&id, &opts, PageRequest::first(PageSize::Ten))
+        .await
+        .unwrap();
+    assert_eq!(
+        preview.result.result_sets[0].rows[0][0],
+        CellValue::Integer(4)
+    );
+    let relation = plan(&profile, ExportSource::Relation(id), &opts, &preview.result).unwrap();
+    assert_eq!(ids(&db, &relation).await.unwrap(), [4]);
+    let console = loaded(&db, &profile, "SELECT id, note FROM orders", &opts)
+        .await
+        .unwrap();
+    assert_eq!(ids(&db, &console).await.unwrap(), [4]);
+}
+
+#[tokio::test]
 async fn sqlite_relation_skips_lookahead_and_streams_beyond_both_interactive_limits() {
     let (_root, profile, db) = sqlite().await;
     db.execute(
@@ -303,6 +334,26 @@ fn only_simple_column_reads_and_safe_filters_can_replay() {
         .unwrap();
         assert!(query.sql.contains("'LIMIT 501'"));
         assert!(!query.sql.contains("OFFSET 0"));
+        let opts = DataQueryOptions {
+            where_clause: Some("note = 'Alice''''s'".into()),
+            order_by_clause: Some("\"field\"\"\"\"name\" DESC".into()),
+        };
+        let replay = ReadQuery::relation(schema, "orders", dialect, &opts).unwrap();
+        assert!(
+            replay
+                .sql
+                .contains("WHERE note = 'Alice''''s' ORDER BY \"field\"\"\"\"name\" DESC")
+        );
+        // A source SELECT whose formatter changes literal data must fail closed.
+        assert!(
+            ReadQuery::select(
+                "SELECT id FROM orders WHERE note='Alice''''s'",
+                Some(schema),
+                dialect,
+                &DataQueryOptions::default()
+            )
+            .is_err()
+        );
     }
 }
 

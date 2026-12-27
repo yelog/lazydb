@@ -36,6 +36,15 @@ pub struct DataQueryState {
     pub completion: Option<DataQueryCompletion>,
 }
 
+impl DataQueryState {
+    pub(crate) fn has_draft(&self) -> bool {
+        let applied = &self.submitted;
+        self.where_input.value().trim() != applied.where_clause.as_deref().unwrap_or("").trim()
+            || self.order_by_input.value().trim()
+                != applied.order_by_clause.as_deref().unwrap_or("").trim()
+    }
+}
+
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub enum DataQueryCapability {
     Relation,

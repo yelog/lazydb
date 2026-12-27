@@ -22,6 +22,7 @@ pub enum TransactionRequest {
         history: Option<Box<crate::history::ManualPageHistory>>,
         source_sql: String,
         dialect: crate::sql::SqlDialect,
+        filter: Option<crate::model::data_query::DataQueryOptions>,
         count_sql: String,
         page: crate::model::pagination::PageRequest,
         cancel: tokio::sync::oneshot::Receiver<()>,

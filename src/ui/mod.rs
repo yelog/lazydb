@@ -4623,15 +4623,23 @@ fn render_data(frame: &mut Frame<'_>, area: Rect, app: &App, theme: Theme, state
     let Some(tab) = app.active_console_opt() else {
         return;
     };
-    let mut query = tab.query.clone();
-    let derived_error = tab
-        .derived
-        .as_ref()
-        .and_then(|derived| derived.error.as_ref());
-    if derived_error.is_some() && query.error.as_ref() == derived_error {
-        query.error = None;
-    }
+    let query = &tab.query;
     let mut block = panel_block(" RESULT SET ", app.focus == Focus::Results, theme);
+    if !tab.has_result_changes()
+        && !tab.query_status.is_running()
+        && tab.displayed_result_page().is_some()
+        && tab
+            .displayed_result_source()
+            .is_some_and(|draft| draft.document_revision != app.editor_revision(tab.id))
+    {
+        block = block.title_bottom(
+            Line::styled(
+                " Editor changed · original SQL ",
+                Style::new().fg(theme.warning),
+            )
+            .right_aligned(),
+        );
+    }
     if let Some(session) = &tab.result_edit
         && (tab.has_result_changes() || app.result_edit_available(tab))
     {
@@ -4668,7 +4676,7 @@ fn render_data(frame: &mut Frame<'_>, area: Rect, app: &App, theme: Theme, state
     let query_height = if app.active_console_is_search_rest() || tab.has_multiple_results() {
         0
     } else {
-        query_bar::height(&query, inner.width, state.activity_icons)
+        query_bar::height(query, inner.width, state.activity_icons)
     };
     let chunks = Layout::default()
         .direction(Direction::Vertical)
@@ -4681,11 +4689,11 @@ fn render_data(frame: &mut Frame<'_>, area: Rect, app: &App, theme: Theme, state
     let query_cursor = query_bar::render(
         frame,
         chunks[0],
-        &query,
+        query,
         theme,
         state,
         state.activity_icons,
-        app.sql_dialect(),
+        app.data_query_dialect(),
     );
     let result_area = chunks[1];
     let loading_identity = if tab.query_status.is_running() {
@@ -4729,6 +4737,7 @@ fn render_data(frame: &mut Frame<'_>, area: Rect, app: &App, theme: Theme, state
         tab.derived
             .as_ref()
             .and_then(|derived| derived.error.as_deref())
+            .filter(|_| query.error.is_none())
             .map(|_| "Query failed - showing previous result")
             .or(match tab.query_status {
                 QueryStatus::Cancelled => Some("Query cancelled - showing previous result"),
@@ -4748,6 +4757,19 @@ fn render_data(frame: &mut Frame<'_>, area: Rect, app: &App, theme: Theme, state
     };
     if let Some(identity) = loading_identity {
         if let Some(result) = result {
+            let applying = tab
+                .derived
+                .as_ref()
+                .is_some_and(|d| d.running && d.query != query.submitted);
+            let showing;
+            let detail = if preview {
+                "streaming rows"
+            } else if applying {
+                showing = format!("showing {} rows", result.rows.len());
+                &showing
+            } else {
+                "showing previous result"
+            };
             let body = Layout::default()
                 .direction(Direction::Vertical)
                 .constraints([Constraint::Length(1), Constraint::Min(1)])
@@ -4757,12 +4779,12 @@ fn render_data(frame: &mut Frame<'_>, area: Rect, app: &App, theme: Theme, state
                     mode: state.animation_mode(),
                     icons: state.activity_icons,
                     elapsed,
-                    label: "Executing query",
-                    detail: Some(if preview {
-                        "streaming rows"
+                    label: if applying {
+                        "Applying"
                     } else {
-                        "showing previous result"
-                    }),
+                        "Executing query"
+                    },
+                    detail: Some(detail),
                     cancellable: tab.query_running(),
                     style: Style::new().fg(theme.action).bg(theme.surface_raised),
                 },
@@ -4805,9 +4827,14 @@ fn render_data(frame: &mut Frame<'_>, area: Rect, app: &App, theme: Theme, state
         render_result_table(frame, body[1], tab, result, &tab.grid, theme, state);
     } else {
         frame.render_widget(
-            Paragraph::new("Run a query to populate the data viewport")
-                .style(Style::new().fg(theme.muted).bg(theme.surface))
-                .alignment(Alignment::Center),
+            Paragraph::new(match tab.query_status {
+                QueryStatus::Failed => "Query failed. See Output for details.",
+                QueryStatus::Cancelled => "Query cancelled",
+                QueryStatus::OutcomeUnknown => "Outcome unknown. Verify before running again.",
+                _ => "No result available",
+            })
+            .style(Style::new().fg(theme.muted).bg(theme.surface))
+            .alignment(Alignment::Center),
             result_area,
         );
     }
@@ -4845,7 +4872,7 @@ fn render_data(frame: &mut Frame<'_>, area: Rect, app: &App, theme: Theme, state
                 area.width -= step;
             }
         }
-    } else {
+    } else if displayed_outcome.is_some() {
         pagination::render(
             frame,
             chunks[2],
@@ -4853,9 +4880,7 @@ fn render_data(frame: &mut Frame<'_>, area: Rect, app: &App, theme: Theme, state
             pagination::PaginationKind::Result,
             theme,
             state,
-            !tab.query_status.is_running()
-                && !tab.derived.as_ref().is_some_and(|derived| derived.running)
-                && displayed_outcome.is_some(),
+            !tab.query_running() && !tab.has_result_changes() && displayed_outcome.is_some(),
         );
     }
     if let (Some(completion), Some(cursor)) = (&tab.query.completion, query_cursor) {
@@ -4914,9 +4939,9 @@ fn render_result_table(
     } else {
         data_grid::Header::Sort {
             projection: &sort_projection,
-            interactive: !tab.query_status.is_running()
+            interactive: !tab.query_running()
+                && !tab.has_result_changes()
                 && !tab.has_multiple_results()
-                && !tab.derived.as_ref().is_some_and(|derived| derived.running)
                 && !tabular_column_names_ambiguous(&column_names),
         }
     };

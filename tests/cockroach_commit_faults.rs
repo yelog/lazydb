@@ -657,6 +657,7 @@ async fn runtime_manual_page_cancellation_rolls_back_writes_during_count_and_sel
             transaction_generation: 1,
             source_sql: format!("SELECT pg_sleep(30) FROM {}", fixture.table),
             dialect: lazydb::sql::SqlDialect::Postgres,
+            filter: None,
             count_sql: format!(
                 "SELECT count(*) FROM {} WHERE pg_sleep(30) IS NULL",
                 fixture.table

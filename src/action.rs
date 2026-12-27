@@ -2248,6 +2248,7 @@ pub enum Command {
         transaction_generation: u64,
         source_sql: String,
         dialect: crate::sql::SqlDialect,
+        filter: Option<crate::model::data_query::DataQueryOptions>,
         count_sql: String,
         page: crate::model::pagination::PageRequest,
     },

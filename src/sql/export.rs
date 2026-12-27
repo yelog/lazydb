@@ -130,22 +130,32 @@ impl ReadQuery {
         {
             return Err(FILTER.into());
         }
-        let predicate = select.selection.as_ref().map(ToString::to_string);
         let mut sql = query.to_string();
+        // sqlparser's formatter can collapse consecutive quotes in an identifier
+        // or a string literal. Never replay a changed source after pinning it.
+        if !matches!(
+            Parser::parse_sql(parser_dialect(dialect), &sql).as_deref(),
+            Ok([Statement::Query(rendered)]) if rendered == &query
+        ) {
+            return Err(UNSAFE.into());
+        }
+        // The fragments passed both validation and the stricter replay allowlist
+        // above. Use exactly the literals and identifiers seen by the grid.
+        let predicate = opts.where_clause.as_deref();
         if console {
             // Preserve any explicit LIMIT/OFFSET inside the original query.
             // A derived filter applies AFTER that limit, even on page one.
             if opts != DataQueryOptions::default() {
-                sql = filtered_source(&sql, dialect, predicate.as_deref());
+                sql = filtered_source(&sql, dialect, predicate);
             }
             sql = format!("SELECT * FROM ({sql}) AS __lazydb_page");
         } else if let Some(filter) = predicate {
             sql.push_str(" WHERE ");
-            sql.push_str(&filter);
+            sql.push_str(filter);
         }
-        if let Some(order) = &outer.order_by {
-            sql.push(' ');
-            sql.push_str(&order.to_string());
+        if let Some(order) = &opts.order_by_clause {
+            sql.push_str(" ORDER BY ");
+            sql.push_str(order);
         }
         let limit = query
             .limit_clause

@@ -410,6 +410,14 @@ impl ConsoleTab {
             .get(self.result_index)
     }
 
+    pub(crate) fn displayed_result_source(&self) -> Option<&ExecutionDraft> {
+        if let Some(derived) = self.derived.as_ref().filter(|d| d.outcome.is_some()) {
+            Some(&derived.source.draft)
+        } else {
+            self.completed_source.as_deref()
+        }
+    }
+
     pub(crate) fn has_multiple_results(&self) -> bool {
         self.displayed_result_page()
             .is_some_and(|(outcome, _)| outcome.result_sets.len() > 1)

@@ -239,19 +239,21 @@ impl App {
                     return Err("Wait for the running query or write to finish".into());
                 }
                 let outcome = t.displayed_result_page().ok_or(NO_ROWS)?.0;
-                let draft = if let Some(d) = t.derived.as_ref().filter(|d| d.outcome.is_some()) {
+                if let Some(d) = t.derived.as_ref().filter(|d| d.outcome.is_some()) {
                     options = d.query.clone();
                     derived = Some(d.generation);
-                    Some(&d.source.draft)
-                } else {
-                    t.completed_source.as_deref()
-                };
+                }
+                let draft = t.displayed_result_source();
                 bound = t.execution_target.clone();
                 let original = draft.map(|d| d.target.clone());
                 let conn = draft.map(|d| d.connection);
-                let label = draft
-                    .map(|d| d.sql.clone())
-                    .unwrap_or_else(|| t.name.clone());
+                let label = match draft {
+                    Some(d) if d.document_revision != self.editor_revision(t.id) => {
+                        format!("Editor changed · original SQL\n{}", d.sql)
+                    }
+                    Some(d) => d.sql.clone(),
+                    None => t.name.clone(),
+                };
                 let safe = t.transaction_mode == TransactionMode::Auto
                     && t.transaction_state == TransactionState::Idle
                     && draft.is_some_and(|d| {

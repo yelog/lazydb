@@ -216,6 +216,7 @@ where
                     history,
                     source_sql,
                     dialect,
+                    filter,
                     count_sql,
                     mut page,
                     cancel,
@@ -258,14 +259,25 @@ where
                             page.size, total,
                         );
                     }
-                    let page_sql =
-                        match crate::sql::build_paginated_query(&source_sql, dialect, page) {
-                            Ok(query) => query.page_sql,
-                            Err(error) => {
-                                let _ = reply.send(Err(TransactionError(error.to_string())));
-                                continue;
-                            }
-                        };
+                    // Rebuild with the resolved offset, preserving the same
+                    // WHERE and outer ORDER BY used by the automatic path.
+                    let query = match filter {
+                        Some(options) => crate::sql::build_derived_paginated_query(
+                            &source_sql,
+                            options.where_clause.as_deref().unwrap_or_default(),
+                            options.order_by_clause.as_deref().unwrap_or_default(),
+                            dialect,
+                            page,
+                        ),
+                        None => crate::sql::build_paginated_query(&source_sql, dialect, page),
+                    };
+                    let page_sql = match query {
+                        Ok(query) => query.page_sql,
+                        Err(error) => {
+                            let _ = reply.send(Err(TransactionError(error.to_string())));
+                            continue;
+                        }
+                    };
                     match page_step(
                         &mut guard,
                         &page_sql,
@@ -1038,6 +1050,7 @@ mod tests {
                         history: None,
                         source_sql: "SELECT * FROM slow_items".into(),
                         dialect: crate::sql::SqlDialect::Sqlite,
+                        filter: None,
                         count_sql: if during_count { "slow" } else { "count" }.into(),
                         page: PageRequest::last(PageSize::FiveHundred, 0),
                         cancel: cancellation,
@@ -1132,6 +1145,7 @@ mod tests {
                     history: None,
                     source_sql: format!("SELECT pg_sleep(30) FROM {table}"),
                     dialect: crate::sql::SqlDialect::Postgres,
+                    filter: None,
                     count_sql: format!("SELECT count(*) FROM {table} WHERE pg_sleep(30) IS NULL"),
                     page: if during_count {
                         PageRequest::last(PageSize::Ten, 0)
@@ -1294,6 +1308,7 @@ mod tests {
                     4,
                     "SELECT * FROM items".into(),
                     crate::sql::SqlDialect::Postgres,
+                    None,
                     "count".into(),
                     page,
                 );
@@ -1429,6 +1444,7 @@ mod tests {
                 })),
                 source_sql: "SELECT * FROM items".into(),
                 dialect: crate::sql::SqlDialect::Sqlite,
+                filter: None,
                 count_sql: "count".into(),
                 page: crate::model::pagination::PageRequest::last(
                     crate::model::pagination::PageSize::FiveHundred,

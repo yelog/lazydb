@@ -75,7 +75,22 @@ fn fields_height(width: u16) -> u16 {
     }
 }
 
+fn compact(query: &DataQueryState) -> bool {
+    matches!(
+        query.capability,
+        DataQueryCapability::Sql | DataQueryCapability::Relation
+    ) && query.focus.is_none()
+        && query.error.is_none()
+        && query.where_input.value().is_empty()
+        && query.order_by_input.value().is_empty()
+        && query.submitted.where_clause.is_none()
+        && query.submitted.order_by_clause.is_none()
+}
+
 pub(crate) fn height(query: &DataQueryState, width: u16, _icons: IconSet) -> u16 {
+    if compact(query) {
+        return 1;
+    }
     fields_height(width)
         + u16::from(
             query.error.is_some()
@@ -95,7 +110,8 @@ pub(crate) fn render(
     if area.height == 0 {
         return None;
     }
-    let horizontal = area.width >= HORIZONTAL_MIN_WIDTH;
+    let compact = compact(query);
+    let horizontal = compact || area.width >= HORIZONTAL_MIN_WIDTH;
     let fields_height = fields_height(area.width);
     let fields_area = Rect::new(area.x, area.y, area.width, area.height.min(fields_height));
     let chunks = if horizontal {
@@ -148,7 +164,7 @@ pub(crate) fn render(
         } else {
             0
         };
-        if enabled {
+        if enabled && !compact {
             register_input_selection_target(
                 state,
                 InputSelectionTarget::DataQuery(input),
@@ -162,17 +178,40 @@ pub(crate) fn render(
             frame, field, &label, text_input, &spans, enabled, active, offset, theme, state,
         )
         .or(cursor);
-        frame.render_widget(
-            Paragraph::new(icons.query_underline().repeat(usize::from(chunk.width)))
-                .style(Style::new().fg(if active { theme.accent } else { theme.border })),
-            underline,
-        );
+        if chunk.height > 1 {
+            frame.render_widget(
+                Paragraph::new(icons.query_underline().repeat(usize::from(chunk.width)))
+                    .style(Style::new().fg(if active { theme.accent } else { theme.border })),
+                underline,
+            );
+        }
         if enabled {
             state.hit_regions.push(HitRegion {
                 area: chunk,
                 target: HitTarget::DataQueryInput(input),
             });
         }
+    }
+    // Reuse the underline, so editing a draft never moves the grid. The
+    // summary describes the page on screen, not what the user is typing.
+    let applied = &query.submitted;
+    if enabled && area.height >= fields_height && query.has_draft() {
+        let mut label = String::from("Draft · Showing");
+        if let Some(clause) = &applied.where_clause {
+            label.push_str(&format!(" WHERE {clause}"));
+        }
+        if let Some(clause) = &applied.order_by_clause {
+            label.push_str(&format!(" ORDER BY {clause}"));
+        }
+        if applied.where_clause.is_none() && applied.order_by_clause.is_none() {
+            label.push_str(" original result");
+        }
+        let label = crate::security::sanitize_terminal_text(&label).replace(['\n', '\t'], " ");
+        frame.render_widget(
+            Paragraph::new(super::truncate_to_cell_width(&label, area.width))
+                .style(Style::new().fg(theme.warning)),
+            Rect::new(area.x, area.y + fields_height - 1, area.width, 1),
+        );
     }
     let message = query.error.as_ref().or(match &query.capability {
         DataQueryCapability::Unavailable(reason) => Some(reason),

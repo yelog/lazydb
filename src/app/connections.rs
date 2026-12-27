@@ -274,7 +274,7 @@ impl App {
         else {
             return Vec::new();
         };
-        if tab.query_status.is_running() {
+        if tab.query_running() {
             self.notify_warning("LazyDB", "Cannot change target while a query is running");
             return Vec::new();
         }
@@ -668,10 +668,14 @@ impl App {
                 .find(|tab| tab.id() == tab_id)
                 .and_then(WorkspaceTab::as_console)
                 .is_some_and(|tab| {
-                    !matches!(
-                        tab.query_status,
-                        QueryStatus::Cancelled | QueryStatus::OutcomeUnknown
-                    ) && !tab.has_result_changes()
+                    // A derived result keeps the base generation. A late
+                    // duplicate base reply must not replace that result.
+                    (tab.derived.is_none() || tab.query_status.is_running())
+                        && !matches!(
+                            tab.query_status,
+                            QueryStatus::Cancelled | QueryStatus::OutcomeUnknown
+                        )
+                        && !tab.has_result_changes()
                 })
     }
 

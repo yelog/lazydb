@@ -1278,7 +1278,7 @@ fn render_data(
             theme,
             state,
             state.activity_icons,
-            app.sql_dialect(),
+            app.data_query_dialect(),
         );
         if let Some((message, retry, cancel)) = status {
             if cancel {
@@ -1295,6 +1295,7 @@ fn render_data(
                 render_status(frame, body[1], message, retry, cancel, theme, state);
             }
         }
+        let can_navigate = !crate::app::relation_page_blocked_by_edits(tab);
         render_relation_result_table(
             frame,
             body[2],
@@ -1312,8 +1313,9 @@ fn render_data(
                 .order_by_clause
                 .as_deref()
                 .unwrap_or_default(),
-            app.sql_dialect(),
+            app.data_query_dialect(),
             !native_rest,
+            can_navigate,
         );
         let sql = sanitize_terminal_text(&snapshot.value.sql);
         let footer = body[3];
@@ -1370,7 +1372,7 @@ fn render_data(
             super::pagination::PaginationKind::Relation,
             theme,
             state,
-            matches!(tab.data, RelationLoad::Ready(_)),
+            can_navigate && !matches!(tab.data, RelationLoad::Loading { .. }),
         );
         if let (Some(completion), Some(cursor)) = (&tab.query.completion, query_cursor) {
             super::render_data_query_completion_popup(
@@ -1408,7 +1410,7 @@ fn render_data(
             theme,
             state,
             state.activity_icons,
-            app.sql_dialect(),
+            app.data_query_dialect(),
         );
         if cancel {
             let identity = relation_loading_identity(tab, RelationView::Data);
@@ -1540,6 +1542,7 @@ fn render_relation_result_table(
     edit: Option<&crate::model::relation_edit::RelationEditSession>,
     order_by_clause: &str,
     dialect: crate::sql::SqlDialect,
+    show_sort: bool,
     sort_interactive: bool,
 ) {
     let icons = state.activity_icons;
@@ -1564,10 +1567,10 @@ fn render_relation_result_table(
         state,
         edit,
         icons,
-        if sort_interactive {
+        if show_sort {
             super::data_grid::Header::Sort {
                 projection: &sort_projection,
-                interactive: true,
+                interactive: sort_interactive,
             }
         } else {
             super::data_grid::Header::Plain

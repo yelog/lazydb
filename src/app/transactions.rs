@@ -34,7 +34,7 @@ impl App {
                     .as_ref()
                     .is_some_and(|target| target.profile_id == profile_id)
                     || tab.execution_connection.is_some_and(|identity| profile_identities.contains(&identity)))
-                    && tab.query_status.is_running()
+                    && tab.query_running()
             }) || matches!(tab, WorkspaceTab::Relation(relation) if relation.descriptor.key.profile_id == profile_id
                 && (matches!(relation.data, RelationLoad::Loading { .. })
                     || matches!(relation.ddl, RelationLoad::Loading { .. })))
@@ -80,7 +80,7 @@ impl App {
     pub(super) fn profile_has_running_work(&self, profile_id: Uuid) -> bool {
         self.tabs.iter().any(|tab| {
             tab.as_console().is_some_and(|console| {
-                console.query_status.is_running()
+                console.query_running()
                     && console
                         .execution_target
                         .as_ref()
@@ -101,7 +101,7 @@ impl App {
                 (true, ""),
             ];
         };
-        if tab.query_status.is_running() {
+        if tab.query_running() {
             return [
                 (false, " (query running)"),
                 (false, " (query running)"),
@@ -162,8 +162,7 @@ impl App {
             return WorkspaceExitCheck::Running;
         }
         if self.tabs.iter().any(|tab| {
-            tab.as_console()
-                .is_some_and(|tab| tab.query_status.is_running())
+            tab.as_console().is_some_and(ConsoleTab::query_running)
                 || matches!(tab, WorkspaceTab::Relation(relation) if matches!(
                     relation.data,
                     RelationLoad::Loading { .. }
@@ -288,7 +287,7 @@ impl App {
             self.notify_warning("Transaction", "No active manual transaction");
             return Vec::new();
         }
-        if tab.query_status.is_running() {
+        if tab.query_running() {
             self.notify_warning(
                 "Transaction",
                 "Wait for the query to finish or cancel it before resolving",
@@ -771,7 +770,7 @@ impl App {
             }
             return Vec::new();
         }
-        if tab.query_status.is_running() {
+        if tab.query_running() {
             self.overlay = Some(Overlay::TransactionExitConfirm {
                 prompt,
                 choice: TransactionExitChoice::Rollback,
@@ -1279,7 +1278,7 @@ impl App {
         else {
             return Vec::new();
         };
-        if tab.transaction_mode != TransactionMode::Manual {
+        if tab.transaction_mode != TransactionMode::Manual || tab.query_running() {
             return Vec::new();
         }
         let event = if commit {
@@ -1366,6 +1365,7 @@ impl App {
         let rolling_back =
             transaction::transition(tab_snapshot(tab), TransactionEvent::Rollback).ok()?;
         let next = transaction::transition(rolling_back, final_event).ok()?;
+        tab.discard_derived_request();
         apply_transaction_snapshot(tab, next);
         tab.query_status = status;
         if let Some(last) = tab.last_execution.as_mut() {

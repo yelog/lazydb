@@ -21,8 +21,18 @@ impl App {
         }
         let (generation, draft) = if let Some(derived) = tab.derived.as_ref().filter(|d| d.running)
         {
+            // A partial replacement has different filter/sort semantics from the
+            // page whose count, selection and sort indicators are still visible.
+            if derived.query != tab.query.submitted && tab.displayed_result_page().is_some() {
+                return None;
+            }
             (derived.generation, &derived.source.draft)
         } else {
+            if tab.derived.is_some() {
+                // The base is being reloaded to clear an applied filter.
+                // Its partial rows cannot share the filtered grid's metadata.
+                return None;
+            }
             (tab.generation, &tab.last_execution.as_ref()?.draft)
         };
         if draft.statement_count != 1

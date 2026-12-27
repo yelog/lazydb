@@ -263,6 +263,101 @@ fn manual_select_keeps_original_sql_alongside_the_generated_page() {
     ));
 }
 
+fn manual_result() -> App {
+    use lazydb::{
+        db::query::{ColumnMeta, QueryOutcome, QueryStats, ResultSet},
+        db::value::CellValue,
+        model::{pagination::PageSize, transaction::TransactionMode, workspace::Focus},
+    };
+    let mut app = connected_app(ConfirmationPolicy::RiskyOnly);
+    app.update(Action::SetTransactionMode(TransactionMode::Manual));
+    app.active_console_mut().pagination.page_size = PageSize::Ten;
+    app.update(Action::ReplaceEditor("SELECT id FROM orders".into()));
+    let Some(Command::ManualExecute {
+        tab_id,
+        query_generation,
+        transaction_generation,
+        connection,
+        ..
+    }) = app.update(Action::RunActiveSql).pop()
+    else {
+        panic!("manual SELECT")
+    };
+    app.update(Action::ManualStarted {
+        tab_id,
+        query_generation,
+        transaction_generation,
+        connection,
+    });
+    app.update(Action::ManualQueryFinished {
+        tab_id,
+        query_generation,
+        transaction_generation,
+        connection,
+        outcome: QueryOutcome {
+            result_sets: vec![ResultSet {
+                columns: vec![ColumnMeta {
+                    name: "id".into(),
+                    type_name: "INT".into(),
+                }],
+                rows: (1..=11).map(|id| vec![CellValue::Integer(id)]).collect(),
+                ..ResultSet::default()
+            }],
+            stats: QueryStats::new(Default::default(), Default::default(), 11),
+        },
+    });
+    app.update(Action::Focus(Focus::Results));
+    app
+}
+
+#[test]
+fn manual_filter_failure_or_cancellation_keeps_last_page_and_clears_running_state() {
+    use lazydb::model::transaction::{ManualInterruption, TransactionState};
+    for cancelled in [false, true] {
+        let mut app = manual_result();
+        app.active_console_mut().query.where_input.set("id > 1");
+        let Some(Command::ManualExecutePage {
+            tab_id,
+            query_generation,
+            transaction_generation,
+            connection,
+            ..
+        }) = app.update(Action::SubmitDataQuery).pop()
+        else {
+            panic!("manual page")
+        };
+        if cancelled {
+            assert!(app.update(Action::CancelActiveQuery).is_empty());
+            assert!(
+                matches!(app.update(Action::ConfirmManualCancellation).as_slice(),
+                [Command::CancelManual { query_generation: current, .. }] if *current == query_generation)
+            );
+        }
+        app.update(Action::ManualQueryPageFailed {
+            tab_id,
+            query_generation,
+            transaction_generation,
+            connection,
+            interruption: cancelled.then_some(ManualInterruption::RolledBack),
+            message: "failed".into(),
+        });
+        let tab = app.active_console();
+        assert!(!tab.query_running() && tab.derived.is_none());
+        assert_eq!(tab.displayed_result_page().unwrap().1.visible_rows, 10);
+        assert!(tab.query.submitted.where_clause.is_none());
+        if cancelled {
+            assert_eq!(tab.transaction_state, TransactionState::Idle);
+            assert!(app.update(Action::ResultNextPage).is_empty());
+        } else {
+            assert_eq!(tab.transaction_state, TransactionState::Active);
+            assert!(matches!(
+                app.update(Action::ResultNextPage).as_slice(),
+                [Command::ManualExecutePage { filter: None, .. }]
+            ));
+        }
+    }
+}
+
 #[test]
 fn savepoint_execution_uses_current_scope_instead_of_full_buffer() {
     let mut app = connected_app(ConfirmationPolicy::RiskyOnly);
@@ -632,14 +727,16 @@ fn lazy_execution_reuses_the_normal_confirmation_policy_after_connecting() {
 }
 
 #[test]
-fn base_execution_resets_page_and_invalidates_total() {
+fn base_execution_keeps_page_size_but_resets_offset_and_total() {
+    use lazydb::model::pagination::{PageRequest, PageSize};
     let mut app = connected_app(ConfirmationPolicy::RiskyOnly);
     app.update(Action::ReplaceEditor("SELECT 1".into()));
+    app.active_console_mut().pagination.page_size = PageSize::Ten;
     app.active_console_mut().pagination.offset = 500;
     app.active_console_mut().pagination.total = lazydb::model::pagination::TotalRows::Exact(501);
     let commands = app.update(Action::RunActiveSql);
     assert!(
-        matches!(commands.as_slice(), [Command::RunQueryPage { page, .. }] if page.offset == 0 && !page.resolve_total)
+        matches!(commands.as_slice(), [Command::RunQueryPage { page, .. }] if *page == PageRequest::first(PageSize::Ten))
     );
     assert_eq!(app.active_console().pagination.offset, 0);
     assert_eq!(

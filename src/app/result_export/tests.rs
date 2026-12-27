@@ -140,6 +140,422 @@ fn restoring_the_cached_base_result_never_reuses_a_filtered_selection() {
     assert_eq!(base.scope, Scope::Row);
 }
 
+fn order_ids(ids: impl IntoIterator<Item = i64>) -> QueryOutcome {
+    QueryOutcome::from_result_set(
+        ResultSet {
+            columns: vec![ColumnMeta {
+                name: "id".into(),
+                type_name: "INT".into(),
+            }],
+            rows: ids
+                .into_iter()
+                .map(|id| vec![CellValue::Integer(id)])
+                .collect(),
+            affected_rows: 0,
+        },
+        Duration::ZERO,
+        Duration::ZERO,
+    )
+}
+
+fn filtered_orders() -> App {
+    let (mut app, tab_id, generation) = connected_query_app("SELECT id FROM orders");
+    let connection = app.connection.active_identity().unwrap();
+    let page = PageRequest::first(PageSize::FiveHundred);
+    app.update(Action::QueryPageFinished {
+        tab_id,
+        generation,
+        connection,
+        outcome: order_ids(1..=156),
+        pagination: ResultPagination::from_page(page, 156),
+    });
+    app.focus = Focus::Results;
+    app.active_console_mut().query.where_input.set("id % 3 = 0");
+    app.active_console_mut().query.order_by_input.set("id DESC");
+    let [
+        Command::RunDerivedQueryPage {
+            derived_generation,
+            target,
+            ..
+        },
+    ] = &app.update(Action::SubmitDataQuery)[..]
+    else {
+        panic!("expected filtered query");
+    };
+    app.update(Action::DerivedQueryPageFinished {
+        tab_id,
+        source_generation: generation,
+        derived_generation: *derived_generation,
+        connection,
+        target: target.clone(),
+        outcome: order_ids((1..=52).rev().map(|n| n * 3)),
+        pagination: ResultPagination::from_page(page, 52),
+    });
+    app
+}
+
+fn result_screen(app: &App) -> String {
+    let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(120, 36)).unwrap();
+    term.draw(|f| crate::ui::render(f, app)).unwrap();
+    term.backend()
+        .buffer()
+        .content
+        .iter()
+        .map(|c| c.symbol())
+        .collect()
+}
+
+#[test]
+fn editing_sql_after_filtering_keeps_the_export_bound_to_the_executed_sql() {
+    let mut app = filtered_orders();
+    let before = app.export_form(true).unwrap();
+    app.update(Action::ReplaceEditor("SELECT id FROM customers".into()));
+    assert!(result_screen(&app).contains("Editor changed"));
+    let export = app.export_form(true).unwrap();
+    assert!(export.detail.contains("Editor changed"));
+    assert!(
+        export
+            .detail
+            .contains("SELECT id FROM orders\nWHERE id % 3 = 0")
+    );
+    assert!(!export.detail.contains("customers"));
+    assert_eq!(export.preview, before.preview);
+}
+
+#[test]
+fn sql_filter_escape_preserves_the_displayed_page_and_export_until_clear_is_submitted() {
+    let mut app = filtered_orders();
+    let mut keys = Keymap::default();
+    let initial = app.export_form(true).unwrap();
+    assert!(initial.summary.contains("52 rows"));
+    assert!(
+        initial
+            .detail
+            .contains("WHERE id % 3 = 0\nORDER BY id DESC")
+    );
+    for movement in [None, Some(KeyCode::Left)] {
+        press(&mut app, &mut keys, KeyCode::Char('/'));
+        if let Some(key) = movement {
+            press(&mut app, &mut keys, key);
+        }
+        assert!(press(&mut app, &mut keys, KeyCode::Esc).is_empty());
+        let tab = app.active_console();
+        assert!(tab.query.focus.is_none());
+        assert_eq!(tab.query.where_input.value(), "id % 3 = 0");
+        assert_eq!(tab.query.order_by_input.value(), "id DESC");
+        assert_eq!(tab.displayed_result_page().unwrap().1.visible_rows, 52);
+        let export = app.export_form(true).unwrap();
+        assert_eq!(export.identity, initial.identity);
+        assert_eq!(export.preview, initial.preview);
+    }
+    app.update(Action::FocusDataQueryInput(DataQueryInput::Where));
+    app.update(Action::DataQueryClear);
+    app.update(Action::FocusDataQueryInput(DataQueryInput::OrderBy));
+    app.update(Action::DataQueryClear);
+    assert_eq!(app.export_form(true).unwrap().identity, initial.identity);
+    // Clearing the fields is still a draft. Verify the file, not just its label.
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("filtered.csv");
+    let mut file = app.export_form(true).unwrap();
+    file.path.set(path.display().to_string());
+    let Command::Export(job) = app.prepare_export(&file).unwrap() else {
+        panic!("expected a file export");
+    };
+    crate::export::file::write(*job, None, |_, _| {}).unwrap();
+    let csv = std::fs::read_to_string(path).unwrap();
+    let ids: Vec<i64> = csv.lines().skip(1).map(|id| id.parse().unwrap()).collect();
+    assert_eq!(ids, (1..=52).rev().map(|n| n * 3).collect::<Vec<_>>());
+    assert!(app.update(Action::SubmitDataQuery).is_empty());
+    assert!(app.export_form(true).unwrap().summary.contains("156 rows"));
+    assert!(app.prepare_export(&initial).is_err());
+}
+
+#[test]
+fn clearing_an_invalidated_base_keeps_the_filtered_export_until_reload_succeeds() {
+    use crate::model::workspace::QueryInterruption;
+
+    let mut app = filtered_orders();
+    // A committed SQL edit refreshes the filtered page and invalidates its base.
+    let tab = app.active_console_mut();
+    tab.outcome = None;
+    tab.grid.selected_row = 2;
+    tab.grid.selection_anchor = Some(1);
+    tab.query.where_input.clear();
+    tab.query.order_by_input.clear();
+    let before = app.export_form(true).unwrap();
+    let applied = app.active_console().query.submitted.clone();
+    for attempt in 0..3 {
+        let commands = app.update(Action::SubmitDataQuery);
+        let [
+            Command::RunQueryPage {
+                tab_id,
+                generation,
+                connection,
+                page,
+                ..
+            },
+        ] = commands.as_slice()
+        else {
+            panic!("expected an uncached base page");
+        };
+        assert_eq!(page.offset, 0);
+        assert!(app.preview_query_key().is_none());
+        assert_eq!(app.active_console().query.submitted, applied);
+        assert_eq!(app.selected_export_rows(), Some((1, 2)));
+        let success = Action::QueryPageFinished {
+            tab_id: *tab_id,
+            generation: *generation,
+            connection: *connection,
+            outcome: order_ids(1..=156),
+            pagination: ResultPagination::from_page(*page, 156),
+        };
+        if attempt == 2 {
+            app.update(success);
+            break;
+        }
+        if attempt == 0 {
+            app.update(Action::CancelActiveQuery);
+            app.update(Action::QueryCancellationCompleted {
+                tab_id: *tab_id,
+                generation: *generation,
+                connection: *connection,
+                resolution: QueryInterruption::Stopped,
+                message: "stopped".into(),
+            });
+        } else {
+            app.update(Action::QueryPageFailed {
+                tab_id: *tab_id,
+                generation: *generation,
+                connection: *connection,
+                message: "retry".into(),
+            });
+        }
+        // A duplicate reply after either terminal action is stale.
+        app.update(success);
+        let retry = app.export_form(true).unwrap();
+        assert_eq!(retry.preview, before.preview);
+        assert_eq!(retry.detail, before.detail);
+        assert_eq!(app.active_console().query.submitted, applied);
+    }
+    assert!(app.active_console().derived.is_none());
+    assert_eq!(
+        app.active_console().query.submitted,
+        DataQueryOptions::default()
+    );
+    assert!(app.export_form(true).unwrap().summary.contains("156 rows"));
+}
+
+#[test]
+fn replacement_filter_keeps_page_size_and_the_session_that_produced_the_rows() {
+    let mut app = filtered_orders();
+    let source = app.connection.active_identity().unwrap();
+    let tab = app.active_console_mut();
+    tab.last_execution.as_mut().unwrap().draft.dialect = SqlDialect::Sqlite;
+    tab.derived.as_mut().unwrap().pagination.page_size = PageSize::Ten;
+    tab.query.where_input.set("id > 100");
+    app.connection.profile_id = Some(Uuid::new_v4());
+    let commands = app.update(Action::SubmitDataQuery);
+    assert!(
+        matches!(commands.as_slice(), [Command::RunDerivedQueryPage { connection, page, .. }]
+        if *connection == source && *page == PageRequest::first(PageSize::Ten))
+    );
+    app.update(Action::CancelActiveQuery);
+    app.active_console_mut().execution_connection = Some(ConnectionIdentity {
+        generation: source.generation + 1,
+        ..source
+    });
+    assert!(app.update(Action::SubmitDataQuery).is_empty());
+    assert!(!app.active_console().query_running());
+    assert!(app.active_console().query.error.is_some());
+}
+
+#[test]
+fn sql_filter_success_replaces_the_selection_and_total_even_when_empty() {
+    let mut app = filtered_orders();
+    let tab = app.active_console_mut();
+    tab.grid.selected_row = 7;
+    tab.grid.row_offset = 4;
+    tab.grid.selection_anchor = Some(2);
+    let before = app.export_form(true).unwrap();
+    app.active_console_mut().query.where_input.set("id < 0");
+    let [
+        Command::RunDerivedQueryPage {
+            tab_id,
+            source_generation,
+            derived_generation,
+            connection,
+            target,
+            page,
+            ..
+        },
+    ] = &app.update(Action::SubmitDataQuery)[..]
+    else {
+        panic!("expected a replacement query");
+    };
+    assert!(app.update(Action::SubmitDataQuery).is_empty());
+    assert!(app.preview_query_key().is_none());
+    assert_eq!(app.selected_export_rows(), Some((2, 7)));
+    app.update(Action::DerivedQueryPageFinished {
+        tab_id: *tab_id,
+        source_generation: *source_generation,
+        derived_generation: *derived_generation,
+        connection: *connection,
+        target: target.clone(),
+        outcome: order_ids([]),
+        pagination: ResultPagination::from_page(*page, 0),
+    });
+    let tab = app.active_console();
+    assert_eq!(tab.query.submitted.where_clause.as_deref(), Some("id < 0"));
+    assert_eq!(
+        tab.displayed_result_page().unwrap().1,
+        ResultPagination::from_page(*page, 0)
+    );
+    assert_eq!((tab.grid.selected_row, tab.grid.row_offset), (0, 0));
+    assert_eq!(tab.grid.selection_anchor, None);
+    let export = app.export_form(true).unwrap();
+    assert!(export.summary.contains("0 rows"));
+    assert!(export.detail.contains("WHERE id < 0"));
+    assert_eq!(export.preview, "id");
+    assert!(app.prepare_export(&before).is_err());
+}
+
+#[test]
+fn pending_filter_prevents_mode_changes_and_session_loss_restores_the_export_source() {
+    let mut app = filtered_orders();
+    let original = app.export_form(true).unwrap();
+    app.active_console_mut().query.where_input.set("id > 100");
+    let Some(Command::RunDerivedQueryPage {
+        tab_id,
+        source_generation,
+        derived_generation,
+        connection,
+        target,
+        page,
+        ..
+    }) = app.update(Action::SubmitDataQuery).pop()
+    else {
+        panic!("replacement filter")
+    };
+    assert!(!app.transaction_menu_availability()[1].0);
+    for action in [
+        Action::SetTransactionMode(TransactionMode::Manual),
+        Action::ActivateEditorTransaction,
+    ] {
+        assert!(app.update(action).is_empty());
+        assert_eq!(app.active_console().transaction_mode, TransactionMode::Auto);
+    }
+    assert!(matches!(
+        app.workspace_exit_check(),
+        WorkspaceExitCheck::Running
+    ));
+    assert!(app.profile_has_running_work(connection.profile_id));
+    assert!(app.has_running_query());
+    app.update(Action::ConnectionInvalidated {
+        connection,
+        message: "lost".into(),
+    });
+    assert!(!app.active_console().query_running());
+    assert!(!app.has_running_query());
+    app.update(Action::DerivedQueryPageFinished {
+        tab_id,
+        source_generation,
+        derived_generation,
+        connection,
+        target,
+        outcome: order_ids([101]),
+        pagination: ResultPagination::from_page(page, 1),
+    });
+    let after = app.export_form(true).unwrap();
+    assert!(after.identity.stale && after.identity.replay.is_err());
+    assert_eq!(after.preview, original.preview);
+    assert_eq!(after.detail, original.detail);
+    assert_eq!(
+        app.active_console()
+            .displayed_result_page()
+            .unwrap()
+            .1
+            .visible_rows,
+        52
+    );
+}
+
+#[test]
+fn sql_filter_failure_and_cancellation_keep_selection_sort_and_export_source() {
+    let mut app = filtered_orders();
+    app.active_console_mut().grid.selected_row = 2;
+    app.active_console_mut().grid.selection_anchor = Some(1);
+    let selected = app.export_form(true).unwrap();
+    assert_eq!(selected.scope, Scope::Selection);
+    let applied = app.active_console().query.submitted.clone();
+    for cancel in [true, false] {
+        app.active_console_mut()
+            .query
+            .where_input
+            .set("bad_column = 1");
+        app.active_console_mut().query.order_by_input.set("id ASC");
+        let [
+            Command::RunDerivedQueryPage {
+                tab_id,
+                source_generation,
+                derived_generation,
+                connection,
+                target,
+                ..
+            },
+        ] = &app.update(Action::SubmitDataQuery)[..]
+        else {
+            panic!("expected replacement filter");
+        };
+        assert!(app.export_form(true).is_err());
+        assert!(result_screen(&app).contains("showing 52 rows"));
+        assert_eq!(
+            app.active_console()
+                .displayed_result_page()
+                .unwrap()
+                .1
+                .visible_rows,
+            52
+        );
+        assert_eq!(app.active_console().query.submitted, applied);
+        if cancel {
+            app.update(Action::CancelActiveQuery);
+            app.update(Action::DerivedQueryPageFinished {
+                tab_id: *tab_id,
+                source_generation: *source_generation,
+                derived_generation: *derived_generation,
+                connection: *connection,
+                target: target.clone(),
+                outcome: order_ids([10]),
+                pagination: ResultPagination::from_page(PageRequest::first(PageSize::Ten), 1),
+            });
+        } else {
+            app.update(Action::DerivedQueryPageFailed {
+                tab_id: *tab_id,
+                source_generation: *source_generation,
+                derived_generation: *derived_generation,
+                connection: *connection,
+                target: target.clone(),
+                message: "unknown column bad_column".into(),
+            });
+            let text = result_screen(&app);
+            assert!(text.contains("unknown column bad_column"), "{text}");
+            assert!(text.contains("Showing WHERE id % 3 = 0"), "{text}");
+        }
+        let retry = app.export_form(true).unwrap();
+        assert_eq!(retry.identity.stale, !cancel);
+        assert_eq!(retry.preview, selected.preview);
+        assert_eq!(retry.detail, selected.detail);
+        assert_eq!(app.selected_export_rows(), Some((1, 2)));
+        assert_eq!(app.active_console().query.submitted, applied);
+        assert_eq!(
+            app.active_console().query.where_input.value(),
+            "bad_column = 1"
+        );
+        app.update(Action::CancelDataQueryInput);
+        assert_eq!(app.active_console().query.where_input.value(), "id % 3 = 0");
+    }
+}
+
 #[test]
 fn failed_run_preserves_last_source_and_rejects_old_confirmation() {
     let mut app = batch();

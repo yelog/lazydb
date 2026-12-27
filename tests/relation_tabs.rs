@@ -1281,6 +1281,89 @@ fn sorted_preview() -> lazydb::app::App {
 }
 
 #[test]
+fn relation_refresh_preserves_the_displayed_page_on_failure() {
+    use lazydb::model::{
+        pagination::TotalRows,
+        relation::{RelationLoad, RelationSnapshot},
+    };
+    let mut app = sorted_preview();
+    let RelationLoad::Ready(first) = &relation_tab(&app).data else {
+        panic!("expected the first page");
+    };
+    let mut next = first.value.as_ref().clone();
+    let commands = app.update(Action::RelationNextPage);
+    let [Command::LoadRelationPreview(request) | Command::LoadRelationPreviewAfter(request, _)] =
+        commands.as_slice()
+    else {
+        panic!("expected the next page");
+    };
+    next.pagination.offset = request.page.offset;
+    next.pagination.has_next = false;
+    next.pagination.total = TotalRows::Exact(2);
+    app.update(Action::RelationSucceeded {
+        request: request.clone(),
+        snapshot: Box::new(RelationSnapshot::Preview(next)),
+    });
+    let before = relation_tab(&app).pagination;
+    assert_eq!(before.offset, 1);
+    let commands = app.update(Action::RefreshActiveRelation);
+    let [Command::LoadRelationPreview(request)] = commands.as_slice() else {
+        panic!("expected a refresh");
+    };
+    assert_eq!(request.page.offset, 0);
+    assert_eq!(relation_tab(&app).pagination, before);
+    app.update(Action::RelationFailed {
+        request: request.clone(),
+        message: "refresh failed".into(),
+    });
+    assert_eq!(relation_tab(&app).pagination, before);
+}
+
+#[test]
+fn failed_preview_filter_keeps_the_applied_sort_and_paging_source() {
+    let mut app = sorted_preview();
+    let before = relation_tab(&app).pagination;
+    let applied = relation_query(&app).submitted.clone();
+    relation_query_mut(&mut app)
+        .where_input
+        .set("missing_column = 1");
+    relation_query_mut(&mut app).order_by_input.set("id DESC");
+    let commands = app.update(Action::SubmitDataQuery);
+    let [Command::LoadRelationPreview(cancelled)] = commands.as_slice() else {
+        panic!("expected a cancellable preview");
+    };
+    assert!(app.update(Action::SubmitDataQuery).is_empty());
+    app.update(Action::CancelActiveRelationRequest);
+    assert_eq!(relation_query(&app).submitted, applied);
+    let commands = app.update(Action::SubmitDataQuery);
+    let [Command::LoadRelationPreview(request)] = commands.as_slice() else {
+        panic!("expected preview with draft options");
+    };
+    app.update(Action::RelationFailed {
+        request: cancelled.clone(),
+        message: "cancelled".into(),
+    });
+    assert!(matches!(&relation_tab(&app).data,
+        lazydb::model::relation::RelationLoad::Loading { request: active, .. } if active == request));
+    assert_eq!(
+        request.options.where_clause.as_deref(),
+        Some("missing_column = 1")
+    );
+    assert_eq!(relation_query(&app).submitted, applied);
+    app.update(Action::RelationFailed {
+        request: request.clone(),
+        message: "unknown column missing_column".into(),
+    });
+    assert_eq!(relation_tab(&app).pagination, before);
+    assert_eq!(relation_query(&app).submitted, applied);
+    app.update(Action::CancelDataQueryInput);
+    assert_eq!(relation_query(&app).order_by_input.value(), "\"id\" ASC");
+    assert!(matches!(app.update(Action::RelationNextPage).as_slice(),
+        [Command::LoadRelationPreview(request) | Command::LoadRelationPreviewAfter(request, _)]
+        if request.options == applied && request.page.offset == 1));
+}
+
+#[test]
 fn forward_preview_only_seeks_on_the_same_connection_and_sort() {
     let mut app = sorted_preview();
     assert!(matches!(app.update(Action::RelationNextPage).as_slice(),
@@ -3415,6 +3498,23 @@ fn relation_column_sort_appends_and_preserves_where() {
     assert_eq!(
         relation_query(&app).order_by_input.value(),
         "\"id\" DESC, \"name\" DESC"
+    );
+}
+
+#[test]
+fn relation_column_sort_only_edits_an_unfocused_order_draft() {
+    use lazydb::model::data_query::DataQueryInput;
+
+    let mut app = sorted_preview();
+    relation_query_mut(&mut app).order_by_input.set("id DESC");
+    assert!(relation_query(&app).focus.is_none());
+    assert!(app.update(Action::CycleDataColumnSort(1)).is_empty());
+    let query = relation_query(&app);
+    assert_eq!(query.order_by_input.value(), "id DESC, \"data\" DESC");
+    assert_eq!(query.focus, Some(DataQueryInput::OrderBy));
+    assert_eq!(
+        query.submitted.order_by_clause.as_deref(),
+        Some("\"id\" ASC")
     );
 }
 

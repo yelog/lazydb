@@ -9095,6 +9095,65 @@ fn query_bar_keeps_unicode_input_and_disabled_state_safe() {
 }
 
 #[test]
+fn idle_query_bar_returns_rows_to_the_grid_and_expands_on_click_or_keyboard() {
+    for (width, height, saved) in [(56, 20, 3), (80, 24, 1), (120, 30, 1), (160, 40, 1)] {
+        let mut app = fixture();
+        app.focus = Focus::Results;
+        app.active_console_mut().query.capability = DataQueryCapability::Sql;
+        let (_, idle) = render_with_state(&app, width, height);
+        let initial_rows = idle.grid_viewport.unwrap().visible_rows;
+        let input = |field| {
+            idle.hit_regions
+                .iter()
+                .find(|r| r.target == HitTarget::DataQueryInput(field))
+                .unwrap()
+                .area
+        };
+        let filter = input(DataQueryInput::Where);
+        let sort = input(DataQueryInput::OrderBy);
+        assert_eq!(filter.height, 1);
+        assert_eq!(filter.y, sort.y);
+        let action = map_mouse(
+            MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: sort.x + 2,
+                row: sort.y,
+                modifiers: KeyModifiers::NONE,
+            },
+            &idle,
+            &app,
+        )
+        .unwrap();
+        assert_eq!(action, Action::FocusDataQueryInput(DataQueryInput::OrderBy));
+        assert!(app.update(action).is_empty());
+        let (_, expanded) = render_with_state(&app, width, height);
+        assert_eq!(
+            expanded.grid_viewport.unwrap().visible_rows + saved,
+            initial_rows
+        );
+        assert!(expanded.cursor.is_some());
+        app.update(Action::CancelDataQueryInput);
+        let key = KeyEvent::new(KeyCode::Char('/'), KeyModifiers::NONE);
+        let action = Keymap::default().map(key, &app).unwrap();
+        assert!(app.update(action).is_empty());
+        app.update(Action::DataQueryPaste("name = '广州'".into()));
+        let (_, resized) = render_with_state(&app, 56, 20);
+        assert!(resized.cursor.is_some());
+        assert_eq!(
+            app.active_console().query.focus,
+            Some(DataQueryInput::Where)
+        );
+        assert_eq!(
+            app.active_console().query.where_input.value(),
+            "name = '广州'"
+        );
+        app.update(Action::CancelDataQueryInput);
+        let (_, restored) = render_with_state(&app, width, height);
+        assert_eq!(restored.grid_viewport.unwrap().visible_rows, initial_rows);
+    }
+}
+
+#[test]
 fn compact_query_bar_places_fields_side_by_side_when_the_inputs_remain_usable() {
     let mut app = fixture();
     app.focus = Focus::Results;

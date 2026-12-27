@@ -751,10 +751,10 @@ Row insertion and deletion remain available in Relation Data only.
 When the Result set comes from a successful, read-only, single-query SQL
 execution that supports derived queries, clicking a column header uses the
 same cycle as Relation Data: `DESC`, `ASC`, and unsorted. A new key is appended
-after existing keys, and multi-key indicators show priority. The action updates
-the Result set's ORDER BY draft and reruns the derived query from page one;
-it does not sort only the rows currently visible in memory. The original SQL
-editor text is unchanged.
+after existing keys, and multi-key indicators show priority. With no pending
+edits to WHERE or ORDER BY, the derived query runs again from page one.
+With a pending draft, a header click only edits ORDER BY. Press `Enter`
+to apply both fields. The original SQL editor text is unchanged.
 
 Header sorting is unavailable while a derived query is running or when the
 source query cannot be safely wrapped. Queries with duplicate output column
@@ -789,14 +789,13 @@ The catalog contexts are `RelationDataBrowse`, `RelationDataEdit`,
 In Relation Data, click a column header to cycle that column through `DESC`,
 `ASC`, and unsorted. A newly sorted column is appended after existing sort
 columns; the numbers shown with multiple sort indicators identify priority,
-with `1` applied first. The header action updates the `ORDER BY` input and
-submits the preview as if `Enter` were pressed.
+with `1` applied first. The header action updates the `ORDER BY` input.
+It submits the preview immediately only when neither field has a draft.
 
-Typing in WHERE or ORDER BY creates a draft. Draft text does not reload the
-preview until `Enter`; `Esc` restores the last submitted clauses. Invalid
-clauses remain visible as drafts with an error, while the last valid snapshot
-stays on screen. Header sorting is ignored while the current ORDER BY draft
-cannot be parsed.
+Typing in WHERE or ORDER BY creates a draft. Press `Enter` to submit, or
+`Esc` to restore the last successful clauses. Invalid clauses remain visible
+with an error while the last valid snapshot stays on screen. Header sorting
+is ignored while the current ORDER BY draft cannot be parsed.
 
 ### Browse
 
@@ -1088,13 +1087,29 @@ original value, including any characters escaped for display.
 Data Query input is available only in a Data view with a valid SQL or Relation
 query capability. It replaces the underlying grid hints.
 
+Empty WHERE and ORDER BY controls share one line until you click a control
+or press `/` or `s`. Editing expands the inputs. Applied conditions and
+unsubmitted changes stay visible when you leave the input.
+
+When the fields differ from the displayed result, `Draft` identifies the
+conditions still in effect. The grid, sort indicators, copy and export use
+the last successful page. File export waits until the request finishes.
+Failure or cancellation preserves the previous page and selection. A successful
+replacement, including zero rows, starts at the first page. To remove all
+filters and sorting, clear both fields and press `Enter`.
+
+In a manual transaction, filters, sorting and pagination use the transaction's
+connection, including its uncommitted changes. Filter previews stay out of
+execution history. After commit or rollback, you can export the loaded rows.
+Run the SELECT again to filter or load another page.
+
 | Keys | Behavior |
 | --- | --- |
 | Printable text, Backspace, Delete | Edit WHERE/ORDER BY text |
 | `Ctrl-w/U/H` | Text editing controls |
 | `Tab`, `Shift-Tab` | Switch WHERE and ORDER BY |
 | `Enter` | Submit query |
-| `Esc` | Cancel input |
+| `Esc` | Restore the applied clauses and return to the grid |
 | `Ctrl-n`, `Ctrl-p` | Next/previous completion when completion is open |
 | `Tab` or `Enter` | Accept completion when completion is open |
 | `Esc` | Dismiss completion when completion is open |

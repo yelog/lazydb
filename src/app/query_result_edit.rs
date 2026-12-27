@@ -12,6 +12,30 @@ const NOT_EDITABLE: &str =
 const STALE: &str = "The result's connection or target changed. Run the query again before editing";
 
 impl ConsoleTab {
+    /// The first manual SELECT captures the idle generation before BEGIN.
+    /// Its transaction owns both the base page and any filtered pages.
+    pub(super) fn result_transaction_matches(&self) -> bool {
+        let Some(last) = &self.last_execution else {
+            return false;
+        };
+        let draft = &last.draft;
+        if self.transaction_mode != draft.transaction_mode {
+            return false;
+        }
+        match self.transaction_mode {
+            TransactionMode::Auto => self.transaction_state == TransactionState::Idle,
+            TransactionMode::Manual => {
+                let expected = if draft.transaction_state == TransactionState::Idle {
+                    draft.transaction_generation.saturating_add(1)
+                } else {
+                    draft.transaction_generation
+                };
+                self.transaction_state == TransactionState::Active
+                    && self.transaction_generation == expected
+            }
+        }
+    }
+
     pub(crate) fn result_source_column(&self, column: usize) -> Option<&(String, String, bool)> {
         let metadata = self.result_edit.as_ref()?.metadata();
         let binding = metadata.columns.get(column)?.as_ref()?;
@@ -34,7 +58,7 @@ impl ConsoleTab {
 
     /// A returned UPDATE row belongs to just one base table. Re-evaluate the
     /// original SELECT to restore aliases, derived values, sorting and joins.
-    pub(super) fn reload_result_page(&mut self) -> Vec<Command> {
+    pub(super) fn reload_result_page(&mut self, clear_filter: bool) -> Vec<Command> {
         let Some(last) = self.last_execution.as_ref() else {
             return Vec::new();
         };
@@ -47,9 +71,17 @@ impl ConsoleTab {
         self.result_edit = None;
         self.outcome = None;
         self.short_page_offsets = Default::default();
-        let base = PageRequest::at(self.pagination.page_size, self.pagination.offset);
+        let base = if clear_filter {
+            PageRequest::first(
+                self.derived
+                    .as_ref()
+                    .map_or(self.pagination.page_size, |d| d.pagination.page_size),
+            )
+        } else {
+            PageRequest::at(self.pagination.page_size, self.pagination.offset)
+        };
         self.pagination = ResultPagination::from_page(base, 0);
-        if self.derived.is_some() {
+        if !clear_filter && self.derived.is_some() {
             let derived_generation = self.next_derived_generation();
             let derived = self.derived.as_mut().expect("derived page");
             let page = PageRequest::at(derived.pagination.page_size, derived.pagination.offset);
@@ -216,17 +248,21 @@ impl App {
             return;
         }
         tab.grid.selection_anchor = None;
+        tab.grid.selected_row = 0;
+        tab.grid.row_offset = 0;
         let id = tab.id;
         self.reset_result_edit(id);
     }
 
     pub(super) fn result_page_connection(&self, tab: &ConsoleTab) -> Option<ConnectionIdentity> {
         let last = tab.last_execution.as_ref()?;
-        if last.draft.dialect != SqlDialect::Postgres
-            || tab.transaction_mode != TransactionMode::Auto
-        {
-            return self.database_command_identity();
+        // A transaction-scoped SELECT cannot be paged or filtered through the
+        // auto-commit pool after COMMIT, ROLLBACK, or a mode change.
+        if !tab.result_transaction_matches() {
+            return None;
         }
+        // A different workspace may now be active. The page must still be
+        // read from the session that produced the displayed result.
         if self.profile_operation_blocks_database_commands() {
             return None;
         }
@@ -240,7 +276,12 @@ impl App {
             self.database_command_identity()
                 .filter(|id| id.profile_id == target.profile_id)?
         };
-        if last.draft.connection != identity || &last.draft.target != target {
+        if last.draft.connection != identity
+            || &last.draft.target != target
+            || tab
+                .execution_connection
+                .is_some_and(|bound| bound != identity)
+        {
             return None;
         }
         Some(identity)
@@ -513,7 +554,7 @@ impl App {
             self.notify_success("Result set", "Changes committed");
             return self.continue_deferred(prompt.intent);
         }
-        let commands = tab.reload_result_page();
+        let commands = tab.reload_result_page(false);
         self.notify_success("Result set", "Changes committed");
         commands
     }
