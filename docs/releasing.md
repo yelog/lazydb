@@ -100,14 +100,13 @@ Configure both destinations before the first stable or beta release.
   package's Actions settings. New packages default to private. For anonymous
   pulls, [set the package to Public](https://docs.github.com/en/packages/learn-github-packages/configuring-a-packages-access-control-and-visibility)
   after the first push. GitHub makes that change permanent.
-- **Docker Hub** publishes to `docker.io/${DOCKERHUB_USERNAME}/lazydb`.
-  [Create a public repository](https://docs.docker.com/docker-hub/repos/create/)
-  named `lazydb` under the publishing Docker ID. Under **Settings → Secrets
-  and variables → Actions** in the GitHub repository, add the following entries.
+- **Docker Hub** publishes to [`yelogeek/lazydb`](https://hub.docker.com/r/yelogeek/lazydb).
+  Under **Settings → Secrets and variables → Actions** in the GitHub repository,
+  configure the following entries.
 
 | Repository setting | Name | Value |
 | --- | --- | --- |
-| Variable | `DOCKERHUB_USERNAME` | Docker ID that owns the repository, e.g. `yelog`. This sets both the login and the image namespace. |
+| Variable | `DOCKERHUB_USERNAME` | `yelogeek` sets both the Docker Hub login and the image namespace. |
 | Secret | `DOCKERHUB_TOKEN` | Docker Hub [personal access token](https://docs.docker.com/security/access-tokens/reference/#personal-access-token-permissions) with **Repo Read & Write**. |
 
 ### Publication and verification
@@ -138,14 +137,14 @@ so releases in the same channel wait their turn. Only the highest published
 version in that channel can move the alias, so an older retry leaves it alone.
 
 Verify that each version tag lists both `linux/amd64` and `linux/arm64`.
-Replace `VERSION` in both commands and set `DOCKERHUB_USERNAME` to the
-publishing Docker ID. Use the index digest from the chosen registry to pin both
+Replace `VERSION` in both commands with the release version.
+Use the index digest from the chosen registry to pin both
 platforms. See the [MCP deployment guide](mcp-http.md#choose-a-release-image)
 for Compose usage.
 
 ```bash
 docker buildx imagetools inspect ghcr.io/yelog/lazydb:VERSION
-docker buildx imagetools inspect "docker.io/${DOCKERHUB_USERNAME}/lazydb:VERSION"
+docker buildx imagetools inspect yelogeek/lazydb:VERSION
 ```
 
 ## Pages Custom Domain

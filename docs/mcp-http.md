@@ -76,30 +76,26 @@ docker compose -f docker-compose.mcp.yml down
 
 ## Choose a release image
 
-Set `LAZYDB_MCP_IMAGE` to the full image reference from GitHub Container
+Set `LAZYDB_MCP_IMAGE` to an image reference from GitHub Container
 Registry (GHCR) or Docker Hub. Both use the same tags. Docker automatically
 selects `linux/amd64` or `linux/arm64` for your host.
 
-The Docker Hub repository is `docker.io/${DOCKERHUB_USERNAME}/lazydb`.
-The release workflow reads the publisher's Docker ID from the
-`DOCKERHUB_USERNAME` GitHub Actions variable. The Docker Hub examples use
-`yelog`. Replace it with the publisher's Docker ID if it differs.
-
-Once the stable image is published on Docker Hub, pull and start it in the
-shell where you set the database credentials.
+Once the stable image is published to
+[`yelogeek/lazydb` on Docker Hub](https://hub.docker.com/r/yelogeek/lazydb),
+pull and start it in the shell where you set the database credentials.
 
 ```bash
-export LAZYDB_MCP_IMAGE=docker.io/yelog/lazydb:latest
+export LAZYDB_MCP_IMAGE=yelogeek/lazydb:latest
 docker pull "$LAZYDB_MCP_IMAGE"
 docker compose -f docker-compose.mcp.yml up -d --pull never --wait
 ```
 
-| Selection | GHCR (default registry) | Docker Hub example |
+| Selection | GHCR (default registry) | Docker Hub |
 | --- | --- | --- |
-| Stable channel | `ghcr.io/yelog/lazydb:latest` | `docker.io/yelog/lazydb:latest` |
-| Prerelease channel | `ghcr.io/yelog/lazydb:beta` | `docker.io/yelog/lazydb:beta` |
-| Specific release | `ghcr.io/yelog/lazydb:0.4.1` | `docker.io/yelog/lazydb:0.4.1` |
-| Specific prerelease | `ghcr.io/yelog/lazydb:0.4.1-beta.1` | `docker.io/yelog/lazydb:0.4.1-beta.1` |
+| Stable channel | `ghcr.io/yelog/lazydb:latest` | `yelogeek/lazydb:latest` |
+| Prerelease channel | `ghcr.io/yelog/lazydb:beta` | `yelogeek/lazydb:beta` |
+| Specific release | `ghcr.io/yelog/lazydb:0.4.1` | `yelogeek/lazydb:0.4.1` |
+| Specific prerelease | `ghcr.io/yelog/lazydb:0.4.1-beta.1` | `yelogeek/lazydb:0.4.1-beta.1` |
 
 The version numbers illustrate the tag format. Both registries also accept
 the leading `v`, as in `v0.4.1`. To pin both platforms to an exact image,

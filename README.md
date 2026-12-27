@@ -111,7 +111,8 @@ docker run --rm lazydb:local version --json
 
 The release workflow targets Linux on AMD64 and ARM64. After the first
 stable image is published, use `ghcr.io/yelog/lazydb:latest` or
-[choose a Docker Hub image or specific version](docs/mcp-http.md#choose-a-release-image).
+`yelogeek/lazydb:latest` on [Docker Hub](https://hub.docker.com/r/yelogeek/lazydb).
+See [image tags and versions](docs/mcp-http.md#choose-a-release-image) to pin a release.
 
 ## Supported Databases
 

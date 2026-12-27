@@ -1,6 +1,7 @@
 # Point LAZYDB_DB_URL at an existing database reachable from this container.
 # Start with docker compose -f docker-compose.mcp.yml up -d --wait
-# Set LAZYDB_MCP_IMAGE to use Docker Hub, pin a tag or digest, or run a local build.
+# Set LAZYDB_MCP_IMAGE=yelogeek/lazydb:latest to pull from Docker Hub.
+# You can also pin a tag or digest, or run a local build.
 services:
   lazydb-mcp:
     image: ${LAZYDB_MCP_IMAGE:-ghcr.io/yelog/lazydb:latest}
