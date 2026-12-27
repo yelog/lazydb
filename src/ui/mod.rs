@@ -2918,7 +2918,28 @@ fn render_explorer(
     state: &mut UiState,
     icons: icons::IconSet,
 ) {
-    let block = panel_block(" EXPLORER ", app.focus == Focus::Explorer, theme);
+    let search_title;
+    let title = if app.explorer.find.is_some() {
+        " EXPLORER · Visible "
+    } else if let Some(search) = &app.explorer.search {
+        if let Some(connection) = search.connection
+            && let Some(profile) = app.profiles.iter().find(|p| p.id == connection.profile_id)
+        {
+            search_title = truncate_to_cell_width(
+                &format!(
+                    " Loaded catalog · @{} ",
+                    sanitize_terminal_text(&profile.name)
+                ),
+                area.width.saturating_sub(2),
+            );
+            &search_title
+        } else {
+            " Loaded catalog "
+        }
+    } else {
+        " EXPLORER "
+    };
+    let block = panel_block(title, app.focus == Focus::Explorer, theme);
     let inner = block.inner(area);
     frame.render_widget(block, area);
     let tree_height = inner
@@ -3400,6 +3421,8 @@ fn render_explorer_search(
     state: &mut UiState,
     icons: icons::IconSet,
 ) {
+    use crate::model::workspace::ExplorerSearchLifecycle;
+
     if area.is_empty() {
         return;
     }
@@ -3541,19 +3564,20 @@ fn render_explorer_search(
         );
     } else if result_height > 0 {
         let message = match &search.lifecycle {
-            crate::model::workspace::ExplorerSearchLifecycle::Idle => {
-                "Type to search all objects".to_owned()
+            _ if search.connection.is_none() => {
+                "No active catalog.\nOmni can search local items.".to_owned()
             }
-            crate::model::workspace::ExplorerSearchLifecycle::Loading => {
-                "Indexing catalog...".to_owned()
+            ExplorerSearchLifecycle::Idle => {
+                "Type to search all objects\nin the loaded catalog".to_owned()
             }
-            crate::model::workspace::ExplorerSearchLifecycle::Ready => {
+            ExplorerSearchLifecycle::Loading => "Indexing catalog...".to_owned(),
+            ExplorerSearchLifecycle::Ready => {
                 format!(
                     "No objects match \"{}\"",
                     sanitize_terminal_text(search.query.value())
                 )
             }
-            crate::model::workspace::ExplorerSearchLifecycle::Failed(message) => {
+            ExplorerSearchLifecycle::Failed(message) => {
                 format!("{}  Ctrl+R retry", sanitize_terminal_text(message))
             }
         };
@@ -3567,8 +3591,8 @@ fn render_explorer_search(
 
     if area.height > 1 {
         let status = match &search.lifecycle {
-            crate::model::workspace::ExplorerSearchLifecycle::Loading => "Searching...".to_owned(),
-            crate::model::workspace::ExplorerSearchLifecycle::Failed(message) => {
+            ExplorerSearchLifecycle::Idle if search.connection.is_some() => "Esc close".to_owned(),
+            ExplorerSearchLifecycle::Failed(message) => {
                 if search.frontend_rows.is_empty() {
                     format!(
                         "Search failed: {}  Ctrl+R retry",
@@ -3582,10 +3606,18 @@ fn render_explorer_search(
                     )
                 }
             }
-            _ => format!(
-                "{} results  n/N next/prev  Enter locate  Esc close",
-                search.frontend_match_rows.len()
-            ),
+            _ if search.frontend_match_rows.is_empty() => app
+                .key_bindings
+                .display_for("omni")
+                .filter(|keys| !keys.is_empty())
+                .map_or_else(
+                    || "Esc close".to_owned(),
+                    |keys| format!("{keys} Omni  Esc close"),
+                ),
+            _ if search.phase == ExplorerSearchPhase::Confirmed => {
+                "n/N next/prev  Esc close".to_owned()
+            }
+            _ => format!("{} ↑↓  Enter locate  Esc", search.frontend_match_rows.len()),
         };
         frame.render_widget(
             Paragraph::new(status).style(Style::new().fg(theme.muted).bg(theme.surface)),

@@ -9,13 +9,22 @@ use ratatui::{
 };
 use unicode_width::UnicodeWidthChar;
 
-use crate::{app::App, security::sanitize_terminal_text};
+use crate::{
+    app::App,
+    model::{
+        omni::{OmniFilter, OmniItemId, OmniState, OmniStep},
+        session::SessionStatus,
+        workspace::ConnectionStatus,
+    },
+    security::sanitize_terminal_text,
+};
 
 use super::{
     HitRegion, HitTarget, UiState,
     icons::IconSet,
     render_text_input,
     shortcut_hints::{self, ShortcutHint},
+    target_label,
     theme::Theme,
 };
 
@@ -63,6 +72,77 @@ pub(super) fn layout(area: Rect, has_status: bool) -> Option<OmniLayout> {
     })
 }
 
+fn scope_title(app: &App, omni: &OmniState, width: u16) -> String {
+    match omni.step {
+        OmniStep::Favorites => return " SQL FAVORITES • LOCAL ".to_owned(),
+        OmniStep::NameConsole { profile_id, .. } => {
+            let prefix = " NEW CONSOLE · ";
+            let target = match profile_id {
+                Some(id) => app.profiles.iter().find(|p| p.id == id).map_or_else(
+                    || "Missing connection".to_owned(),
+                    |p| {
+                        target_label::connection(
+                            p,
+                            &app.profiles,
+                            width.saturating_sub(prefix.cell_width()),
+                        )
+                    },
+                ),
+                None => "Unbound".to_owned(),
+            };
+            return format!("{prefix}{target}");
+        }
+        OmniStep::Root => {}
+        _ => return " OMNI ".to_owned(),
+    }
+
+    let catalog = matches!(omni.filter, OmniFilter::All | OmniFilter::Catalog)
+        .then(|| app.omni_catalog_profile(omni))
+        .flatten();
+    let scope = omni
+        .profile_scope
+        .and_then(|id| app.profiles.iter().find(|profile| profile.id == id));
+    let connected = scope
+        .or_else(|| app.active_profile())
+        .is_some_and(|profile| {
+            (app.connection.status == ConnectionStatus::Connected
+                && app.connection.profile_id == Some(profile.id))
+                || app.sessions.iter().any(|session| {
+                    session.identity.profile_id == profile.id
+                        && session.status == SessionStatus::Connected
+                })
+        });
+    let source = match omni.filter {
+        OmniFilter::Commands => "Commands · Local only",
+        OmniFilter::Profiles => "Connections · Local only",
+        _ if catalog.is_some() => "Local + catalog",
+        _ if connected => "Local only",
+        _ => "Offline · Local only",
+    };
+    if let Some(profile) = scope {
+        let prefix = " OMNI · @";
+        let suffix = format!(" · {source} ");
+        let name = target_label::connection(
+            profile,
+            &app.profiles,
+            width
+                .saturating_sub(prefix.cell_width() + suffix.cell_width())
+                .max(9),
+        );
+        format!("{prefix}{name}{suffix}")
+    } else if let Some(profile) = catalog {
+        let prefix = format!(" OMNI · {source} on @");
+        let name = target_label::connection(
+            profile,
+            &app.profiles,
+            width.saturating_sub(prefix.cell_width()),
+        );
+        format!("{prefix}{name}")
+    } else {
+        format!(" OMNI · {source} ")
+    }
+}
+
 pub(super) fn render(
     frame: &mut Frame<'_>,
     app: &App,
@@ -75,13 +155,25 @@ pub(super) fn render(
     };
     let area = frame.area();
     let visible = omni.visible_items();
-    let favorites = omni.step == crate::model::omni::OmniStep::Favorites;
+    let favorites = omni.step == OmniStep::Favorites;
+    let root = omni.step == OmniStep::Root;
+    let selecting_scope = root && matches!(omni.selected, Some(OmniItemId::Profile(_)));
     let status = omni
         .visible_status()
         .unwrap_or(if favorites && visible.is_empty() {
             "No matching SQL files. Use Save SQL as Favorite to create one."
         } else if favorites {
             "Enter opens an unbound copy    Ctrl-r refresh"
+        } else if matches!(omni.step, OmniStep::NameConsole { .. }) {
+            "Type a console name or press Enter for the default"
+        } else if root && omni.profile_scope.is_some() && omni.query().is_empty() {
+            "Backspace clears the connection filter"
+        } else if root && omni.profile_scope.is_none() && omni.query().is_empty() {
+            "> Commands   @ Connections   # SQL favorites   Consoles   Tables & views"
+        } else if selecting_scope {
+            "Enter limits search to this connection without connecting"
+        } else if root && matches!(omni.selected, Some(OmniItemId::Catalog(_))) {
+            "Shift-Tab shows table actions"
         } else if visible.is_empty() {
             "No matching actions or objects"
         } else {
@@ -97,19 +189,21 @@ pub(super) fn render(
         return;
     };
     let popup = layout.popup;
+    let toggle_label = " Tab -> Help ";
+    let toggle_width = toggle_label.cell_width();
+    let title_width = popup.width.saturating_sub(2 + toggle_width);
     frame.render_widget(Clear, popup);
     let block = Block::new()
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
         .border_style(Style::new().fg(theme.accent))
         .style(Style::new().fg(theme.text).bg(theme.surface_raised))
-        .title(if favorites {
-            " SQL FAVORITES • LOCAL "
-        } else {
-            " OMNI "
-        })
+        .title(super::truncate_to_cell_width(
+            &scope_title(app, omni, title_width),
+            title_width,
+        ))
         .title_top(
-            Line::from(Span::styled(" Tab -> Help ", Style::new().fg(theme.muted)))
+            Line::from(Span::styled(toggle_label, Style::new().fg(theme.muted)))
                 .alignment(Alignment::Right),
         );
     let inner = block.inner(popup);
@@ -118,7 +212,13 @@ pub(super) fn render(
     render_text_input(
         frame,
         layout.input,
-        if favorites { "# " } else { "> " },
+        if favorites {
+            "# "
+        } else if root {
+            "/ "
+        } else {
+            "> "
+        },
         &omni.query,
         Style::new().fg(theme.text).bg(theme.surface_raised),
         state,
@@ -127,8 +227,6 @@ pub(super) fn render(
         area: popup,
         target: HitTarget::Omni,
     });
-    let toggle_label = " Tab -> Help ";
-    let toggle_width = toggle_label.chars().count() as u16;
     state.hit_regions.push(HitRegion {
         area: Rect::new(
             popup.right().saturating_sub(1).saturating_sub(toggle_width),
@@ -169,7 +267,7 @@ pub(super) fn render(
         .enumerate()
         .map(|(offset, item)| {
             let selected = Some(&item.id) == omni.selected.as_ref();
-            let title = sanitize_terminal_text(&item.title);
+            let title = target_label::single_line(&item.title);
             let subtitle = sanitize_terminal_text(&item.subtitle);
             let width = usize::from(list_area.width);
             let marker = if selected { "> " } else { "  " };
@@ -196,7 +294,7 @@ pub(super) fn render(
                 crate::model::omni::OmniItemKind::Resume => icons.omni_resume(),
             };
             let icon_width = usize::from(icon.cell_width());
-            let available = width.saturating_sub(marker_width + icon_width + 1);
+            let available = width.saturating_sub(marker_width);
             let (location_icon, location_name, location_path) = item
                 .location
                 .as_ref()
@@ -206,7 +304,8 @@ pub(super) fn render(
                         .find(|profile| profile.id == location.profile_id)
                         .map(|profile| {
                             let icon = icons.database(profile.kind).to_owned();
-                            let name = sanitize_terminal_text(&profile.name);
+                            let name =
+                                target_label::connection(profile, &app.profiles, list_area.width);
                             let mut path = Vec::new();
                             if let Some(database) =
                                 location.database.as_deref().filter(|v| !v.is_empty())
@@ -221,7 +320,19 @@ pub(super) fn render(
                             (Some(icon), name, path.join(" / "))
                         })
                 })
-                .unwrap_or((None, subtitle.clone(), String::new()));
+                .unwrap_or_else(|| {
+                    let name =
+                        match item.id {
+                            OmniItemId::Console {
+                                profile_id: Some(id),
+                                ..
+                            } => app.profiles.iter().find(|p| p.id == id).map(|p| {
+                                target_label::connection(p, &app.profiles, list_area.width)
+                            }),
+                            _ => None,
+                        };
+                    (None, name.unwrap_or(subtitle), String::new())
+                });
             let right_text_width = usize::from(location_name.cell_width())
                 + usize::from(location_path.cell_width())
                 + opened_width
@@ -230,10 +341,23 @@ pub(super) fn render(
                 .as_deref()
                 .map_or(0, |value| usize::from(value.cell_width()) + 1);
             let right_width = right_text_width + right_icon_width;
-            let title_width = available
+            // Reserve room for the object even when its qualified path is
+            // longer than the entire popup. Short names still leave room for metadata.
+            let text_budget = available.saturating_sub(icon_width + 1);
+            let title_width = text_budget
                 .saturating_sub(right_width.saturating_add(2))
-                .max(1);
-            let title = truncate_cells_ellipsis(&title, title_width, icons);
+                .max(text_budget * 2 / 5);
+            let title = match item.id {
+                OmniItemId::Profile(id) => app
+                    .profiles
+                    .iter()
+                    .find(|profile| profile.id == id)
+                    .map(|profile| {
+                        target_label::connection(profile, &app.profiles, title_width as u16)
+                    }),
+                _ => None,
+            }
+            .unwrap_or_else(|| truncate_cells_ellipsis(&title, title_width, icons));
             let left_width = icon_width + 1 + usize::from(title.cell_width());
             let right_budget = available.saturating_sub(left_width + 2).min(right_width);
             let metadata_budget = right_budget.saturating_sub(right_icon_width);
@@ -339,7 +463,7 @@ pub(super) fn render(
             status_area,
         );
     }
-    let footer = if matches!(omni.step, crate::model::omni::OmniStep::Root) {
+    let footer = if root {
         [
             ShortcutHint::with_keys(
                 "↑/↓",
@@ -348,7 +472,7 @@ pub(super) fn render(
             ),
             ShortcutHint::with_keys(
                 "Enter",
-                "open",
+                if selecting_scope { "filter" } else { "open" },
                 [KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)],
             ),
             ShortcutHint::with_keys(

@@ -427,8 +427,8 @@ not expose every session. Filtering applies to the bounded visible snapshot.
 | `h/l`, Left/Right | Collapse/expand |
 | `o` | Toggle expansion |
 | `Enter` | Open/activate selected node; a MongoDB collection opens its documents without revealing its indexes |
-| `/` | Open visible-node find |
-| `f` | Open catalog search |
+| `/` | Find visible entries in the expanded Explorer tree |
+| `f` | Search the active connection's loaded catalog, including collapsed branches |
 | `n/N` | Next/previous confirmed find/search match |
 | `Enter` on `No profiles` | New connection |
 | `a` on `No profiles` or a connection | Open the add-to-connection menu |
@@ -450,6 +450,10 @@ Esc cycle or close it. Catalog search Editing accepts text, Backspace, Ctrl-W
 (delete the previous whitespace-delimited word), Ctrl-U (clear), navigation,
 Enter to locate, and Esc; after confirmation, `n`, `N`, and Esc are the active
 controls.
+
+If the loaded catalog has no matches, press `F2` to carry the search text
+into [Omni](omni-bar.md). Closing Omni returns to the original Explorer
+search with its text intact.
 
 The Explorer `a` and catalog-object `e` rows are capability-aware. They are
 not shown for unsupported drivers, synthetic/status rows, or objects without

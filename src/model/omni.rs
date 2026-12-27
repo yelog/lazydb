@@ -77,6 +77,13 @@ pub struct OmniItem {
     pub availability: crate::commands::CommandAvailability,
     pub opened: bool,
     pub location: Option<OmniLocation>,
+    /// Remote hits may refer to a branch not yet loaded in Explorer.
+    pub(crate) search_hit: Option<
+        Box<(
+            crate::identity::ConnectionIdentity,
+            crate::db::catalog::CatalogSearchHit,
+        )>,
+    >,
 }
 
 impl OmniItem {
@@ -100,12 +107,12 @@ impl OmniItem {
             availability: crate::commands::CommandAvailability::Ready,
             opened: false,
             location: None,
+            search_hit: None,
         }
     }
 
-    fn searchable_fields(&self) -> impl Iterator<Item = &str> {
-        std::iter::once(self.title.as_str())
-            .chain(std::iter::once(self.subtitle.as_str()))
+    fn searchable_metadata(&self) -> impl Iterator<Item = &str> {
+        std::iter::once(self.subtitle.as_str())
             .chain(std::iter::once(self.category.as_str()))
             .chain(self.keywords.iter().map(String::as_str))
     }
@@ -157,6 +164,8 @@ struct OmniStepState {
     step: OmniStep,
     query: TextInput,
     selected: Option<OmniItemId>,
+    items: Vec<OmniItem>,
+    scroll: usize,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -212,7 +221,14 @@ impl OmniState {
     }
 
     pub fn edit(&mut self, edit: crate::model::text_input::TextInputEdit) {
-        if self.query.apply(edit) {
+        if edit == crate::model::text_input::TextInputEdit::Backspace
+            && self.step == OmniStep::Root
+            && self.query.value().is_empty()
+            && self.profile_scope.is_some()
+        {
+            self.profile_scope = None;
+            self.query_changed();
+        } else if self.query.apply(edit) {
             self.query_changed();
         }
     }
@@ -242,6 +258,11 @@ impl OmniState {
         self.filter = filter;
         if let Some(profile_id) = scope {
             self.profile_scope = Some(profile_id);
+        }
+        // Rerank on user input. A later catalog response for the same text
+        // goes through set_items and keeps the user's current selection.
+        if self.step == OmniStep::Root && self.filter == OmniFilter::All {
+            self.selected = None;
         }
         // Exact commands and aliases win over a previously selected prefix
         // match (for example, typing >back must not run Backup Database).
@@ -282,11 +303,10 @@ impl OmniState {
     }
 
     pub fn visible_items(&self) -> Vec<&OmniItem> {
-        let query = self.parsed_query();
-        let tokens = query
-            .split_whitespace()
-            .map(str::to_lowercase)
-            .collect::<Vec<_>>();
+        let query = self.parsed_query().trim().to_lowercase();
+        let tokens = query.split_whitespace().collect::<Vec<_>>();
+        let root = self.step == OmniStep::Root && self.filter == OmniFilter::All;
+        let current = self.origin_profile_id.or(self.origin.profile_id);
         let mut matches = self
             .items
             .iter()
@@ -299,44 +319,61 @@ impl OmniState {
                     })
             })
             .filter_map(|item| {
-                let fields = item
-                    .searchable_fields()
-                    .map(str::to_lowercase)
-                    .collect::<Vec<_>>();
-                let matched = tokens
-                    .iter()
-                    .all(|token| fields.iter().any(|field| field.contains(token)));
-                matched.then(|| {
-                    let title = item.title.to_lowercase();
-                    let score = if query.is_empty() {
-                        0
-                    } else if title == query.to_lowercase()
-                        || (self.filter == OmniFilter::Commands
-                            && item
-                                .keywords
-                                .iter()
-                                .any(|word| word.eq_ignore_ascii_case(&query)))
-                    {
-                        4
-                    } else if title.starts_with(&query.to_lowercase()) {
-                        3
-                    } else if title.contains(&query.to_lowercase()) {
+                let title = item.title.to_lowercase();
+                if !tokens.iter().all(|token| {
+                    title.contains(token)
+                        || item
+                            .searchable_metadata()
+                            .any(|field| field.to_lowercase().contains(*token))
+                }) {
+                    return None;
+                }
+                let score = if query.is_empty() {
+                    if root && item.kind == OmniItemKind::Recent {
                         2
                     } else {
-                        1
-                    };
-                    (score, item)
-                })
+                        u8::from(root && item.opened)
+                    }
+                } else if title == query
+                    || (self.filter == OmniFilter::Commands
+                        && item
+                            .keywords
+                            .iter()
+                            .any(|word| word.eq_ignore_ascii_case(&query)))
+                {
+                    4
+                } else if title.starts_with(&query) {
+                    3
+                } else if title.contains(&query) {
+                    2
+                } else {
+                    1
+                };
+                let preferred = root
+                    && !query.is_empty()
+                    && current.is_some()
+                    && item.context.profile_id == current;
+                Some(((score, preferred), title, item))
             })
             .collect::<Vec<_>>();
-        matches.sort_by(|(left_score, left), (right_score, right)| {
-            right_score
-                .cmp(left_score)
-                .then_with(|| left.title.to_lowercase().cmp(&right.title.to_lowercase()))
-                .then_with(|| left.subtitle.cmp(&right.subtitle))
-                .then_with(|| format!("{:?}", left.id).cmp(&format!("{:?}", right.id)))
-        });
-        matches.into_iter().map(|(_, item)| item).collect()
+        matches.sort_by(
+            |(left_score, left_title, left), (right_score, right_title, right)| {
+                if root
+                    && query.is_empty()
+                    && left.kind == OmniItemKind::Recent
+                    && right.kind == OmniItemKind::Recent
+                {
+                    // Navigation history is already in most-recent-first order.
+                    return std::cmp::Ordering::Equal;
+                }
+                right_score
+                    .cmp(left_score)
+                    .then_with(|| left_title.cmp(right_title))
+                    .then_with(|| left.subtitle.cmp(&right.subtitle))
+                    .then_with(|| format!("{:?}", left.id).cmp(&format!("{:?}", right.id)))
+            },
+        );
+        matches.into_iter().map(|(_, _, item)| item).collect()
     }
 
     pub fn move_selection(&mut self, delta: isize) {
@@ -450,13 +487,27 @@ impl OmniState {
             step: self.step.clone(),
             query: self.query.clone(),
             selected: self.selected.clone(),
+            // A remote result may not exist in the local catalog. Keep the
+            // original rows while browsing its actions, without loading it.
+            items: std::mem::take(&mut self.items),
+            scroll: self.scroll,
         });
         self.step = step;
         self.query = TextInput::default();
-        self.items.clear();
         self.selected = None;
         self.scroll = 0;
         self.query_changed();
+    }
+
+    pub(crate) fn action_source(&self) -> Option<&OmniItem> {
+        let OmniStep::ObjectActions(id) = &self.step else {
+            return None;
+        };
+        self.history
+            .last()?
+            .items
+            .iter()
+            .find(|item| &item.id == id)
     }
 
     pub fn pop_step(&mut self) -> bool {
@@ -469,8 +520,8 @@ impl OmniState {
         self.step = previous.step;
         self.query = previous.query;
         self.selected = previous.selected;
-        self.items.clear();
-        self.scroll = 0;
+        self.items = previous.items;
+        self.scroll = previous.scroll;
         self.query_generation = self.query_generation.saturating_add(1);
         true
     }
@@ -604,6 +655,37 @@ mod tests {
         state.set_items(vec![item]);
 
         assert_eq!(state.visible_items().len(), 1);
+    }
+
+    #[test]
+    fn empty_omni_keeps_recent_order_then_open_items_and_reranks_on_typing() {
+        let mut state = OmniState::new(1, CommandContext::default());
+        let mut open = command_item(CommandId::NewConsole, "North");
+        open.opened = true;
+        let recent = |name: &str| {
+            let id = Uuid::new_v4();
+            OmniItem::new(
+                OmniItemId::Tab(id),
+                name,
+                "",
+                "Recent",
+                OmniItemAction::OpenTab(id),
+            )
+        };
+        state.set_items(vec![
+            command_item(CommandId::FormatSql, "Orders"),
+            recent("Orders archive"),
+            recent("Alpha"),
+            open,
+        ]);
+        let titles = state
+            .visible_items()
+            .into_iter()
+            .map(|i| i.title.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(titles, ["Orders archive", "Alpha", "North", "Orders"]);
+        state.paste("orders");
+        assert_eq!(state.selected_item().unwrap().title, "Orders");
     }
 
     #[test]

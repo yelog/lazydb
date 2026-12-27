@@ -6,14 +6,26 @@ one modal; press `Tab` to switch between them. The Help shortcut (`F1`, `?`, or
 your configured binding) opens whichever view was last selected. The shortcut
 is also searchable as “open Omni search” in the Help panel.
 The Omni Bar searches local commands, connection profiles, SQL consoles, open
-tabs, and loaded catalog relations. With an active connection, non-command
-queries are also sent to the database catalog after the existing debounce, except in SQL Favorites.
+tabs, and loaded catalog relations. Its title identifies the search scope.
+For tables and views, remote search requires an active connection within the
+selected scope and a driver that supports catalog search. Redis, Valkey,
+MongoDB and Oracle searches stay local. On supported drivers, Omni queries
+the active connection's catalog after a short delay.
+Press `Enter` to open a match even if Explorer hasn't loaded the table yet.
+After reconnecting, search again to refresh server results. Commands,
+connection names and favorites stay local. Offline searches use local items only.
+
+An empty search lists recent locations in visit order (newest first), then
+open items. Exact names rank ahead of partial matches. For equally good matches
+the current connection takes priority. An arriving catalog page preserves
+matches from other connections and keeps the selected item if it is still present.
 
 | Input | Behavior |
 | --- | --- |
 | Text | Search names, paths, connection labels, command titles, and aliases |
 | `>` followed by text | Restrict results to commands |
 | `@` followed by text | Find and select a connection scope |
+| `Backspace` with an empty scoped query | Remove the connection filter |
 | `#` followed by text | Search SQL favorites and configured project SQL files locally |
 | `Up` / `Down` | Change the selected result |
 | `Enter` | Open the selected object or run the selected command |
@@ -36,8 +48,15 @@ otherwise navigation waits for the matching connection attempt, including an
 attempt already in progress. A running query or an unresolved transaction may
 block the switch; Omni reports that condition instead of silently interrupting
 database work.
-Offline profiles can be selected as a local filter, but remote search requires
-an active connection.
+Selecting a connection with `@` only limits the search. It does not start a
+connection or switch the workspace. If that profile is not the active connection,
+only its local items are available until you open an object.
+
+Use `>New Console` to choose a target or create an unbound console.
+With an eligible `@` scope, New Console uses that connection directly.
+Check the connection shown above the name field before pressing `Enter`.
+Profiles with identical names show their short IDs. Creating a console
+does not start a connection.
 
 Idle Profile Manager and Catalog Editor forms are retained as in-memory
 interactions when navigation proceeds. Search for “resume” or the form name to
@@ -48,6 +67,14 @@ confirmations must be completed or cancelled before navigation.
 The previous workspace location is available through the `back` / “Return to
 Previous Location” command. History is process-local and bounded; it contains
 workspace identities and labels, not SQL text, query text, or credentials.
+
+## Filter by current value
+
+Select a cell in a table or a filterable SQL result and type
+`>filter by cell` in Omni. **Filter by Current Value** prepares a WHERE
+draft using the full value. Check the condition and press `Enter` to run it
+or `Esc` to restore your previous inputs. An unsupported type, an ambiguous
+column name or an invalid clause leaves both inputs and the result unchanged.
 
 ## SQL favorites
 

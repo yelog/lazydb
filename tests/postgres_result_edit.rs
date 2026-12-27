@@ -3,12 +3,15 @@ use std::{collections::HashSet, panic::AssertUnwindSafe, sync::Arc, time::Durati
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use futures_util::FutureExt;
 use lazydb::{
-    action::Action,
+    action::{Action, CatalogSearchOwner},
     app::App,
     db::{DatabaseConnection, transaction::RelationMutationCategory, value::CellValue},
     input::keymap::Keymap,
     model::{
+        omni::OmniItemId,
+        relation::RelationSnapshot,
         relation_edit::RelationGridMode,
+        tab::WorkspaceTab,
         transaction::TransactionExitChoice,
         workspace::{Focus, Overlay},
     },
@@ -41,6 +44,12 @@ impl Console {
                 if !reached {
                     match &event {
                         Action::ConnectionFailed { message, .. }
+                        | Action::CatalogSearchFailed {
+                            owner: CatalogSearchOwner::Omni,
+                            message,
+                            ..
+                        }
+                        | Action::RelationFailed { message, .. }
                         | Action::QueryFailed { message, .. }
                         | Action::QueryPageFailed { message, .. }
                         | Action::DerivedQueryPageFailed { message, .. }
@@ -320,6 +329,56 @@ async fn edit_joined_cells(
         TransactionExitChoice::Rollback,
     ));
     edit_filtered_table(console, schema).await;
+    open_new_table_from_search(console, observer, schema, id).await;
+}
+
+async fn open_new_table_from_search(
+    console: &mut Console,
+    observer: &DatabaseConnection,
+    schema: &str,
+    profile: Uuid,
+) {
+    // Create after connecting, so the table cannot be in the initial catalog.
+    let name = format!("new_{}", Uuid::new_v4().simple());
+    observer
+        .execute(&format!(
+            "CREATE TABLE {schema}.{name} (id INT PRIMARY KEY);
+                          INSERT INTO {schema}.{name} VALUES (42)"
+        ))
+        .await
+        .unwrap();
+    console.press(KeyCode::F(2), KeyModifiers::NONE);
+    console.dispatch(Action::OmniPaste(name.clone()));
+    console
+        .until("server search", |event| {
+            matches!(
+                event,
+                Action::CatalogSearchSucceeded {
+                    owner: CatalogSearchOwner::Omni,
+                    ..
+                }
+            )
+        })
+        .await;
+    let Some(OmniItemId::Catalog(hit)) = console.app.omni.as_ref().unwrap().selected.clone() else {
+        panic!("the server result should be selectable")
+    };
+    assert!(
+        console.app.explorer.normalized.profiles[&profile]
+            .catalog
+            .get(&hit)
+            .is_none()
+    );
+    console.press(KeyCode::Enter, KeyModifiers::NONE);
+    console.until("open server result", |event| matches!(event,
+        Action::RelationSucceeded {request, snapshot}
+            if request.relation.object_id == hit && matches!(snapshot.as_ref(), RelationSnapshot::Preview(_))
+    )).await;
+    let WorkspaceTab::Relation(tab) = &console.app.tabs[console.app.active_tab] else {
+        panic!("expected the table tab")
+    };
+    assert_eq!(tab.descriptor.qualified_name.object, name);
+    assert_eq!(tab.pagination.visible_rows, 1);
 }
 
 async fn edit_filtered_table(console: &mut Console, schema: &str) {

@@ -3302,9 +3302,8 @@ impl App {
             _ => None,
         };
         crate::commands::CommandContext {
-            profile_id: target
-                .as_ref()
-                .map(|target| target.profile_id)
+            profile_id: tab
+                .and_then(WorkspaceTab::profile_id)
                 .or_else(|| catalog_id.as_ref().map(|id| id.profile_id())),
             target,
             tab_id: tab.map(WorkspaceTab::id),
@@ -3312,20 +3311,11 @@ impl App {
         }
     }
 
-    fn refresh_omni_items(&mut self) {
-        let Some(mut omni) = self.omni.take() else {
-            return;
-        };
+    fn append_omni_navigation(&self, items: &mut Vec<crate::model::omni::OmniItem>) {
         use crate::{
-            commands::{COMMANDS, CommandContext, CommandId},
-            model::omni::{OmniItem, OmniItemAction, OmniItemId, OmniStep},
+            commands::CommandId,
+            model::omni::{OmniItem, OmniItemAction, OmniItemId},
         };
-
-        if omni.step == OmniStep::Favorites {
-            self.omni = Some(omni);
-            return;
-        }
-        let mut items = Vec::new();
         for session_id in self.suspended_interactions.keys() {
             if let Some(interaction) = self.suspended_interactions.get(session_id) {
                 let (title, owner) = match interaction.state {
@@ -3386,12 +3376,41 @@ impl App {
             item.context.tab_id = Some(location.tab_id);
             items.push(item);
         }
+    }
+
+    fn refresh_omni_items(&mut self) {
+        let Some(mut omni) = self.omni.take() else {
+            return;
+        };
+        use crate::{
+            commands::{COMMANDS, CommandContext, CommandId},
+            model::omni::{OmniItem, OmniItemAction, OmniItemId, OmniStep},
+        };
+
+        if omni.step == OmniStep::Favorites {
+            self.omni = Some(omni);
+            return;
+        }
+        let mut items = Vec::new();
         if omni.step == OmniStep::Root {
+            self.append_omni_navigation(&mut items);
             for spec in COMMANDS {
                 if spec.id == CommandId::ExportProgress && self.export_job.is_none() {
                     continue;
                 }
-                let context = if matches!(
+                let context = if spec.id == CommandId::NewConsole {
+                    let target = self
+                        .profiles
+                        .iter()
+                        .find(|profile| Some(profile.id) == omni.profile_scope)
+                        .map(ExecutionTarget::from_profile)
+                        .filter(|target| self.is_sql_editor_target(target));
+                    CommandContext {
+                        profile_id: target.as_ref().map(|target| target.profile_id),
+                        target,
+                        ..Default::default()
+                    }
+                } else if matches!(
                     spec.id,
                     CommandId::ImportCsv
                         | CommandId::BackupDatabase
@@ -3538,6 +3557,9 @@ impl App {
                 data.kind = crate::model::omni::OmniItemKind::Action;
                 data.context.catalog_id = Some(id.clone());
                 data.context.profile_id = Some(id.profile_id());
+                data.search_hit = omni
+                    .action_source()
+                    .and_then(|item| item.search_hit.clone());
                 let mut ddl = data.clone();
                 ddl.id = OmniItemId::Command(CommandId::ShowRelationDdl);
                 ddl.title = "Show Table DDL".to_owned();
@@ -3558,6 +3580,10 @@ impl App {
             unbound.kind = crate::model::omni::OmniItemKind::Action;
             items.push(unbound);
             for profile in &self.profiles {
+                let target = ExecutionTarget::from_profile(profile);
+                if !self.is_sql_editor_target(&target) {
+                    continue;
+                }
                 let mut item = OmniItem::new(
                     OmniItemId::Profile(profile.id),
                     profile.name.clone(),
@@ -3567,6 +3593,7 @@ impl App {
                 );
                 item.kind = crate::model::omni::OmniItemKind::Connection(profile.kind);
                 item.context.profile_id = Some(profile.id);
+                item.context.target = Some(target);
                 items.push(item);
             }
         }
@@ -3578,29 +3605,41 @@ impl App {
         self.omni_search_command_for(self.omni.as_ref()?)
     }
 
-    fn omni_search_command_for(&self, omni: &crate::model::omni::OmniState) -> Option<Command> {
-        if matches!(
-            omni.filter,
-            crate::model::omni::OmniFilter::Commands | crate::model::omni::OmniFilter::Favorites
-        ) || omni.parsed_query().trim().is_empty()
-        {
-            return None;
-        }
-        let connection = self.connection.active_identity()?;
+    pub(crate) fn omni_catalog_profile(
+        &self,
+        omni: &crate::model::omni::OmniState,
+    ) -> Option<&ConnectionProfile> {
         if self.connection.status != ConnectionStatus::Connected {
             return None;
         }
-        let profile = self.profiles.iter().find(|profile| {
-            profile.id == connection.profile_id
+        self.active_profile().filter(|profile| {
+            // Keep local searches available on adapters without SQL catalog search.
+            (profile.kind.is_relational() || profile.kind.is_search_rest())
+                && profile.kind != DatabaseKind::Oracle
                 && omni
                     .profile_scope
                     .is_none_or(|profile_id| profile_id == profile.id)
-        })?;
+        })
+    }
+
+    fn omni_search_command_for(&self, omni: &crate::model::omni::OmniState) -> Option<Command> {
+        use crate::model::omni::{OmniFilter, OmniStep};
+
+        if omni.step != OmniStep::Root
+            || !matches!(omni.filter, OmniFilter::All | OmniFilter::Catalog)
+        {
+            return None;
+        }
+        let profile = self.omni_catalog_profile(omni)?;
+        let query = omni.parsed_query();
+        if query.trim().is_empty() {
+            return None;
+        }
         let request = crate::db::catalog::CatalogSearchRequest {
-            connection,
+            connection: self.connection.active_identity()?,
             session_id: omni.session_id,
             generation: omni.query_generation,
-            query: omni.parsed_query(),
+            query,
             scope: profile.catalog_scope.clone(),
             object_scope: crate::db::catalog::CatalogSearchObjectScope::RelationsOnly,
             limit: crate::db::catalog::MAX_CATALOG_SEARCH_RESULTS,
@@ -3734,19 +3773,39 @@ impl App {
         true
     }
 
+    fn current_omni_search(
+        &mut self,
+        connection: ConnectionIdentity,
+        session_id: u64,
+        generation: u64,
+    ) -> Option<&mut crate::model::omni::OmniState> {
+        if self.connection.active_identity() != Some(connection) {
+            return None;
+        }
+        self.omni_catalog_profile(self.omni.as_ref()?)?;
+        self.omni
+            .as_mut()
+            .filter(|omni| omni.session_id == session_id && omni.query_generation == generation)
+    }
+
     fn apply_omni_search_page(&mut self, page: crate::db::catalog::CatalogSearchPage) {
-        let Some(omni) = self.omni.as_mut().filter(|omni| {
-            omni.step != crate::model::omni::OmniStep::Favorites
-                && omni.session_id == page.session_id
-                && omni.query_generation == page.generation
-        }) else {
+        let Some(Command::SearchCatalog { request, .. }) = self.omni_search_command() else {
+            return;
+        };
+        if page.validate_for(&request).is_err() {
+            return;
+        }
+        let Some(omni) =
+            self.current_omni_search(page.connection, page.session_id, page.generation)
+        else {
             return;
         };
         let mut items = Vec::with_capacity(omni.items.len() + page.hits.len());
+        // Keep local matches even if the server truncates the search results.
         items.extend(
             omni.items
                 .iter()
-                .filter(|item| !matches!(item.id, crate::model::omni::OmniItemId::Catalog(_)))
+                .filter(|item| item.search_hit.is_none())
                 .cloned(),
         );
         for hit in page.hits {
@@ -3777,6 +3836,7 @@ impl App {
                     .iter()
                     .map(|ancestor| ancestor.qualified_name.object.clone()),
             );
+            item.search_hit = Some(Box::new((page.connection, hit)));
             items.push(item);
         }
         omni.status = page
@@ -3814,26 +3874,29 @@ impl App {
             return commands;
         }
         if let crate::model::omni::OmniStep::NameConsole { profile_id, target } = &omni.step {
-            let bound = profile_id.is_some() || target.is_some();
+            let target = target.clone();
+            if target.as_ref().map(|target| target.profile_id) != *profile_id
+                || target
+                    .as_ref()
+                    .is_some_and(|target| !self.is_sql_editor_target(target))
+            {
+                omni.status = Some("Connection unavailable. Go back and select a target.".into());
+                self.omni = Some(omni);
+                return Vec::new();
+            }
             let name = omni.query().trim().to_owned();
             if !self.suspend_omni_origin(&mut omni) {
                 self.omni = Some(omni);
                 return Vec::new();
             }
             self.omni = None;
-            return self.update(if name.is_empty() {
-                if bound {
-                    Action::NewConsole
-                } else {
-                    Action::NewUnboundConsole
-                }
+            let name = (!name.is_empty()).then_some(name);
+            return if let Some(target) = target {
+                let name = name.unwrap_or_else(|| self.next_console_name());
+                self.create_and_activate_sql_editor_named(name, Some(target))
             } else {
-                if bound {
-                    Action::NewConsoleNamed(name)
-                } else {
-                    Action::NewUnboundConsoleNamed(name)
-                }
-            });
+                self.create_and_activate_sql_editor_unbound(name)
+            };
         }
         if omni.step == crate::model::omni::OmniStep::Root
             && let Some((crate::commands::CommandId::NewConsole, context)) = omni.command_intent()
@@ -3867,15 +3930,14 @@ impl App {
         };
         match item.action {
             crate::model::omni::OmniItemAction::OpenProfile(profile_id) => {
-                omni.profile_scope = Some(profile_id);
-                omni.filter = crate::model::omni::OmniFilter::All;
-                omni.query.clear();
                 if omni.step == crate::model::omni::OmniStep::PickConnection {
                     omni.push_step(crate::model::omni::OmniStep::NameConsole {
                         profile_id: Some(profile_id),
-                        target: None,
+                        target: item.context.target,
                     });
                 } else {
+                    omni.profile_scope = Some(profile_id);
+                    omni.query.clear();
                     omni.query_changed();
                 }
                 self.omni = Some(omni);
@@ -3883,7 +3945,6 @@ impl App {
                 Vec::new()
             }
             crate::model::omni::OmniItemAction::CreateUnboundConsole => {
-                omni.query.clear();
                 omni.push_step(crate::model::omni::OmniStep::NameConsole {
                     profile_id: None,
                     target: None,
@@ -3901,6 +3962,36 @@ impl App {
                 Vec::new()
             }
             crate::model::omni::OmniItemAction::OpenRelation { id, view } => {
+                if let Some(remote) = item.search_hit {
+                    let (connection, hit) = *remote;
+                    let profile_id = id.profile_id();
+                    let current = self.connection.active_identity() == Some(connection)
+                        && self
+                            .omni_catalog_profile(&omni)
+                            .is_some_and(|p| p.id == profile_id);
+                    if !current || hit.entry.id != id {
+                        omni.status =
+                            Some("Catalog changed. Search again to open this table.".into());
+                        self.omni = Some(omni);
+                        return Vec::new();
+                    }
+                    // Only materialize the confirmed branch. Searching alone must
+                    // not expand or change the user's Explorer tree.
+                    let merged = self
+                        .explorer
+                        .normalized
+                        .profiles
+                        .get_mut(&profile_id)
+                        .is_some_and(|profile| profile.catalog.merge_search_hit(&hit).is_ok());
+                    if !merged {
+                        omni.status = Some("Refresh the catalog before opening this table".into());
+                        self.omni = Some(omni);
+                        return Vec::new();
+                    }
+                    if let Some(index) = self.explorer.completion_indexes.get_mut(&profile_id) {
+                        index.invalidate_catalog_source();
+                    }
+                }
                 if !self.suspend_omni_origin(&mut omni) {
                     self.omni = Some(omni);
                     return Vec::new();
@@ -7078,7 +7169,7 @@ impl App {
                 vec![]
             }
             Action::NewConsole => self.create_and_activate_sql_editor(),
-            Action::NewConsoleNamed(name) => self.create_and_activate_sql_editor_named(name),
+            Action::NewConsoleNamed(name) => self.create_and_activate_sql_editor_named(name, None),
             Action::NewUnboundConsole => self.create_and_activate_sql_editor_unbound(None),
             Action::NewUnboundConsoleNamed(name) => {
                 self.create_and_activate_sql_editor_unbound(Some(name))
@@ -7993,14 +8084,28 @@ impl App {
                 self.next_omni_session = self.next_omni_session.saturating_add(1);
                 let context = self.omni_context();
                 let mut omni = crate::model::omni::OmniState::new(self.next_omni_session, context);
+                if self.overlay.is_none()
+                    && self.focus == Focus::Explorer
+                    && let Some(search) = self.explorer.search.as_ref()
+                    && search.frontend_match_rows.is_empty()
+                    && !search.query.value().trim().is_empty()
+                {
+                    omni.paste(search.query.value());
+                }
                 omni.data_origin = self.data_operation_command_context();
                 omni.origin_overlay = self.overlay.take();
                 omni.origin_tab_id = self.active_tab_id();
-                omni.origin_profile_id = self.active_workspace_profile;
+                omni.origin_profile_id = if self.focus == Focus::Explorer {
+                    self.active_workspace_profile
+                } else {
+                    self.tabs
+                        .get(self.active_tab)
+                        .and_then(WorkspaceTab::profile_id)
+                        .or(self.active_workspace_profile)
+                };
                 self.overlay = None;
                 self.omni = Some(omni);
-                self.refresh_omni_items();
-                Vec::new()
+                self.finish_omni_input(None)
             }
             Action::OmniEdit(edit) => {
                 let old_search = self.omni_search_command();
@@ -8049,9 +8154,13 @@ impl App {
             }
             Action::OmniCancel => {
                 if let Some(mut omni) = self.omni.take() {
+                    let from_actions =
+                        matches!(omni.step, crate::model::omni::OmniStep::ObjectActions(_));
                     if omni.pop_step() {
                         self.omni = Some(omni);
-                        self.refresh_omni_items();
+                        if !from_actions {
+                            self.refresh_omni_items();
+                        }
                     } else {
                         self.overlay = omni.origin_overlay;
                         self.help_panel_session = None;
@@ -8140,6 +8249,7 @@ impl App {
                 {
                     let id = item.id.clone();
                     omni.push_step(crate::model::omni::OmniStep::ObjectActions(id));
+                    self.refresh_omni_items();
                 }
                 Vec::new()
             }
@@ -15123,11 +15233,8 @@ impl App {
                 message,
             } => {
                 if owner == crate::action::CatalogSearchOwner::Omni {
-                    if let Some(omni) = self.omni.as_mut().filter(|omni| {
-                        omni.step != crate::model::omni::OmniStep::Favorites
-                            && omni.session_id == session_id
-                            && omni.query_generation == generation
-                    }) {
+                    if let Some(omni) = self.current_omni_search(connection, session_id, generation)
+                    {
                         omni.status = Some(message);
                     }
                 } else if self.connection_identity_is_live(connection)
@@ -19832,7 +19939,7 @@ impl App {
 
     fn create_and_activate_sql_editor(&mut self) -> Vec<Command> {
         let name = self.next_console_name();
-        self.create_and_activate_sql_editor_named(name)
+        self.create_and_activate_sql_editor_named(name, None)
     }
 
     fn create_and_activate_sql_editor_unbound(&mut self, name: Option<String>) -> Vec<Command> {
@@ -19876,7 +19983,11 @@ impl App {
         id
     }
 
-    fn create_and_activate_sql_editor_named(&mut self, name: String) -> Vec<Command> {
+    fn create_and_activate_sql_editor_named(
+        &mut self,
+        name: String,
+        selected: Option<ExecutionTarget>,
+    ) -> Vec<Command> {
         let unsupported_project = match self.explorer.normalized.selected.as_ref() {
             Some(ExplorerNodeId::Catalog(id)) => self.profiles.iter().find(|profile| {
                 profile.id == id.profile_id()
@@ -19885,7 +19996,7 @@ impl App {
             }),
             _ => None,
         };
-        if unsupported_project.is_some() {
+        if selected.is_none() && unsupported_project.is_some() {
             self.notify_warning("BigQuery", "Console targets use the profile's configured data project. Change Data project in the profile, or query the other project with a fully qualified table name.");
             return Vec::new();
         }
@@ -19903,7 +20014,7 @@ impl App {
             self.notify_warning("Console", format!("console name already exists: {name}"));
             return Vec::new();
         }
-        let origin_target = self.console_manager_origin_target.take();
+        let origin_target = selected.or_else(|| self.console_manager_origin_target.take());
         let origin_target = origin_target.filter(|target| self.is_sql_editor_target(target));
         if self.active_workspace_profile.is_none()
             && let Some(target) = origin_target

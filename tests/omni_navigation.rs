@@ -4,7 +4,9 @@ use lazydb::{
     commands::{CommandContext, CommandId},
     db::{
         ServerInfo,
-        catalog::{CatalogEntry, CatalogId, CatalogKind, OptionalMetadata, QualifiedName},
+        catalog::{
+            CatalogEntry, CatalogId, CatalogKind, CatalogSearchHit, OptionalMetadata, QualifiedName,
+        },
     },
     model::{
         omni::OmniItemId,
@@ -249,7 +251,172 @@ fn opening_another_console_records_and_restores_the_previous_location() {
     assert_eq!(app.active_console().id, second);
 }
 
-fn add_table(app: &mut App, profile_id: Uuid, name: &str) -> CatalogId {
+#[test]
+fn equal_table_names_prefer_the_current_connection_and_keep_a_manual_choice() {
+    let current = import_connection_url("sqlite::memory:", Some("z-work"))
+        .unwrap()
+        .profile;
+    let other = import_connection_url("sqlite:/tmp/archive.db", Some("a-archive"))
+        .unwrap()
+        .profile;
+    let (current_id, other_id) = (current.id, other.id);
+    let mut app = App::new(vec![other, current]);
+    app.update(Action::ConnectionSucceeded {
+        profile_id: current_id,
+        generation: 1,
+        server: server(DatabaseKind::Sqlite),
+        mutation_capabilities: Default::default(),
+    });
+    let local = add_table(&mut app, current_id, "orders");
+    let remote = add_table(&mut app, other_id, "orders");
+    app.update(Action::OpenOmni);
+    app.update(Action::OmniPaste("orders".into()));
+    let omni = app.omni.as_mut().unwrap();
+    assert_eq!(omni.selected, Some(OmniItemId::Catalog(local)));
+    omni.move_selection(1);
+    omni.set_items(omni.items.clone());
+    assert_eq!(omni.selected, Some(OmniItemId::Catalog(remote)));
+    assert_eq!(app.connection.profile_id, Some(current_id));
+}
+
+#[test]
+fn active_catalog_response_keeps_other_profiles_local_matches_until_confirmed() {
+    use lazydb::{action::CatalogSearchOwner, db::catalog::CatalogSearchPage};
+
+    let local = import_connection_url("sqlite::memory:", Some("local"))
+        .unwrap()
+        .profile;
+    let archive = import_connection_url("sqlite:/tmp/archive.db", Some("archive"))
+        .unwrap()
+        .profile;
+    let profile_id = local.id;
+    let archive_id = archive.id;
+    let mut app = App::new(vec![local, archive]);
+    app.update(Action::ConnectionSucceeded {
+        profile_id,
+        generation: 1,
+        server: server(DatabaseKind::Sqlite),
+        mutation_capabilities: Default::default(),
+    });
+    let table = add_table(&mut app, archive_id, "archived_orders");
+    app.update(Action::OpenOmni);
+    let commands = app.update(Action::OmniPaste("archived_orders".into()));
+    let [Command::SearchCatalog { request, .. }] = commands.as_slice() else {
+        panic!("missing active catalog search");
+    };
+    assert_eq!(request.connection.profile_id, profile_id);
+    let page = CatalogSearchPage::new(request, vec![], Some(0), false).unwrap();
+    app.update(Action::CatalogSearchSucceeded {
+        owner: CatalogSearchOwner::Omni,
+        page,
+    });
+    assert_eq!(
+        app.omni.as_ref().unwrap().selected,
+        Some(OmniItemId::Catalog(table))
+    );
+    assert_eq!(app.connection.profile_id, Some(profile_id));
+    assert!(matches!(
+        app.update(Action::OmniConfirm).as_slice(),
+        [Command::Connect { profile_id, .. }] if *profile_id == archive_id
+    ));
+}
+
+#[test]
+fn omni_opens_an_unloaded_server_hit_only_on_the_connection_that_found_it() {
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    use lazydb::{action::CatalogSearchOwner, db::catalog::CatalogSearchPage};
+
+    for (reconnect, via_actions) in [(false, false), (true, false), (false, true), (true, true)] {
+        let profile = import_connection_url("sqlite::memory:", Some("local"))
+            .unwrap()
+            .profile;
+        let profile_id = profile.id;
+        let mut app = App::new(vec![profile]);
+        app.update(Action::ConnectionSucceeded {
+            profile_id,
+            generation: 1,
+            server: server(DatabaseKind::Sqlite),
+            mutation_capabilities: Default::default(),
+        });
+        let hit = table_hit(profile_id, "unloaded_orders");
+        let id = hit.entry.id.clone();
+        app.update(Action::OpenOmni);
+        let commands = app.update(Action::OmniPaste("unloaded_orders".into()));
+        let [Command::SearchCatalog { request, .. }] = commands.as_slice() else {
+            panic!("expected a catalog search");
+        };
+        let page = CatalogSearchPage::new(request, vec![hit], Some(1), false).unwrap();
+        app.update(Action::CatalogSearchSucceeded {
+            owner: CatalogSearchOwner::Omni,
+            page,
+        });
+        assert!(
+            app.explorer.normalized.profiles[&profile_id]
+                .catalog
+                .get(&id)
+                .is_none()
+        );
+        assert_eq!(
+            app.omni.as_ref().unwrap().selected,
+            Some(OmniItemId::Catalog(id.clone()))
+        );
+        if via_actions {
+            let show_actions = lazydb::input::keymap::Keymap::default()
+                .map(KeyEvent::new(KeyCode::Tab, KeyModifiers::SHIFT), &app)
+                .unwrap();
+            assert_eq!(show_actions, Action::OmniShowActions);
+            assert!(app.update(show_actions.clone()).is_empty());
+            let omni = app.omni.as_ref().unwrap();
+            assert_eq!(omni.visible_items().len(), 2);
+            assert_eq!(
+                omni.selected,
+                Some(OmniItemId::Command(CommandId::OpenRelation))
+            );
+            assert!(app.update(Action::OmniCancel).is_empty());
+            let omni = app.omni.as_ref().unwrap();
+            assert_eq!(omni.query(), "unloaded_orders");
+            assert_eq!(
+                omni.selected_item().unwrap().id,
+                OmniItemId::Catalog(id.clone())
+            );
+            assert!(
+                app.explorer.normalized.profiles[&profile_id]
+                    .catalog
+                    .get(&id)
+                    .is_none()
+            );
+            app.update(show_actions);
+            app.update(Action::OmniPaste("ddl".into()));
+            assert_eq!(
+                app.omni.as_ref().unwrap().selected,
+                Some(OmniItemId::Command(CommandId::ShowRelationDdl))
+            );
+        }
+        if reconnect {
+            app.connection.generation += 1;
+        }
+        let commands = app.update(Action::OmniConfirm);
+        let catalog = &app.explorer.normalized.profiles[&profile_id].catalog;
+        if reconnect {
+            assert!(commands.is_empty());
+            assert!(catalog.get(&id).is_none());
+            assert!(app.omni.as_ref().unwrap().status.is_some());
+        } else if via_actions {
+            assert!(catalog.get(&id).is_some());
+            assert!(app.tabs.iter().any(|tab| matches!(tab,
+                lazydb::model::tab::WorkspaceTab::Relation(tab)
+                    if tab.descriptor.key.object_id == id && tab.view == RelationView::Ddl
+            )));
+        } else {
+            assert!(catalog.get(&id).is_some());
+            assert!(commands.iter().any(|command| matches!(command,
+                Command::LoadRelationPreview(request) if request.relation.object_id == id
+            )));
+        }
+    }
+}
+
+fn table_hit(profile_id: Uuid, name: &str) -> CatalogSearchHit {
     let database_id = CatalogId::new(profile_id, CatalogKind::Database, [":memory:"]);
     let schema_id = CatalogId::new(profile_id, CatalogKind::Schema, [":memory:", "main"]);
     let table_id = CatalogId::new(profile_id, CatalogKind::Table, [":memory:", "main", name]);
@@ -291,6 +458,15 @@ fn add_table(app: &mut App, profile_id: Uuid, name: &str) -> CatalogId {
         true,
     )
     .unwrap();
+    CatalogSearchHit {
+        entry: table,
+        ancestors: vec![database, schema],
+    }
+}
+
+fn add_table(app: &mut App, profile_id: Uuid, name: &str) -> CatalogId {
+    let hit = table_hit(profile_id, name);
+    let table_id = hit.entry.id.clone();
     let tree = &mut app
         .explorer
         .normalized
@@ -298,7 +474,9 @@ fn add_table(app: &mut App, profile_id: Uuid, name: &str) -> CatalogId {
         .get_mut(&profile_id)
         .unwrap()
         .catalog;
-    tree.insert_subtree(vec![database, schema, table]).unwrap();
+    let mut entries = hit.ancestors;
+    entries.push(hit.entry);
+    tree.insert_subtree(entries).unwrap();
     table_id
 }
 
