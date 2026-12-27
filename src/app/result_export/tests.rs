@@ -223,6 +223,74 @@ fn editing_sql_after_filtering_keeps_the_export_bound_to_the_executed_sql() {
 }
 
 #[test]
+fn current_value_sql_refuses_ambiguous_columns_without_touching_the_draft() {
+    let (mut app, tab_id, generation) = connected_query_app("SELECT id, id FROM orders");
+    let mut outcome = order_ids([1]);
+    let result = &mut outcome.result_sets[0];
+    result.columns.push(result.columns[0].clone());
+    result.rows[0].push(CellValue::Integer(1));
+    app.update(Action::QueryFinished {
+        tab_id,
+        generation,
+        connection: app.connection.active_identity().unwrap(),
+        outcome,
+    });
+    app.focus = Focus::Results;
+    app.active_console_mut().query.where_input.set("id > 0");
+    let before = app.active_console().query.clone();
+    app.update(Action::OpenOmni);
+    app.update(Action::OmniPaste("> filter by cell".into()));
+    assert!(app.update(Action::OmniConfirm).is_empty());
+    assert_eq!(app.active_console().query, before);
+    let warning = app.notifications.history().next().unwrap();
+    assert!(warning.body.contains("unique column alias"));
+}
+
+#[test]
+fn current_value_sql_drafts_keep_the_displayed_page_and_export_unchanged() {
+    let mut app = filtered_orders();
+    let mut keys = Keymap::default();
+    app.active_console_mut().grid.selected_row = 2;
+    let before = app.export_form(true).unwrap();
+    for submit in [false, true] {
+        press(&mut app, &mut keys, KeyCode::F(2));
+        app.update(Action::OmniPaste("> filter by current value".into()));
+        assert!(press(&mut app, &mut keys, KeyCode::Enter).is_empty());
+        assert!(app.omni.is_none());
+        let query = &app.active_console().query;
+        assert_eq!(query.focus, Some(DataQueryInput::Where));
+        assert_eq!(query.where_input.value(), "(id % 3 = 0) AND \"id\" = 150");
+        assert!(query.completion.is_none());
+        assert!(app.update(Action::CycleDataColumnSort(0)).is_empty());
+        let tab = app.active_console();
+        assert_eq!(tab.query.order_by_input.value(), "id ASC");
+        assert_eq!(
+            tab.query.submitted.order_by_clause.as_deref(),
+            Some("id DESC")
+        );
+        assert_eq!(tab.grid.selected_row, 2);
+        assert_eq!(tab.displayed_result_page().unwrap().1.visible_rows, 52);
+        let draft_export = app.export_form(true).unwrap();
+        assert_eq!(draft_export.identity, before.identity);
+        assert_eq!(draft_export.detail, before.detail);
+        assert_eq!(draft_export.preview, before.preview);
+        if submit {
+            assert!(
+                matches!(press(&mut app, &mut keys, KeyCode::Enter).as_slice(),
+                [Command::RunDerivedQueryPage { where_clause, order_by_clause, .. }]
+                if where_clause == "(id % 3 = 0) AND \"id\" = 150" && order_by_clause == "id ASC")
+            );
+        } else {
+            assert!(press(&mut app, &mut keys, KeyCode::Esc).is_empty());
+            let query = &app.active_console().query;
+            assert!(query.focus.is_none());
+            assert_eq!(query.where_input.value(), "id % 3 = 0");
+            assert_eq!(query.order_by_input.value(), "id DESC");
+        }
+    }
+}
+
+#[test]
 fn sql_filter_escape_preserves_the_displayed_page_and_export_until_clear_is_submitted() {
     let mut app = filtered_orders();
     let mut keys = Keymap::default();

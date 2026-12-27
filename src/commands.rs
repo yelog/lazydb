@@ -9,6 +9,7 @@ pub enum CommandId {
     CopyAs,
     ExportResults,
     ExportProgress,
+    FilterByCurrentValue,
     ImportCsv,
     BackupDatabase,
     RestoreDatabase,
@@ -65,6 +66,9 @@ pub enum UserIntent {
         tab_id: Uuid,
     },
     ExportProgress,
+    FilterByCurrentValue {
+        tab_id: Uuid,
+    },
     ImportCsv(CommandContext),
     DataOperation {
         operation: crate::data_ops::DataOperation,
@@ -149,6 +153,12 @@ pub const COMMANDS: &[CommandSpec] = &[
         id: CommandId::ExportProgress,
         title: "Export Progress",
         aliases: &["cancel export", "导出进度"],
+        category: "Results",
+    },
+    CommandSpec {
+        id: CommandId::FilterByCurrentValue,
+        title: "Filter by Current Value",
+        aliases: &["filter by cell", "where", "按当前值筛选", "按值过滤"],
         category: "Results",
     },
     CommandSpec {
@@ -424,6 +434,9 @@ pub fn intent_for_command(id: CommandId, context: &CommandContext) -> Option<Use
             tab_id: context.tab_id?,
         },
         CommandId::ExportProgress => UserIntent::ExportProgress,
+        CommandId::FilterByCurrentValue => UserIntent::FilterByCurrentValue {
+            tab_id: context.tab_id?,
+        },
         CommandId::ImportCsv => UserIntent::ImportCsv(context.clone()),
         CommandId::DataTasks => UserIntent::DataTasks,
         CommandId::OpenDashboard => UserIntent::OpenDashboard,
@@ -482,6 +495,9 @@ pub fn intent_for_command(id: CommandId, context: &CommandContext) -> Option<Use
 
 pub fn availability(id: CommandId, context: &CommandContext) -> CommandAvailability {
     match id {
+        CommandId::FilterByCurrentValue if context.tab_id.is_none() => {
+            CommandAvailability::Disabled("Select a cell in Table Data or SQL Results")
+        }
         CommandId::RelatedRows | CommandId::ClearRelatedFilter if context.tab_id.is_none() => {
             CommandAvailability::Disabled("Select a row in Relation Data")
         }

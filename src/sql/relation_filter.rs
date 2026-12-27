@@ -1,7 +1,7 @@
 use sqlparser::ast::{Expr, Ident, OrderByExpr, OrderByKind, Query, SetExpr, Statement};
 
 use super::{SqlDialect, dialect::parse_sql, quote_identifier};
-use crate::db::value::CellValue;
+use crate::db::{query::ColumnMeta, value::CellValue};
 use crate::model::relation::RelationPreviewOptions;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -195,6 +195,101 @@ pub fn validate_relation_preview_options(
         where_clause,
         order_by_clause,
     })
+}
+
+/// Build the editable WHERE text from the actual cell, never its display preview.
+/// Errors are deliberately static so a failed conversion cannot leak cell data.
+pub(crate) fn current_value_filter(
+    existing: &str,
+    column: &ColumnMeta,
+    value: &CellValue,
+    dialect: SqlDialect,
+) -> Result<String, &'static str> {
+    let dialect = match dialect {
+        SqlDialect::Generic => return Err("Select a SQL connection with a known dialect"),
+        SqlDialect::MariaDb => SqlDialect::MySql,
+        other => other,
+    };
+    let name = &column.name;
+    if name.trim().is_empty() || name.chars().any(char::is_control) || name.contains('\\') {
+        return Err("This column has no safely quotable name");
+    }
+    let name = quote_identifier(name, dialect);
+    let predicate = if matches!(value, CellValue::Null) {
+        format!("{name} IS NULL")
+    } else {
+        let literal = match value {
+            CellValue::Bytes(_)
+            | CellValue::MySqlGeometry { .. }
+            | CellValue::Unsupported { .. } => {
+                return Err("This cell type cannot be represented safely in a filter");
+            }
+            CellValue::Text(text) => value_filter_text(text, &column.type_name, dialect)?,
+            CellValue::Date(date) if dialect == SqlDialect::Oracle => format!("DATE '{date}'"),
+            CellValue::DateTime(time) if dialect == SqlDialect::Oracle => {
+                format!("TIMESTAMP '{time}'")
+            }
+            CellValue::Time(_) | CellValue::Timestamp(_) | CellValue::Boolean(_)
+                if dialect == SqlDialect::Oracle =>
+            {
+                return Err("This Oracle value requires an explicit conversion");
+            }
+            _ => relation_literal(value, dialect)
+                .map_err(|_| "Cannot filter on a non-finite number")?,
+        };
+        format!("{name} = {literal}")
+    };
+    let existing = existing.trim();
+    let combined = if existing.is_empty() {
+        predicate
+    } else {
+        validate_relation_preview_options(existing, "", dialect)
+            .map_err(|_| "Fix the existing WHERE draft before adding a filter")?;
+        format!("({existing}) AND {predicate}")
+    };
+    validate_relation_preview_options(&combined, "", dialect)
+        .map_err(|_| "Cannot safely combine this cell with the current WHERE clause")?;
+    Ok(combined)
+}
+
+fn value_filter_text(
+    text: &str,
+    type_name: &str,
+    dialect: SqlDialect,
+) -> Result<String, &'static str> {
+    if text.chars().any(char::is_control) {
+        return Err("Control characters cannot be used in a single-line filter");
+    }
+    // Some drivers decode native decimals and nested objects to grid text.
+    // Their display strings are not necessarily comparable to the column.
+    let native = type_name.trim().to_ascii_uppercase();
+    let kind = native.split(['(', '<']).next().unwrap_or_default();
+    match (dialect, kind) {
+        (SqlDialect::BigQuery, "NUMERIC" | "BIGNUMERIC") => {
+            let literal = crate::db::bigquery::quote_literal(text);
+            Ok(format!("CAST({literal} AS {kind})"))
+        }
+        (SqlDialect::BigQuery, "ARRAY" | "STRUCT" | "JSON" | "GEOGRAPHY")
+        | (SqlDialect::Snowflake, "ARRAY" | "OBJECT" | "VARIANT")
+        | (SqlDialect::ClickHouse, "ARRAY" | "TUPLE" | "MAP" | "JSON")
+        | (SqlDialect::Postgres, "JSON" | "XML" | "POINT")
+        | (SqlDialect::MySql, "JSON")
+        | (SqlDialect::SqlServer, "TEXT" | "NTEXT" | "XML")
+        | (SqlDialect::Oracle, "CLOB" | "NCLOB" | "LONG" | "XMLTYPE" | "JSON") => {
+            Err("This native type requires a custom comparison in WHERE")
+        }
+        (SqlDialect::BigQuery, _) => Ok(crate::db::bigquery::quote_literal(text)),
+        (SqlDialect::Snowflake, _) => Ok(crate::db::snowflake::quote_literal(text)),
+        (SqlDialect::SqlServer, _) => Ok(format!("N{}", quote_string_literal(text))),
+        (SqlDialect::Oracle, _) if text.is_empty() => Err("Oracle treats empty text as NULL"),
+        // The server's backslash escaping mode may differ from the parser's.
+        (SqlDialect::MySql | SqlDialect::Postgres | SqlDialect::ClickHouse, _)
+            if text.contains('\\') =>
+        {
+            Err("Cannot safely quote backslashes for this connection")
+        }
+        _ => Ok(quote_string_literal(text)),
+    }
 }
 
 /// Builds a relation preview predicate from typed cell values.
@@ -498,6 +593,214 @@ mod tests {
             assert_eq!(
                 cycle_relation_column_sort(&order, &columns, 1, dialect).unwrap(),
                 "id ASC"
+            );
+        }
+    }
+
+    fn column(name: &str, type_name: &str) -> ColumnMeta {
+        ColumnMeta {
+            name: name.into(),
+            type_name: type_name.into(),
+        }
+    }
+
+    #[tokio::test]
+    async fn current_value_sqlite_page_and_count_apply_the_same_predicate() {
+        use crate::model::pagination::{PageRequest, PageSize};
+        use sqlx::{AssertSqlSafe, Connection, Executor, SqliteConnection};
+
+        let mut db = SqliteConnection::connect("sqlite::memory:").await.unwrap();
+        db.execute("CREATE TABLE samples (id INTEGER, label TEXT)")
+            .await
+            .unwrap();
+        for (id, label) in [
+            (1, None),
+            (2, Some("O'Brien")),
+            (3, Some("O'Brien")),
+            (4, Some("NULL")),
+        ] {
+            sqlx::query("INSERT INTO samples VALUES (?, ?)")
+                .bind(id)
+                .bind(label)
+                .execute(&mut db)
+                .await
+                .unwrap();
+        }
+        for (cell, expected) in [
+            (CellValue::Null, 1),
+            (CellValue::Text("O'Brien".into()), 2),
+            (CellValue::Text("NULL".into()), 4),
+        ] {
+            let predicate = current_value_filter(
+                "id = 1 OR id IN (2, 4)",
+                &column("order", "TEXT"),
+                &cell,
+                SqlDialect::Sqlite,
+            )
+            .unwrap();
+            let query = crate::sql::build_derived_paginated_query(
+                "SELECT id, label AS \"order\" FROM samples",
+                &predicate,
+                "id DESC",
+                SqlDialect::Sqlite,
+                PageRequest::first(PageSize::Ten),
+            )
+            .unwrap();
+            let ids: Vec<i64> = sqlx::query_scalar(AssertSqlSafe(query.page_sql))
+                .fetch_all(&mut db)
+                .await
+                .unwrap();
+            let count: i64 = sqlx::query_scalar(AssertSqlSafe(query.count_sql))
+                .fetch_one(&mut db)
+                .await
+                .unwrap();
+            assert_eq!(ids, vec![expected]);
+            assert_eq!(count, 1);
+        }
+    }
+
+    #[test]
+    fn current_value_quotes_identifiers_and_strings_without_losing_or_precedence() {
+        assert_eq!(
+            current_value_filter(
+                "id = 1 OR id = 2",
+                &column("a\"b", "TEXT"),
+                &CellValue::Text("O'Brien".into()),
+                SqlDialect::Postgres,
+            )
+            .unwrap(),
+            "(id = 1 OR id = 2) AND \"a\"\"b\" = 'O''Brien'"
+        );
+        for dialect in [SqlDialect::MySql, SqlDialect::MariaDb] {
+            assert_eq!(
+                cycle_relation_column_sort("", &["order"], 0, dialect).unwrap(),
+                "`order` DESC"
+            );
+            assert_eq!(
+                current_value_filter("", &column("a`b", "TEXT"), &CellValue::Null, dialect)
+                    .unwrap(),
+                "`a``b` IS NULL"
+            );
+        }
+        assert_eq!(
+            current_value_filter(
+                "",
+                &column("名]称", "NVARCHAR"),
+                &CellValue::Text("张三".into()),
+                SqlDialect::SqlServer,
+            )
+            .unwrap(),
+            "[名]]称] = N'张三'"
+        );
+    }
+
+    #[test]
+    fn quoted_cell_punctuation_is_data_but_actual_clause_separators_are_rejected() {
+        for dialect in [
+            SqlDialect::Sqlite,
+            SqlDialect::Postgres,
+            SqlDialect::MySql,
+            SqlDialect::MariaDb,
+            SqlDialect::SqlServer,
+            SqlDialect::DuckDb,
+        ] {
+            let value = CellValue::Text("O'Brien; east--west /* display */ #1".into());
+            let predicate =
+                current_value_filter("", &column("label", "TEXTUAL"), &value, dialect).unwrap();
+            assert!(predicate.contains("O''Brien; east--west /* display */ #1"));
+            for clause in [
+                "id = 1;",
+                "id = 1 -- note",
+                "id = 1 /* note */",
+                "id = 1 /*! note */",
+            ] {
+                assert!(validate_relation_preview_options(clause, "", dialect).is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn current_value_filter_preserves_scalar_types() {
+        for (value, expected) in [
+            (CellValue::Null, "IS NULL"),
+            (CellValue::Text("NULL".into()), "= 'NULL'"),
+            (CellValue::Text(String::new()), "= ''"),
+            (CellValue::Text("001".into()), "= '001'"),
+            (CellValue::Integer(-42), "= -42"),
+            (CellValue::Unsigned(7), "= 7"),
+            (CellValue::Float(1.5), "= 1.5"),
+            (CellValue::Boolean(true), "= TRUE"),
+            (
+                CellValue::Date("2026-02-03".parse().unwrap()),
+                "= '2026-02-03'",
+            ),
+        ] {
+            assert_eq!(
+                current_value_filter("", &column("c", ""), &value, SqlDialect::Postgres).unwrap(),
+                format!("\"c\" {expected}")
+            );
+        }
+        assert_eq!(
+            current_value_filter(
+                "",
+                &column("c", "BIT"),
+                &CellValue::Boolean(false),
+                SqlDialect::SqlServer
+            )
+            .unwrap(),
+            "[c] = 0"
+        );
+    }
+
+    #[test]
+    fn current_value_respects_native_types_decoded_as_text() {
+        let decimal = CellValue::Text("123456789012345678.012345678".into());
+        assert_eq!(
+            current_value_filter("", &column("c", "NUMERIC"), &decimal, SqlDialect::BigQuery)
+                .unwrap(),
+            "`c` = CAST('123456789012345678.012345678' AS NUMERIC)"
+        );
+        let array = column("c", "ARRAY<STRING>");
+        assert!(
+            current_value_filter(
+                "",
+                &array,
+                &CellValue::Text("[]".into()),
+                SqlDialect::BigQuery
+            )
+            .is_err()
+        );
+        assert_eq!(
+            current_value_filter("", &array, &CellValue::Null, SqlDialect::BigQuery).unwrap(),
+            "`c` IS NULL"
+        );
+    }
+
+    #[test]
+    fn current_value_filter_rejects_unsafe_cells_and_invalid_existing_clauses() {
+        for value in [
+            CellValue::Float(f64::NAN),
+            CellValue::Float(f64::INFINITY),
+            CellValue::Text("line\nfeed".into()),
+            CellValue::Text("a\\' OR 1=1".into()),
+            CellValue::Text("abc\0def".into()),
+            CellValue::Bytes(vec![0, 1]),
+            CellValue::Unsupported {
+                type_name: "custom".into(),
+                preview: "only a preview".into(),
+            },
+        ] {
+            assert!(current_value_filter("", &column("c", ""), &value, SqlDialect::MySql).is_err());
+        }
+        for existing in ["id =", "id = 1 --", "id = 1; SELECT 2"] {
+            assert!(
+                current_value_filter(
+                    existing,
+                    &column("c", ""),
+                    &CellValue::Null,
+                    SqlDialect::Sqlite
+                )
+                .is_err()
             );
         }
     }

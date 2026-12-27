@@ -1091,6 +1091,12 @@ Empty WHERE and ORDER BY controls share one line until you click a control
 or press `/` or `s`. Editing expands the inputs. Applied conditions and
 unsubmitted changes stay visible when you leave the input.
 
+From a cell in Relation Data or a filterable SQL result, open `F2` and
+choose **Filter by Current Value**. Review the generated WHERE draft before
+pressing `Enter`. Existing conditions are parenthesized before appending
+`AND`. A null cell generates `IS NULL`. Press `Esc` to restore the earlier
+draft or the applied conditions. Nothing runs while you review the draft.
+
 When the fields differ from the displayed result, `Draft` identifies the
 conditions still in effect. The grid, sort indicators, copy and export use
 the last successful page. File export waits until the request finishes.

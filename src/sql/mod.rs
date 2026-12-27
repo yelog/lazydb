@@ -58,6 +58,7 @@ pub use highlight::{
 #[allow(unused_imports)]
 pub(crate) use identifier_match::{identifier_match, identifier_match_positions};
 pub use range::TextRange;
+pub(crate) use relation_filter::current_value_filter;
 pub use relation_filter::{
     RelationColumnSort, RelationFilterError, SortDirection, cycle_relation_column_sort,
     relation_column_sort_projection, relation_filter_for_values, validate_relation_preview_options,

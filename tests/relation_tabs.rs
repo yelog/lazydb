@@ -1281,6 +1281,81 @@ fn sorted_preview() -> lazydb::app::App {
 }
 
 #[test]
+fn current_value_table_filter_restores_the_manual_draft_and_waits_for_enter() {
+    use lazydb::model::{data_query::DataQueryInput, workspace::Focus};
+
+    let mut app = sorted_preview();
+    app.focus = Focus::Results;
+    let query = relation_query_mut(&mut app);
+    query.where_input.set("id = 20 OR id > 50");
+    query.where_input.set_cursor(6);
+    query.order_by_input.set("id DESC");
+    let original = query.clone();
+    let page = relation_tab(&app).pagination;
+    for submit in [false, true] {
+        app.update(Action::OpenOmni);
+        app.update(Action::OmniPaste("> 按当前值筛选".into()));
+        assert!(app.update(Action::OmniConfirm).is_empty());
+        assert!(app.omni.is_none());
+        let query = relation_query(&app);
+        assert_eq!(query.focus, Some(DataQueryInput::Where));
+        assert_eq!(
+            query.where_input.value(),
+            "(id = 20 OR id > 50) AND \"id\" = 123"
+        );
+        assert!(app.update(Action::CycleDataColumnSort(0)).is_empty());
+        assert_eq!(relation_query(&app).order_by_input.value(), "id ASC");
+        assert_eq!(relation_query(&app).submitted, original.submitted);
+        assert_eq!(relation_tab(&app).pagination, page);
+        assert!(matches!(
+            relation_tab(&app).data,
+            lazydb::model::relation::RelationLoad::Ready(_)
+        ));
+        if submit {
+            assert!(matches!(app.update(Action::SubmitDataQuery).as_slice(),
+                [Command::LoadRelationPreview(request)]
+                if request.options.where_clause.as_deref() == Some("(id = 20 OR id > 50) AND \"id\" = 123")
+                    && request.options.order_by_clause.as_deref() == Some("id ASC")));
+        } else {
+            assert!(app.update(Action::CancelDataQueryInput).is_empty());
+            assert_eq!(relation_query(&app), &original);
+        }
+    }
+}
+
+#[test]
+fn current_value_filter_reads_the_committed_grid_not_the_original_preview() {
+    let mut app = sorted_preview();
+    app.focus = lazydb::model::workspace::Focus::Results;
+    let edit = app.tabs[app.active_tab].grid_edit_mut().unwrap();
+    assert!(edit.update_cell(0, 0, CellValue::Integer(456)));
+    edit.commit_changes();
+    app.update(Action::OpenOmni);
+    app.update(Action::OmniPaste("> filter by cell".into()));
+    assert!(app.update(Action::OmniConfirm).is_empty());
+    assert_eq!(relation_query(&app).where_input.value(), "\"id\" = 456");
+}
+
+#[test]
+fn current_value_binary_cell_keeps_the_inputs_intact_and_explains_why() {
+    use lazydb::model::workspace::Focus;
+
+    let mut app = sorted_preview();
+    app.focus = Focus::Results;
+    let WorkspaceTab::Relation(tab) = &mut app.tabs[app.active_tab] else {
+        unreachable!()
+    };
+    tab.grid.selected_column = 1;
+    let before = tab.query.clone();
+    app.update(Action::OpenOmni);
+    app.update(Action::OmniPaste("> filter by cell".into()));
+    assert!(app.update(Action::OmniConfirm).is_empty());
+    assert_eq!(relation_query(&app), &before);
+    let warning = app.notifications.history().next().unwrap();
+    assert!(warning.body.contains("cell type"));
+}
+
+#[test]
 fn relation_refresh_preserves_the_displayed_page_on_failure() {
     use lazydb::model::{
         pagination::TotalRows,

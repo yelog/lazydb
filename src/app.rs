@@ -20,6 +20,7 @@ mod relations;
 mod result_export;
 mod temporary;
 mod transactions;
+mod value_filter;
 
 use std::{
     borrow::Cow,
@@ -3402,6 +3403,7 @@ impl App {
                     spec.id,
                     CommandId::RelatedRows
                         | CommandId::ClearRelatedFilter
+                        | CommandId::FilterByCurrentValue
                         | CommandId::CopyAs
                         | CommandId::ExportResults
                         | CommandId::RunStatement
@@ -3430,6 +3432,7 @@ impl App {
                 item.context = context.clone();
                 item.availability = self
                     .related_availability(spec.id, &context)
+                    .or_else(|| self.value_filter_availability(spec.id, &context))
                     .or_else(|| self.data_command_availability(spec.id, &context))
                     .unwrap_or_else(|| crate::commands::availability(spec.id, &context));
                 items.push(item);
@@ -4070,6 +4073,7 @@ impl App {
                 self.update(Action::OpenTransactionControl)
             }
             UserIntent::RelatedRows => self.update(Action::RelatedRows),
+            UserIntent::FilterByCurrentValue { tab_id } => self.draft_current_value_filter(tab_id),
             UserIntent::ClearRelatedFilter => self.clear_related_filter(),
             UserIntent::ReturnToPreviousLocation => self.return_to_previous_location(),
             UserIntent::SaveSqlFavorite => self.open_save_favorite(),
@@ -25042,6 +25046,10 @@ impl App {
             query.focus = None;
             query.completion = None;
             query.error = None;
+            if let Some(previous) = query.before_value_filter.take() {
+                (query.where_input, query.order_by_input) = *previous;
+                return;
+            }
             query
                 .where_input
                 .set(query.submitted.where_clause.clone().unwrap_or_default());
@@ -25087,6 +25095,7 @@ impl App {
                 return Vec::new();
             }
             let console = self.active_console_mut();
+            console.query.before_value_filter = None;
             console.query.error = None;
             console.query.focus = None;
             console.query.completion = None;
@@ -25138,6 +25147,7 @@ impl App {
         };
         let console = self.active_console_mut();
         console.result_edit = None;
+        console.query.before_value_filter = None;
         console.query.focus = None;
         console.query.completion = None;
         console.query.error = None;
@@ -25214,6 +25224,7 @@ impl App {
         if let Some(WorkspaceTab::Relation(tab)) = self.tabs.get_mut(self.active_tab)
             && matches!(tab.data, RelationLoad::Loading { .. })
         {
+            tab.query.before_value_filter = None;
             tab.query.error = None;
             tab.query.focus = None;
             tab.query.completion = None;

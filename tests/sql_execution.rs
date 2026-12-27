@@ -311,6 +311,75 @@ fn manual_result() -> App {
 }
 
 #[test]
+fn manual_current_value_filter_and_sort_stay_on_the_transaction_worker() {
+    use lazydb::{
+        config::SqlHistoryMode,
+        model::{
+            data_query::DataQueryCapability, pagination::ResultPagination,
+            transaction::TransactionMode,
+        },
+    };
+    let mut app = manual_result();
+    app.update(Action::OpenOmni);
+    app.update(Action::OmniPaste(">filter by current value".into()));
+    assert!(app.update(Action::OmniConfirm).is_empty());
+    assert!(app.update(Action::CycleDataColumnSort(0)).is_empty());
+    let Some(Command::ManualExecutePage {
+        tab_id,
+        query_generation,
+        transaction_generation,
+        connection,
+        filter: Some(filter),
+        count_sql,
+        page,
+        history_mode,
+        ..
+    }) = app.update(Action::SubmitDataQuery).pop()
+    else {
+        panic!("must use the active transaction")
+    };
+    assert_eq!(history_mode, SqlHistoryMode::Off);
+    assert_eq!(filter.where_clause.as_deref(), Some("\"id\" = 1"));
+    assert_eq!(filter.order_by_clause.as_deref(), Some("\"id\" DESC"));
+    assert!(count_sql.contains("WHERE \"id\" = 1"));
+    assert!(app.update(Action::CommitTransaction).is_empty());
+    assert!(app.update(Action::RollbackTransaction).is_empty());
+    let mut outcome = app.active_console().outcome.clone().unwrap();
+    outcome.result_sets[0].rows.truncate(1);
+    app.update(Action::ManualQueryPageFinished {
+        tab_id,
+        query_generation,
+        transaction_generation,
+        connection,
+        outcome,
+        pagination: ResultPagination::from_page(page, 1),
+    });
+    let tab = app.active_console();
+    assert_eq!(tab.query.submitted, filter);
+    assert_eq!(tab.displayed_result_page().unwrap().1.visible_rows, 1);
+    assert_eq!(tab.outcome.as_ref().unwrap().result_sets[0].rows.len(), 10);
+    let Some(Command::ManualRollback {
+        query_generation, ..
+    }) = app.update(Action::RollbackTransaction).pop()
+    else {
+        panic!("rollback")
+    };
+    app.update(Action::ManualRolledBack {
+        tab_id,
+        query_generation,
+        transaction_generation,
+        connection,
+    });
+    app.update(Action::SetTransactionMode(TransactionMode::Auto));
+    assert!(matches!(
+        app.active_console().query.capability,
+        DataQueryCapability::Unavailable(_)
+    ));
+    assert!(app.update(Action::SubmitDataQuery).is_empty());
+    assert!(app.update(Action::SetResultPageSize(page.size)).is_empty());
+}
+
+#[test]
 fn manual_filter_failure_or_cancellation_keeps_last_page_and_clears_running_state() {
     use lazydb::model::transaction::{ManualInterruption, TransactionState};
     for cancelled in [false, true] {

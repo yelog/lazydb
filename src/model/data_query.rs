@@ -34,6 +34,8 @@ pub struct DataQueryState {
     pub error: Option<String>,
     pub capability: DataQueryCapability,
     pub completion: Option<DataQueryCompletion>,
+    // A generated predicate may be layered over an unsubmitted manual draft.
+    pub(crate) before_value_filter: Option<Box<(TextInput, TextInput)>>,
 }
 
 impl DataQueryState {
@@ -42,6 +44,22 @@ impl DataQueryState {
         self.where_input.value().trim() != applied.where_clause.as_deref().unwrap_or("").trim()
             || self.order_by_input.value().trim()
                 != applied.order_by_clause.as_deref().unwrap_or("").trim()
+    }
+
+    pub(crate) fn draft_value_filter(&mut self, predicate: &str) {
+        self.before_value_filter = self.has_draft().then(|| {
+            Box::new((
+                self.where_input.without_history(),
+                self.order_by_input.without_history(),
+            ))
+        });
+        self.where_input.replace(
+            crate::sql::TextRange::new(0, self.where_input.value().chars().count()),
+            predicate,
+        );
+        self.focus = Some(DataQueryInput::Where);
+        self.completion = None;
+        self.error = None;
     }
 }
 
