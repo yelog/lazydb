@@ -23,6 +23,7 @@ profiles, cache ownership, and build timing diagnostics used by both workflows.
 - DNS has a CNAME from `lazydb.yelog.org` to `yelog.github.io`.
 - Stable Homebrew publication requires the external `yelog/homebrew-tap`
   repository and a credential scoped only to that repository.
+- Stable and beta releases require [GHCR and Docker Hub access](#container-image).
 - Local validation tools include `cargo`, `git`, `jq`, `awk`, `grep`, `tar`, and a
   SHA-256 utility. CI additionally uses `gh`, nFPM, `actionlint`, and
   ShellCheck. Linux image jobs use Docker with Buildx.
@@ -81,37 +82,70 @@ The workflow creates a draft Release, uploads and verifies all assets, then
 publishes it. Beta Releases are prereleases. Stable Releases additionally
 produce Linux native packages, a shell installer, and a Homebrew Formula.
 
-## MCP container image
+## Container image
+
+The [Dockerfile](../Dockerfile) uses `lazydb` as its entrypoint and `--help`
+as the default command. Pass a subcommand such as `version --json` to
+run it directly. For a read-only HTTP MCP service,
+[docker-compose.mcp.yml](../docker-compose.mcp.yml) supplies the server
+command and health check.
+
+### Registry setup
+
+Configure both destinations before the first stable or beta release.
+
+- **GHCR** publishes to `ghcr.io/yelog/lazydb`. Only `container-image` gets
+  `packages: write`. It uses the built-in `GITHUB_TOKEN` in `yelog/lazydb`.
+  If the package already exists, grant this repository write access in the
+  package's Actions settings. New packages default to private. For anonymous
+  pulls, [set the package to Public](https://docs.github.com/en/packages/learn-github-packages/configuring-a-packages-access-control-and-visibility)
+  after the first push. GitHub makes that change permanent.
+- **Docker Hub** publishes to `docker.io/${DOCKERHUB_USERNAME}/lazydb`.
+  [Create a public repository](https://docs.docker.com/docker-hub/repos/create/)
+  named `lazydb` under the publishing Docker ID. Under **Settings → Secrets
+  and variables → Actions** in the GitHub repository, add the following entries.
+
+| Repository setting | Name | Value |
+| --- | --- | --- |
+| Variable | `DOCKERHUB_USERNAME` | Docker ID that owns the repository, e.g. `yelog`. This sets both the login and the image namespace. |
+| Secret | `DOCKERHUB_TOKEN` | Docker Hub [personal access token](https://docs.docker.com/security/access-tokens/reference/#personal-access-token-permissions) with **Repo Read & Write**. |
+
+### Publication and verification
 
 The two Linux `runtime` jobs use the verified release archives to build
-`ghcr.io/yelog/lazydb-mcp` on native AMD64 and ARM64 runners. The workflow
+one image per architecture on native AMD64 and ARM64 runners. The workflow
 resolves the source commit once in `plan`, including when recovering an existing
 tag from `main`. Buildx supplies the extracted executable as the Dockerfile's
-`builder` context. Each job compares the installed binary with the archive and
-checks health, authentication and the exact six read-only tools offline.
-The saved images are workflow artifacts, separate from GitHub Release assets.
+`builder` context. Each job compares the installed binary with the archive,
+checks the default CLI help and verifies the version reported by
+`version --json`. It then runs `mcp serve --transport http` explicitly and
+checks health, authentication and the exact set of six read-only tools offline.
+Each job uploads `lazydb-${arch}.tar` as a `container-image-${target}`
+workflow artifact, separate from GitHub Release assets.
 
-After the GitHub Release is public, the `mcp-image` job checks both images'
-platforms, versions and source revisions. It pushes `VERSION-amd64` and
-`VERSION-arm64`, then creates and verifies a shared index for `VERSION` and
-`vVERSION`. For a beta, `VERSION` includes the full `-beta.N` suffix.
-The job updates `latest` for stable releases and `beta` for prereleases.
-The job uses [`queue: max`](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#jobsjob_idconcurrency)
+After the GitHub Release is public, `container-image` logs in to both registries.
+Missing Docker Hub settings or a failed login stop the job before any push.
+It loads each artifact once, checks its platform, version and source revision,
+then pushes the same `VERSION-amd64` and `VERSION-arm64` images to each registry.
+Both registries must serve a verified two-platform index under `VERSION` and
+`vVERSION` before either channel tag moves. For a beta, `VERSION` includes
+the full `-beta.N` suffix.
+
+The job updates `latest` for stable releases and `beta` for prereleases in both
+registries. The `container-image-${channel}` concurrency group uses
+[`queue: max`](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#jobsjob_idconcurrency)
 so releases in the same channel wait their turn. Only the highest published
 version in that channel can move the alias, so an older retry leaves it alone.
 
-Only `mcp-image` gets `packages: write`. It uses the built-in `GITHUB_TOKEN`
-in `yelog/lazydb`. If the package already exists, grant the repository write
-access in the package's Actions settings. On first publication, check package
-visibility and set it to **Public** to allow anonymous pulls. See the
-[GitHub container registry guide](https://docs.github.com/en/packages/working-with-a-github-packages-registry/working-with-the-container-registry).
-
-Verify that the version tag lists both `linux/amd64` and `linux/arm64`.
-The digest printed for the index pins both platforms. See the
-[MCP deployment guide](mcp-http.md#choose-a-release-image) for Compose usage.
+Verify that each version tag lists both `linux/amd64` and `linux/arm64`.
+Replace `VERSION` in both commands and set `DOCKERHUB_USERNAME` to the
+publishing Docker ID. Use the index digest from the chosen registry to pin both
+platforms. See the [MCP deployment guide](mcp-http.md#choose-a-release-image)
+for Compose usage.
 
 ```bash
-docker buildx imagetools inspect ghcr.io/yelog/lazydb-mcp:VERSION
+docker buildx imagetools inspect ghcr.io/yelog/lazydb:VERSION
+docker buildx imagetools inspect "docker.io/${DOCKERHUB_USERNAME}/lazydb:VERSION"
 ```
 
 ## Pages Custom Domain
@@ -239,7 +273,7 @@ GitHub Release assets pass the exact-name and checksum checks.
 ## Release Order
 
 The workflow validates the tag and source, then runs quality checks and builds
-the release archives. Linux runtime and MCP image checks gate publication for
+the release archives. Linux runtime and container image checks gate publication for
 both channels. Stable releases also require native Linux packages. After the
 GitHub Release is public, image publication and the stable Homebrew update
 can proceed in parallel. Pages runs after the Release workflow succeeds.
@@ -251,9 +285,11 @@ as a rebuild step: each consumes the already verified Release output.
 
 ## Recovery
 
-If only `mcp-image` fails, the GitHub Release can already be public while
-Pages is waiting. Check the registry permissions and the failed job's log.
-Use **Re-run failed jobs** on the original run while both image artifacts
+If only `container-image` fails, the GitHub Release can already be public while
+Pages is waiting. Registry updates are separate operations. A failure can
+leave version tags or a channel update in only one registry. Check both
+registries, the Docker Hub settings and the failed job's log. Fix any access
+issue, then use **Re-run failed jobs** on the original run while both artifacts
 are available. This reuses the tested images without replacing release assets.
 The workflow requests 30 days of artifact retention. A new manual dispatch
 rebuilds from `main` and can replace assets, so reserve it for an explicitly
@@ -335,8 +371,10 @@ pwsh -NoProfile -File scripts/release/smoke-online-install.ps1 -Channel stable -
 ## First Release Checklist
 
 1. Create and protect `yelog/homebrew-tap`.
-2. Configure the `release` Environment and Tap credential.
-3. Validate the workflow with a Beta tag.
+2. Configure the `release` Environment, Tap credential and
+   [registry access](#registry-setup).
+3. Validate the workflow with a Beta tag and
+   [verify both registry indexes](#publication-and-verification).
 4. Confirm all four archives, checksums, SBOMs, attestations, and Changelog
    notes are present.
 5. Promote the release line with a stable tag and verify native packages,

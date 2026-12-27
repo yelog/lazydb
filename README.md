@@ -98,6 +98,21 @@ If icons render incorrectly, start with `lazydb --icons unicode` or
 For release channels, Linux requirements, manual downloads, source builds,
 updates, and removal, see the [installation guide](docs/installation.md).
 
+### Docker
+
+The [Docker image](Dockerfile) runs the `lazydb` CLI. With no arguments it
+prints help and exits. From the repository root, try a local build.
+
+```sh
+docker build -t lazydb:local .
+docker run --rm lazydb:local
+docker run --rm lazydb:local version --json
+```
+
+The release workflow targets Linux on AMD64 and ARM64. After the first
+stable image is published, use `ghcr.io/yelog/lazydb:latest` or
+[choose a Docker Hub image or specific version](docs/mcp-http.md#choose-a-release-image).
+
 ## Supported Databases
 
 | Type | Databases |
@@ -147,9 +162,9 @@ the JSON CLI, and troubleshooting.
 For a shared read-only endpoint, [run MCP over Streamable HTTP](docs/mcp-http.md)
 with Docker Compose or `lazydb mcp serve --transport http`. Each instance serves
 one database configured through environment variables and requires a bearer token.
-The [Compose example](docker-compose.mcp.yml) defaults to
-`ghcr.io/yelog/lazydb-mcp:latest` for Linux on AMD64 and ARM64.
-You can also [build the image locally](docs/mcp-http.md#build-the-image-locally).
+The [Compose example](docker-compose.mcp.yml) supplies the MCP command and
+health check. Set `LAZYDB_MCP_IMAGE=lazydb:local` to use a
+[local build](docs/mcp-http.md#build-the-image-locally).
 
 ### Neovim and SQL Language Server
 

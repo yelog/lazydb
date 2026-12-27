@@ -89,9 +89,16 @@ script hash. A compiler or build-environment change gets a separate cache.
 
 Native architecture checks, image digest validation, archive inspection, runtime
 policy, runtime smoke tests, and macOS dependency checks remain release gates.
-The native Linux jobs also build and smoke-test the [MCP images](releasing.md#mcp-container-image)
-from the verified binaries. Their `mcp-image-*` artifacts go only to the
-GHCR publication job. They stay out of the release asset and checksum lists.
+
+Each native Linux job builds the [LazyDB container image](releasing.md#container-image)
+from its verified binary. It checks the default CLI help and `version --json`,
+then explicitly starts the HTTP MCP server to test health, authentication and
+tool discovery without a database. Each `container-image-${target}` artifact
+contains one `lazydb-${arch}.tar` archive for `amd64` or `arm64`.
+
+Only the `container-image` job receives registry credentials. It loads each
+archive once and publishes the images to GHCR and Docker Hub. The image
+archives stay out of the GitHub Release assets and checksum lists.
 
 ## Capacity and measurement
 
@@ -153,7 +160,7 @@ native compilation remains a bottleneck.
 ```sh
 actionlint .github/workflows/ci.yml .github/workflows/release.yml
 shellcheck scripts/release/build-linux.sh scripts/release/test-distribution.sh
-shellcheck scripts/release/build-mcp-image.sh scripts/release/publish-mcp-image.sh scripts/release/test-mcp-image.sh
+shellcheck scripts/release/build-container-image.sh scripts/release/publish-container-image.sh scripts/release/test-container-image.sh
 shellcheck scripts/ci/rust-cache-command.sh
 python3 -B scripts/release/test-build-linux.py -v
 python3 -B scripts/ci/test-rust-cache-command.py -v
@@ -164,6 +171,8 @@ git diff --check
 The wrapper suite uses a fake Docker executable and temporary paths, including
 paths with spaces, and runs without a daemon or a full Rust build. Run the real
 container build and mandatory ELF integration on native Linux. The full local
-distribution suite needs Python 3.10 or newer and `jq`. Its MCP publication tests
-use stand-ins for Docker and the GitHub CLI to check release tags, channel
-promotion, older retries and missing platforms without publishing anything.
+distribution suite needs Python 3.10 or newer and `jq`. Its image publication tests
+use stand-ins for Docker and the GitHub CLI to check artifact reuse, matching
+version tags within each registry, older retries and failed pushes. A failure
+in either registry during version publication must leave both channel tags
+unchanged.

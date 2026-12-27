@@ -10,9 +10,9 @@ output=${4:?output directory required}
 case "$target" in
   x86_64-unknown-linux-gnu) arch=amd64 ;;
   aarch64-unknown-linux-gnu) arch=arm64 ;;
-  *) echo "Unsupported MCP image target: $target" >&2; exit 1 ;;
+  *) echo "Unsupported container image target: $target" >&2; exit 1 ;;
 esac
-image="lazydb-mcp:$version-$arch"
+image="lazydb:$version-$arch"
 tmp=$(mktemp -d)
 container=
 cleanup() {
@@ -21,7 +21,7 @@ cleanup() {
 }
 trap cleanup EXIT
 
-mkdir -p "$tmp/usr/local/bin"
+mkdir -p "$tmp/usr/local/bin" "$output"
 tar -xJf "$archive" -C "$tmp/usr/local/bin" --strip-components=1 "lazydb_${version}_${target}/lazydb"
 chmod 0755 "$tmp/usr/local/bin/lazydb"
 revision=$(git rev-parse HEAD)
@@ -30,13 +30,22 @@ docker buildx build --platform "linux/$arch" --load --provenance=false \
     --label "org.opencontainers.image.version=$version" \
     --label "org.opencontainers.image.revision=$revision" .
 
-# No external database or real credentials are needed to exercise the HTTP router.
-container=$(docker run -d --pull never --platform "linux/$arch" --network none --read-only \
+run_args=(--pull never --platform "linux/$arch" --network none --read-only)
+docker image inspect "$image" --format '{{json .Config}}' |
+    jq -e '.Entrypoint == ["lazydb"] and .Cmd == ["--help"] and .Healthcheck == null'
+docker run --rm "${run_args[@]}" "$image" > "$tmp/help"
+grep -q '^Usage: lazydb ' "$tmp/help"
+docker run --rm "${run_args[@]}" "$image" version --json |
+    jq -e --arg version "$version" '.version == $version'
+
+# MCP is opt-in. Exercise the Compose command offline with fixture credentials.
+container=$(docker run -d "${run_args[@]}" \
     -e LAZYDB_DB_URL=postgresql://reader@db.invalid/test \
-    -e LAZYDB_DB_PASSWORD=smoke -e LAZYDB_MCP_TOKEN=smoke "$image")
+    -e LAZYDB_DB_PASSWORD=smoke -e LAZYDB_MCP_TOKEN=smoke \
+    "$image" mcp serve --transport http --listen 0.0.0.0:8080)
 docker cp "$container:/usr/local/bin/lazydb" "$tmp/installed"
 cmp "$tmp/usr/local/bin/lazydb" "$tmp/installed"
-docker exec "$container" curl -fsS --retry 5 --retry-connrefused http://127.0.0.1:8080/healthz
+docker exec "$container" curl -fsS --retry 5 --retry-connrefused -o /dev/null http://127.0.0.1:8080/healthz
 status=$(docker exec "$container" curl -sS -o /dev/null -w '%{http_code}' -X POST http://127.0.0.1:8080/mcp)
 [[ "$status" == 401 ]] || { echo "Expected HTTP 401, got $status" >&2; exit 1; }
 docker exec "$container" curl -fsS http://127.0.0.1:8080/mcp \
@@ -44,4 +53,4 @@ docker exec "$container" curl -fsS http://127.0.0.1:8080/mcp \
     -H 'Accept: application/json, text/event-stream' -H 'MCP-Protocol-Version: 2025-06-18' \
     -d '{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}' |
     jq -e '[.result.tools[].name] | sort == ["describe_object","get_context","get_relationships","list_connections","query","search_schema"]'
-docker image save --output "$output/lazydb-mcp-$arch.tar" "$image"
+docker image save --output "$output/lazydb-$arch.tar" "$image"
