@@ -13,6 +13,7 @@ use crate::{
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ExecutionDraft {
+    pub history_mode: crate::config::SqlHistoryMode,
     pub console_id: Uuid,
     pub query_generation: u64,
     pub connection: ConnectionIdentity,
@@ -49,6 +50,7 @@ impl ExecutionDraft {
         let analysis = classify_sql(&sql, dialect);
         let catalog_change_impact = crate::sql::extract_catalog_change_impact(&sql, dialect);
         Self {
+            history_mode: Default::default(),
             console_id,
             query_generation,
             connection,

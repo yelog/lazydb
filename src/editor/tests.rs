@@ -1090,6 +1090,37 @@ fn press_keys(workspace: &mut EditorWorkspace, id: Uuid, keys: &str) {
 }
 
 #[test]
+fn temporary_edits_keep_vim_registers_private_even_after_close() {
+    let (mut workspace, ordinary) = normal_fixture("ordinary");
+    press_keys(&mut workspace, ordinary, "yy");
+    workspace.drain_effects();
+    let id = Uuid::new_v4();
+    workspace.open_console(id, "secret\nkept");
+    workspace.isolate_session(id);
+    workspace.press(id, EditorKey::Escape).unwrap();
+    press_keys(&mut workspace, id, "ddp");
+    assert_eq!(workspace.text(id).unwrap(), "kept\nsecret");
+    let effects = workspace.drain_effects();
+    assert!(
+        matches!(
+            effects.as_slice(),
+            [EditorEffect::Changed { console_id: first, .. }, EditorEffect::Changed { console_id: second, .. }]
+            if *first == id && *second == id
+        ),
+        "{effects:?}"
+    );
+    press_keys(&mut workspace, id, "yy");
+    assert_eq!(
+        workspace.drain_effects(),
+        vec![EditorEffect::Yanked("secret\n".into())]
+    );
+    workspace.close_console(id);
+    assert_eq!(workspace.register('"'), Some("ordinary\n"));
+    press_keys(&mut workspace, ordinary, "p");
+    assert_eq!(workspace.text(ordinary).unwrap(), "ordinary\nordinary");
+}
+
+#[test]
 fn normal_jump_list_round_trips_through_large_motions() {
     let (mut workspace, id) = normal_fixture("first\nsecond\nthird");
     workspace.press(id, EditorKey::Character('G')).unwrap();

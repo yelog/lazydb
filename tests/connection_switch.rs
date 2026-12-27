@@ -253,9 +253,22 @@ async fn run_marker_query(
         commands.as_slice(),
         [Command::RunQueryPage { .. }]
     ));
-    let result = next_action(receiver).await;
-    assert!(matches!(result, Action::QueryPageFinished { .. }));
-    dispatch(app, runtime, result);
+    loop {
+        let action = next_action(receiver).await;
+        match action {
+            Action::QueryPageFinished { .. } => {
+                dispatch(app, runtime, action);
+                break;
+            }
+            Action::CatalogPageLoaded(_)
+            | Action::CatalogPageFailed { .. }
+            | Action::DiagnosticDue(_)
+            | Action::CompletionDue(_) => {
+                dispatch(app, runtime, action);
+            }
+            other => panic!("unexpected action while waiting for marker query: {other:?}"),
+        }
+    }
     app.active_console()
         .outcome
         .as_ref()
@@ -1936,6 +1949,7 @@ async fn connecting_second_profile_keeps_first_runtime_console_usable() {
     );
 
     runtime.dispatch(Command::RunQuery {
+        history_mode: Default::default(),
         connection: first_identity,
         target: ExecutionTarget::from_profile(
             app.profiles
@@ -2166,6 +2180,7 @@ async fn runtime_rejects_target_mismatch_before_query_io() {
     ));
 
     runtime.dispatch(Command::RunQuery {
+        history_mode: Default::default(),
         connection: ConnectionIdentity {
             profile_id,
             generation: 1,

@@ -187,6 +187,12 @@ fn draft_uses_projected_values_and_blocks_replacement_until_review() {
 #[test]
 fn save_uses_original_primary_key_and_refreshes_the_executed_page() {
     let mut app = editable();
+    app.active_console_mut()
+        .last_execution
+        .as_mut()
+        .unwrap()
+        .draft
+        .history_mode = crate::config::SqlHistoryMode::Off;
     stage(&mut app);
     app.update(Action::ReplaceEditor("SELECT 42".into()));
     let request = commit(&mut app);
@@ -199,7 +205,7 @@ fn save_uses_original_primary_key_and_refreshes_the_executed_page() {
     assert!(app.update(Action::RunActiveSql).is_empty());
     let commands = finish(&mut app, request);
     assert!(
-        matches!(commands.as_slice(), [Command::RunQueryPage {source_sql, page, ..}]
+        matches!(commands.as_slice(), [Command::RunQueryPage {history_mode: crate::config::SqlHistoryMode::Off, source_sql, page, ..}]
         if source_sql == SOURCE && page.offset == 20 && page.size == PageSize::Ten)
     );
     assert!(app.active_console().result_edit.is_none());

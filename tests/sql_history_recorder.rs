@@ -11,6 +11,7 @@ use uuid::Uuid;
 
 fn execution(id: Uuid) -> ExecutionHistory {
     ExecutionHistory {
+        metadata_only: false,
         execution_id: id,
         operation_id: Uuid::new_v4(),
         transaction_id: Some(Uuid::new_v4()),

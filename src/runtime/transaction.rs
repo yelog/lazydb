@@ -1213,13 +1213,19 @@ mod tests {
 
         let first = PageRequest::first(PageSize::Ten);
         let last = PageRequest::last(PageSize::Ten, 0);
-        for (page, lost) in [
-            (None, true),
-            (Some(first), true),
-            (Some(last), true),
-            (None, false),
-            (Some(first), false),
-            (Some(last), false),
+        use crate::config::SqlHistoryMode;
+        for (page, lost, history_mode) in [
+            (None, true, SqlHistoryMode::Full),
+            (Some(first), true, SqlHistoryMode::Full),
+            (Some(last), true, SqlHistoryMode::Full),
+            (None, false, SqlHistoryMode::Full),
+            (Some(first), false, SqlHistoryMode::Full),
+            (Some(last), false, SqlHistoryMode::Full),
+            (None, true, SqlHistoryMode::Off),
+            (Some(first), false, SqlHistoryMode::Off),
+            (Some(last), true, SqlHistoryMode::Off),
+            (None, false, SqlHistoryMode::Metadata),
+            (Some(last), false, SqlHistoryMode::Metadata),
         ] {
             let dir = tempfile::tempdir().unwrap();
             let store = HistoryStore::open(dir.path().join("history.sqlite3"))
@@ -1279,6 +1285,7 @@ mod tests {
             );
             if let Some(page) = page {
                 runtime.manual_execute_page(
+                    history_mode,
                     connection,
                     target,
                     tab_id,
@@ -1292,6 +1299,7 @@ mod tests {
                 );
             } else {
                 runtime.manual_execute(
+                    history_mode,
                     connection,
                     target,
                     tab_id,
@@ -1344,10 +1352,23 @@ mod tests {
                 .await
                 .unwrap()
                 .items;
+            if history_mode == SqlHistoryMode::Off {
+                assert!(rows.is_empty());
+                runtime.shutdown().await;
+                continue;
+            }
             assert_eq!(rows.len(), 1);
             let row = &rows[0];
             assert_eq!(row.status, HistoryExecutionStatus::Failed);
             assert_eq!(row.transaction_id, Some(transaction_id));
+            if history_mode == SqlHistoryMode::Metadata {
+                assert!(row.metadata_only && row.sql.is_empty() && row.source_sql.is_none());
+                assert!(
+                    row.database.is_none() && row.schema.is_none() && row.error_category.is_none()
+                );
+                runtime.shutdown().await;
+                continue;
+            }
             if lost {
                 assert_eq!(row.error_category, Some(ErrorCategory::Network));
                 assert_eq!(row.certainty, HistoryResultCertainty::Unknown);

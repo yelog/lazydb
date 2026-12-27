@@ -701,3 +701,153 @@ fn workspace_lock_allows_one_writer_and_releases_on_drop() {
     drop(lock);
     assert!(store.lock().is_ok());
 }
+
+#[test]
+fn temporary_console_is_unbound_excluded_from_disk_and_discarded_on_close() {
+    use lazydb::{action::Command, model::workspace::Overlay};
+    let temp = TempDir::new().unwrap();
+    let manifest = temp.path().join("workspace.toml");
+    let sql = temp.path().join("sql");
+    let store = WorkspaceStore::new(manifest.clone(), sql.clone());
+    let mut app = App::new(Vec::new());
+    let original = app.active_console().id;
+    app.update(Action::ReplaceEditor("SELECT 'keep_together'".into()));
+    assert!(app.update(Action::NewTemporaryConsole).is_empty());
+    let ephemeral = app.active_console().id;
+    assert_ne!(ephemeral, original);
+    assert!(app.is_temporary_console(ephemeral));
+    assert!(app.active_console().execution_target.is_none());
+    app.update(Action::ReplaceEditor("SELECT 'TEMP_PRIVATE_2736'".into()));
+    let snapshot = app.workspace_snapshot();
+    assert_eq!(snapshot.active_console, original);
+    assert_eq!(
+        snapshot.sql,
+        vec![(original, "SELECT 'keep_together'".into())]
+    );
+    store.save(&snapshot).unwrap();
+    assert!(
+        !std::fs::read_to_string(manifest)
+            .unwrap()
+            .contains(&ephemeral.to_string())
+    );
+    assert!(!sql.join(format!("{ephemeral}.sql")).exists());
+    let mut restarted = App::new(Vec::new());
+    restarted.restore_workspace(store.load().unwrap().unwrap(), None);
+    assert_eq!(
+        restarted.editor_text(original).unwrap(),
+        "SELECT 'keep_together'"
+    );
+    assert!(restarted.editor_text(ephemeral).is_err());
+    app.update(Action::CloseActiveTab);
+    assert!(matches!(
+        app.overlay,
+        Some(Overlay::TemporaryClose { preview: false, .. })
+    ));
+    app.update(Action::CancelTemporaryClose);
+    assert_eq!(
+        app.editor_text(ephemeral).unwrap(),
+        "SELECT 'TEMP_PRIVATE_2736'"
+    );
+    app.update(Action::CloseActiveTab);
+    let commands = app.update(Action::DiscardTemporary);
+    assert!(
+        !commands
+            .iter()
+            .any(|c| matches!(c, Command::DeleteSqlFile(_)))
+    );
+    assert!(!app.is_temporary_console(ephemeral));
+    assert!(app.editor_text(ephemeral).is_err());
+    assert_eq!(app.active_console().id, original);
+}
+
+#[test]
+fn temporary_copy_closes_only_after_matching_save_acknowledgement() {
+    use lazydb::{action::Command, model::workspace::Overlay};
+    let mut app = App::new(Vec::new());
+    app.update(Action::NewTemporaryConsole);
+    let ephemeral = app.active_console().id;
+    app.update(Action::ReplaceEditor("SELECT 'approved_copy'".into()));
+    for success in [false, true] {
+        app.update(Action::RequestDeleteActiveConsole);
+        assert!(app.update(Action::SaveTemporaryCopy).is_empty());
+        assert!(matches!(
+            app.overlay,
+            Some(Overlay::TemporaryClose {
+                preview: true,
+                saving: None,
+                ..
+            })
+        ));
+        let commands = app.update(Action::SaveTemporaryCopy);
+        let [
+            Command::PersistWorkspace {
+                revision, snapshot, ..
+            },
+        ] = commands.as_slice()
+        else {
+            panic!("copy was not offered")
+        };
+        let ordinary = snapshot
+            .sql
+            .iter()
+            .find(|(_, text)| text.contains("approved_copy"))
+            .unwrap()
+            .0;
+        assert_ne!(ordinary, ephemeral);
+        assert!(
+            snapshot
+                .consoles
+                .iter()
+                .any(|c| c.id == ordinary && c.target.is_none())
+        );
+        app.update(Action::WorkspaceSaveSucceeded {
+            revision: revision - 1,
+        });
+        assert!(app.is_temporary_console(ephemeral));
+        if success {
+            app.update(Action::WorkspaceSaveSucceeded {
+                revision: *revision,
+            });
+            assert!(app.editor_text(ephemeral).is_err());
+            assert_eq!(app.editor_text(ordinary).unwrap(), "SELECT 'approved_copy'");
+        } else {
+            app.update(Action::WorkspaceSaveFailed {
+                revision: *revision,
+                sql_saved: false,
+                message: "test failure".into(),
+                retryable: true,
+            });
+            assert!(app.is_temporary_console(ephemeral));
+            assert!(app.editor_text(ordinary).is_err());
+            assert!(
+                !app.workspace_snapshot()
+                    .sql
+                    .iter()
+                    .any(|(_, text)| text.contains("approved_copy"))
+            );
+        }
+    }
+}
+
+#[test]
+fn temporary_quit_reviews_all_nonempty_drafts_once_and_defaults_to_cancel() {
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    use lazydb::{input::keymap::Keymap, model::workspace::Overlay};
+    let mut app = App::new(Vec::new());
+    for n in 0..2 {
+        app.update(Action::NewTemporaryConsole);
+        app.update(Action::ReplaceEditor(format!("SELECT {n}")));
+    }
+    app.update(Action::NewTemporaryConsole);
+    assert!(app.update(Action::Quit).is_empty());
+    assert!(
+        matches!(&app.overlay, Some(Overlay::TemporaryClose { documents, .. }) if documents.len() == 2)
+    );
+    let action = Keymap::default()
+        .map(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), &app)
+        .unwrap();
+    assert_eq!(action, Action::CancelTemporaryClose);
+    app.update(action);
+    assert!(app.overlay.is_none() && !app.should_quit);
+    assert_eq!(app.sql_editors.iter().filter(|r| r.temporary).count(), 3);
+}

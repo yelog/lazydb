@@ -40,7 +40,10 @@ pub(crate) fn render(
         .borders(Borders::ALL)
         .border_style(Style::new().fg(theme.accent))
         .style(Style::new().bg(theme.surface_raised))
-        .title(" EXECUTION HISTORY ");
+        .title(format!(
+            " EXECUTION HISTORY · SQL {:?} · Ordinary drafts autosave ",
+            app.sql_history.mode
+        ));
     let inner = block.inner(popup);
     frame.render_widget(block, popup);
     if inner.width < 12 || inner.height < 5 {
@@ -52,6 +55,40 @@ pub(crate) fn render(
         return;
     }
 
+    if view.cleanup_pending {
+        frame.render_widget(Paragraph::new("Checking SQL history…"), inner);
+        return;
+    }
+    if let Some(plan) = &view.cleanup {
+        let scope = plan.days.map_or_else(
+            || "One-time cleanup of all eligible SQL history.".to_owned(),
+            |days| format!("Apply to existing SQL history and at startup. Keep {days} days."),
+        );
+        let range = match (plan.oldest, plan.newest) {
+            (Some(first), Some(last)) => {
+                format!("{} – {}", format_timestamp(first), format_timestamp(last))
+            }
+            _ => "No matching entries".to_owned(),
+        };
+        let text = format!(
+            "Remove {} SQL entries? All connections, ignoring filters.\n{scope}\n{range}\nBefore {}\n\nOnly completed, confirmed SQL. Open transactions, drafts, favorites, MongoDB and REST stay.\nLogical deletion only. SQLite files and WAL may retain data.",
+            plan.count,
+            format_timestamp(plan.cutoff)
+        );
+        let areas = Layout::vertical([Constraint::Min(1), Constraint::Length(1)]).split(inner);
+        frame.render_widget(
+            Paragraph::new(text)
+                .style(Style::new().fg(theme.text))
+                .wrap(ratatui::widgets::Wrap { trim: false }),
+            areas[0],
+        );
+        frame.render_widget(
+            Paragraph::new("Esc/Enter cancel    d confirm cleanup")
+                .style(Style::new().fg(theme.warning)),
+            areas[1],
+        );
+        return;
+    }
     state
         .sql_history_kind_cache
         .begin(view.overlay_id, view.query_generation);
@@ -72,6 +109,7 @@ pub(crate) fn render(
         SqlHistoryMode::Browse if view.error.is_some() => &[("r", "retry"), ("Esc", "close")],
         SqlHistoryMode::Browse => &[
             ("Enter", "details"),
+            ("Ctrl-d", "cleanup"),
             ("y", "copy"),
             ("Ctrl-o", "new draft"),
             ("Ctrl-b", "favorite"),
@@ -83,6 +121,9 @@ pub(crate) fn render(
     let footer = actions
         .iter()
         .filter(|(key, _)| {
+            if *key == "y" && view.selected_item().is_some_and(|item| item.metadata_only) {
+                return false;
+            }
             !matches!(*key, "Ctrl-o" | "Ctrl-b")
                 || view
                     .selected_item()
@@ -231,14 +272,18 @@ fn render_list(
             break;
         }
         let dialect = app.sql_history_dialect(item.profile_id);
-        let kind = (item.language == crate::model::sql_history::HistoryLanguage::Sql).then(|| {
-            state
-                .sql_history_kind_cache
-                .kind(item.execution_id, item.display_sql(), dialect)
-        });
+        let kind = (!item.metadata_only
+            && item.language == crate::model::sql_history::HistoryLanguage::Sql)
+            .then(|| {
+                state
+                    .sql_history_kind_cache
+                    .kind(item.execution_id, item.display_sql(), dialect)
+            });
         visible_ids.insert(item.execution_id);
         let preview_height = remaining.saturating_sub(1).min(3);
-        let lines = if item.language != crate::model::sql_history::HistoryLanguage::Sql {
+        let lines = if item.metadata_only {
+            vec![Line::raw("Metadata only · SQL not recorded")]
+        } else if item.language != crate::model::sql_history::HistoryLanguage::Sql {
             let display_text = if item.language == crate::model::sql_history::HistoryLanguage::Mongo
             {
                 format!(
@@ -436,7 +481,12 @@ fn render_detail(
         Paragraph::new(info).style(Style::new().fg(theme.text)),
         sections[0],
     );
-    if view.loaded_execution_id == Some(item.execution_id) {
+    if item.metadata_only {
+        frame.render_widget(
+            Paragraph::new("Metadata only · SQL not recorded").style(Style::new().fg(theme.muted)),
+            sections[1],
+        );
+    } else if view.loaded_execution_id == Some(item.execution_id) {
         let code_area = sections[1];
         let viewport = EditorViewport {
             // The read-only renderer reserves a five-cell gutter for the

@@ -21,6 +21,11 @@ motion = "full"
 help_panel = "help"
 record_view = "fields"
 
+# Ordinary drafts still autosave. This only controls SQL execution history.
+[history.sql]
+mode = "full" # full, metadata, off
+# retention_days = 30 # Confirm the first cleanup in F7.
+
 [execution]
 confirmation = "risky"
 

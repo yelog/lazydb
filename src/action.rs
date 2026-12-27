@@ -39,6 +39,10 @@ pub enum Action {
     Export(crate::export::ExportAction),
     DataOperation(crate::model::data_ops::DataOperationAction),
     NewConsole,
+    NewTemporaryConsole,
+    CancelTemporaryClose,
+    DiscardTemporary,
+    SaveTemporaryCopy,
     NewConsoleNamed(String),
     NewUnboundConsole,
     NewUnboundConsoleNamed(String),
@@ -63,6 +67,13 @@ pub enum Action {
     SqlHistoryCycleTransaction,
     SqlHistoryLoadNext,
     SqlHistoryRefresh,
+    PreviewHistoryCleanup,
+    CancelHistoryCleanup,
+    ConfirmHistoryCleanup,
+    HistoryCleanupComplete {
+        overlay_id: Option<Uuid>,
+        result: Result<crate::persistence::sql_history::CleanupResult, String>,
+    },
     DashboardSetPage(crate::model::dashboard::DashboardPage),
     DashboardRefresh,
     DashboardTogglePolling,
@@ -1807,6 +1818,7 @@ pub enum Action {
     },
     WorkspaceSaveFailed {
         revision: u64,
+        sql_saved: bool,
         message: String,
         retryable: bool,
     },
@@ -1822,6 +1834,10 @@ impl Action {
         matches!(
             self,
             Self::NewConsole
+                | Self::NewTemporaryConsole
+                | Self::CancelTemporaryClose
+                | Self::DiscardTemporary
+                | Self::SaveTemporaryCopy
                 | Self::NewConsoleNamed(_)
                 | Self::NewUnboundConsole
                 | Self::NewUnboundConsoleNamed(_)
@@ -1851,6 +1867,10 @@ impl Action {
                 | Self::SqlEditorListInputRedo
                 | Self::SqlEditorListCancel
                 | Self::WorkspaceRecovery(_)
+                | Self::PreviewHistoryCleanup
+                | Self::CancelHistoryCleanup
+                | Self::ConfirmHistoryCleanup
+                | Self::HistoryCleanupComplete { .. }
                 | Self::Favorite(_)
                 | Self::ActivateSqlEditor(_)
         )
@@ -1887,6 +1907,10 @@ pub enum Command {
     },
     PersistHelpPanelView(crate::config::HelpPanelView),
     PersistRecordViewMode(crate::config::RecordViewMode),
+    CleanupSqlHistory {
+        overlay_id: Option<Uuid>,
+        request: crate::persistence::sql_history::CleanupRequest,
+    },
     LoadSqlHistory {
         overlay_id: Uuid,
         generation: u64,
@@ -2117,6 +2141,7 @@ pub enum Command {
     CancelPrincipalDdl(crate::model::principal::PrincipalDdlRequest),
     CancelRelationRequest(crate::model::relation::RelationRequest),
     RunQuery {
+        history_mode: crate::config::SqlHistoryMode,
         connection: ConnectionIdentity,
         target: ExecutionTarget,
         tab_id: Uuid,
@@ -2144,6 +2169,7 @@ pub enum Command {
         tab_generation: u64,
     },
     RunQueryPage {
+        history_mode: crate::config::SqlHistoryMode,
         connection: ConnectionIdentity,
         target: ExecutionTarget,
         tab_id: Uuid,
@@ -2184,6 +2210,7 @@ pub enum Command {
         transaction_generation: u64,
     },
     ManualExecute {
+        history_mode: crate::config::SqlHistoryMode,
         connection: ConnectionIdentity,
         target: ExecutionTarget,
         tab_id: Uuid,
@@ -2194,6 +2221,7 @@ pub enum Command {
         source_sql: Option<String>,
     },
     ManualExecutePage {
+        history_mode: crate::config::SqlHistoryMode,
         connection: ConnectionIdentity,
         target: ExecutionTarget,
         tab_id: Uuid,

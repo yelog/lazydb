@@ -8,6 +8,7 @@ use uuid::Uuid;
 
 fn history_item(sql: &str) -> ExecutionHistory {
     ExecutionHistory {
+        metadata_only: false,
         execution_id: Uuid::new_v4(),
         operation_id: Uuid::new_v4(),
         transaction_id: None,
@@ -431,4 +432,141 @@ fn dismissing_history_closes_only_the_history_overlay() {
 
     assert!(app.update(Action::DismissOverlay).is_empty());
     assert_eq!(app.overlay, None);
+}
+
+#[test]
+fn metadata_rows_disable_copy_draft_and_favorites_even_with_a_stale_payload() {
+    let mut app = app_with_history("SELECT 'hidden'");
+    let Some(Overlay::SqlHistory(view)) = &mut app.overlay else {
+        panic!()
+    };
+    view.items[0].metadata_only = true;
+    view.items[0].source_sql = Some("hidden".into());
+    let count = app.tabs.len();
+    for action in [
+        Action::SqlHistoryCopy,
+        Action::SqlHistoryOpenDraft,
+        Action::Favorite(lazydb::model::favorites::FavoriteAction::OpenSave),
+    ] {
+        assert!(app.update(action).is_empty());
+        assert_eq!(app.tabs.len(), count);
+        assert!(matches!(app.overlay, Some(Overlay::SqlHistory(_))));
+    }
+    let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(110, 22)).unwrap();
+    terminal
+        .draw(|frame| lazydb::ui::render(frame, &app))
+        .unwrap();
+    let screen = terminal
+        .backend()
+        .buffer()
+        .content
+        .iter()
+        .map(|cell| cell.symbol())
+        .collect::<String>();
+    assert!(screen.contains("Metadata only"), "{screen}");
+    assert!(!screen.contains("hidden"));
+}
+
+#[test]
+fn history_mode_and_retention_config_are_strict_and_independent_of_drafts() {
+    use lazydb::config::{AppConfig, SqlHistoryMode};
+    assert_eq!(AppConfig::default().history.sql.mode, SqlHistoryMode::Full);
+    assert_eq!(AppConfig::default().history.sql.retention_days, None);
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("settings.toml");
+    let load = |contents| {
+        std::fs::write(&path, contents).unwrap();
+        AppConfig::load(path.clone())
+    };
+    let settings = load("[history.sql]\nmode = 'metadata'\nretention_days = 30").unwrap();
+    assert_eq!(settings.history.sql.mode, SqlHistoryMode::Metadata);
+    assert_eq!(settings.history.sql.retention_days.unwrap().get(), 30);
+    assert!(load("[history.sql]\nmode = 'unknown'").is_err());
+    assert!(load("[history.sql]\nretention_days = 0").is_err());
+}
+
+#[tokio::test]
+async fn history_cleanup_keeps_its_overlay_and_refreshes_after_a_failed_batch() {
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    use lazydb::{input::keymap::Keymap, persistence::sql_history::HistoryStore};
+    let temp = tempfile::tempdir().unwrap();
+    let store = HistoryStore::open(temp.path().join("history.sqlite3"))
+        .await
+        .unwrap();
+    let mut app = app_with_history("SELECT 1");
+    let mut keys = Keymap::default();
+    let preview = keys
+        .map(
+            KeyEvent::new(KeyCode::Char('d'), KeyModifiers::CONTROL),
+            &app,
+        )
+        .unwrap();
+    let Some(Command::CleanupSqlHistory {
+        overlay_id,
+        request,
+    }) = app.update(preview).pop()
+    else {
+        panic!("expected a cleanup preview")
+    };
+    let check_shortcuts = |keys: &mut Keymap, app: &App| {
+        for key in [KeyCode::F(2), KeyCode::F(6)] {
+            assert_eq!(keys.map(KeyEvent::new(key, KeyModifiers::NONE), app), None);
+        }
+    };
+    check_shortcuts(&mut keys, &app);
+    app.update(Action::HistoryCleanupComplete {
+        overlay_id,
+        result: Ok(store.cleanup(request).await.unwrap()),
+    });
+    check_shortcuts(&mut keys, &app);
+    let confirm = keys
+        .map(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE), &app)
+        .unwrap();
+    assert!(matches!(
+        app.update(confirm).as_slice(),
+        [Command::CleanupSqlHistory { .. }]
+    ));
+    check_shortcuts(&mut keys, &app);
+    let commands = app.update(Action::HistoryCleanupComplete {
+        overlay_id,
+        result: Err("Cleanup incomplete".into()),
+    });
+    assert!(matches!(
+        commands.as_slice(),
+        [Command::LoadSqlHistory { overlay_id: id, .. }] if Some(*id) == overlay_id
+    ));
+    assert!(app.update(Action::SqlHistoryCopy).is_empty());
+    assert_eq!(
+        keys.map(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), &app),
+        Some(Action::DismissOverlay)
+    );
+}
+
+#[test]
+fn startup_cleanup_invalidates_history_opened_before_its_acknowledgement() {
+    use lazydb::{
+        model::sql_history_view::SqlHistoryMode, persistence::sql_history::CleanupResult,
+    };
+    for result in [
+        Ok(CleanupResult::Removed(1)),
+        Err("Cleanup incomplete".into()),
+    ] {
+        let mut app = app_with_history("SELECT 1");
+        app.update(Action::SqlHistoryOpenDetail);
+        let commands = app.update(Action::HistoryCleanupComplete {
+            overlay_id: None,
+            result,
+        });
+        assert!(matches!(
+            commands.as_slice(),
+            [Command::LoadSqlHistory { .. }]
+        ));
+        let Some(Overlay::SqlHistory(view)) = &app.overlay else {
+            panic!("expected history to stay open")
+        };
+        assert_eq!(view.mode, SqlHistoryMode::Browse);
+        assert!(view.items.is_empty() && view.loading);
+        assert!(app.editor_text(view.editor_session_id).is_err());
+        assert!(app.update(Action::SqlHistoryOpenDraft).is_empty());
+    }
 }

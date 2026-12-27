@@ -2,6 +2,19 @@ use super::*;
 
 impl App {
     pub fn workspace_snapshot(&self) -> WorkspaceSnapshot {
+        // Never read a temporary editor into a save request, including stale
+        // projections cached before a target change. Recovery/export reuse this path.
+        let temporary: HashSet<_> = self
+            .sql_editors
+            .iter()
+            .chain(
+                self.workspaces
+                    .values()
+                    .flat_map(|workspace| &workspace.sql_editors),
+            )
+            .filter(|record| record.temporary)
+            .map(|record| record.id)
+            .collect();
         let active_profile = self.active_workspace_profile;
         let mut workspace_ids = self.workspaces.keys().copied().collect::<Vec<_>>();
         if let Some(profile_id) = active_profile
@@ -13,6 +26,9 @@ impl App {
         // have been activated, so it can lack a cached workspace entirely.
         let mut bound_editor_ids = HashSet::new();
         for record in &self.sql_editors {
+            if temporary.contains(&record.id) {
+                continue;
+            }
             if let Some(target) = &record.execution_target
                 && self.profiles.iter().any(|p| p.id == target.profile_id)
             {
@@ -36,6 +52,7 @@ impl App {
             let mut profile_editors = self
                 .sql_editors
                 .iter()
+                .filter(|record| !temporary.contains(&record.id))
                 .filter(|record| {
                     record
                         .execution_target
@@ -83,7 +100,10 @@ impl App {
                 let mut profile_tabs = workspace
                     .tabs
                     .iter()
-                    .filter(|tab| self.tab_belongs_to_profile(tab, profile_id))
+                    .filter(|tab| {
+                        !temporary.contains(&tab.id())
+                            && self.tab_belongs_to_profile(tab, profile_id)
+                    })
                     .collect::<Vec<_>>();
                 // Cached workspaces are compatibility projections.  The
                 // shared document records and editor sessions are authoritative
@@ -96,7 +116,8 @@ impl App {
                     matches!(tab, WorkspaceTab::Sql(tab) if live_ids.contains(&tab.id) && !cached_tabs.contains(&tab.id))
                 }));
                 profile_editors.extend(workspace.sql_editors.iter().filter(|record| {
-                    self.console_belongs_to_profile(record, profile_id)
+                    !temporary.contains(&record.id)
+                        && self.console_belongs_to_profile(record, profile_id)
                         && !live_ids.contains(&record.id)
                 }));
                 sql.extend(profile_editors.iter().filter_map(|record| {
@@ -122,7 +143,13 @@ impl App {
             }
         }
         let has_unpersisted_default_console = !has_profile_workspaces
-            && self.sql_editors.len() == 1
+            && self
+                .sql_editors
+                .iter()
+                .filter(|record| !record.temporary)
+                .count()
+                == 1
+            && !self.sql_editors[0].temporary
             && self.sql_editors[0].name == "console"
             && self.sql_editors[0].execution_target.is_none()
             && self.sql_editors[0].transaction_mode == TransactionMode::Auto
@@ -134,7 +161,9 @@ impl App {
         } else {
             self.sql_editors
                 .iter()
-                .filter(|record| !bound_editor_ids.contains(&record.id))
+                .filter(|record| {
+                    !temporary.contains(&record.id) && !bound_editor_ids.contains(&record.id)
+                })
                 .collect::<Vec<_>>()
         };
         let global_tabs = if has_unpersisted_default_console {
@@ -143,8 +172,10 @@ impl App {
             self.tabs
                 .iter()
                 .filter(|tab| {
-                    tab.as_console()
-                        .is_some_and(|console| !bound_editor_ids.contains(&console.id))
+                    !temporary.contains(&tab.id())
+                        && tab
+                            .as_console()
+                            .is_some_and(|console| !bound_editor_ids.contains(&console.id))
                 })
                 .collect::<Vec<_>>()
         };
@@ -181,6 +212,20 @@ impl App {
             recent_targets: self.recent_targets.clone(),
         };
         self.normalize_workspace_snapshot(&mut snapshot);
+        if self
+            .active_tab_id()
+            .is_some_and(|id| temporary.contains(&id))
+        {
+            snapshot.active_console = snapshot
+                .tabs
+                .iter()
+                .chain(snapshot.profiles.iter().flat_map(|profile| &profile.tabs))
+                .find_map(|tab| match tab {
+                    PersistedTab::Console { console_id } => Some(*console_id),
+                    _ => None,
+                })
+                .unwrap_or_default();
+        }
         snapshot
     }
 
@@ -488,6 +533,7 @@ impl App {
             self.editor
                 .open_read_only(tab.output_editor_id, &output_text(&tab));
             self.sql_editors.push(ConsoleRecord {
+                temporary: false,
                 id: tab.id,
                 name: tab.name.clone(),
                 execution_target: tab.execution_target.clone(),
@@ -733,6 +779,7 @@ impl App {
             sql_editors: records
                 .into_iter()
                 .map(|console| ConsoleRecord {
+                    temporary: false,
                     id: console.id,
                     name: console.name,
                     execution_target: console.target,

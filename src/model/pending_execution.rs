@@ -12,6 +12,7 @@ use crate::{
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct PendingExecution {
     pub request_id: u64,
+    pub history_mode: crate::config::SqlHistoryMode,
     pub console_id: Uuid,
     pub target: Option<ExecutionTarget>,
     pub document_revision: u64,

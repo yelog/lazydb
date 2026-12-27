@@ -161,6 +161,11 @@ impl App {
                         .is_some_and(RelationEditSession::has_dirty_rows))
                 .then_some(LeaveReview::Relation(tab.id))
             }
+            WorkspaceTab::Sql(tab) if self.is_temporary_console(tab.id) && tab.query_running() => {
+                Some(LeaveReview::Wait(
+                    "Finish or cancel the running query before closing TEMP",
+                ))
+            }
             WorkspaceTab::Sql(tab) if tab.has_result_changes() => {
                 if tab.result_write.is_some() {
                     Some(LeaveReview::Wait("Wait for the result changes to finish"))

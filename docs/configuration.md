@@ -120,6 +120,48 @@ If workspace saving fails while quitting, the UI offers retry, discard-and-quit,
 or cancel-quit. Discarding applies to the current unsaved workspace snapshot;
 it does not undo files that were successfully written by an earlier save.
 
+## SQL history and temporary drafts
+
+Use **F2 → >New Temporary SQL Console** or press **t** in **F6**. The new
+TEMP tab starts unbound. Choose its target with **Space d**. Normal access,
+read-only and production confirmation rules apply. Open temporary tabs stay
+available in this process as you switch connections. Closing the tab or
+a crash loses the text unless you explicitly save it.
+
+LazyDB excludes temporary SQL from workspace saves, recovery exports,
+conflict copies and execution history. Other information such as recent
+connections and the catalog can still be saved. Database logs, terminal
+scrollback, swap, the original editor file, clipboard, favorites, exports
+and ordinary copies are outside this protection.
+
+To change ordinary SQL execution history, edit `settings.toml` and restart.
+
+```toml
+[history.sql]
+mode = "metadata"
+# retention_days = 30
+```
+
+| Mode | Ordinary SQL executions |
+| --- | --- |
+| `full` (default) | Keep statements and execution metadata. |
+| `metadata` | Keep timing, IDs, status, certainty, transaction outcome and row counts. Omit SQL, parameters, database and schema names, and errors. |
+| `off` | Skip new execution records. |
+
+**Ordinary SQL drafts still autosave in every mode.** Existing entries keep
+their original contents. A request and its later pages keep the same policy.
+MongoDB and REST history are separate.
+
+By default there is no automatic cleanup. Set `retention_days` to a positive
+integer and use **F7 → Ctrl-d** to review the count and dates, then **d** to
+approve. A shorter period requires a new approval. After approval, startup
+removes confirmed, terminal SQL entries requested before the cutoff, in
+batches. A transaction stays until all its entries qualify. Pending and
+uncertain outcomes stay for review. Manual cleanup uses the configured
+period, or all eligible SQL when no period is configured. Filters do not
+limit cleanup. Drafts and favorites are unaffected. SQLite and its WAL can
+retain deleted data, so cleanup does not guarantee physical erasure.
+
 ## SQL favorites
 
 Personal favorites live in `favorites/` under the application data directory.

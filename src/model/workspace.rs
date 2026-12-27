@@ -186,6 +186,12 @@ pub enum Overlay {
         body: String,
     },
     SaveFavorite(Box<crate::model::favorites::SaveFavorite>),
+    TemporaryClose {
+        intent: crate::model::transaction::DeferredIntent,
+        documents: Vec<(Uuid, u64)>,
+        preview: bool,
+        saving: Option<(u64, Vec<Uuid>)>,
+    },
     WorkspaceRecovery(Box<crate::model::workspace_recovery::RecoveryView>),
     WorkspaceSaveFailed {
         revision: u64,

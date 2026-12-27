@@ -15,6 +15,7 @@ mod recovery;
 mod relation_edit;
 mod relations;
 mod result_export;
+mod temporary;
 mod transactions;
 
 use std::{
@@ -420,6 +421,7 @@ pub struct App {
     pub explorer: ExplorerState,
     pub tabs: Vec<WorkspaceTab>,
     pub sql_editors: Vec<ConsoleRecord>,
+    pub sql_history: crate::config::SqlHistoryConfig,
     pub recent_targets: Vec<ExecutionTarget>,
     pub active_tab: usize,
     explorer_auto_reveal_active_tab: bool,
@@ -949,7 +951,9 @@ impl App {
         let session_id = view.editor_session_id;
         let execution_id = item.execution_id;
         let is_mongo = item.language == crate::model::sql_history::HistoryLanguage::Mongo;
-        let text = if is_mongo {
+        let text = if item.metadata_only {
+            String::new()
+        } else if is_mongo {
             format!(
                 "MongoDB command: {}\nDatabase: {}\nStatus: {:?}\nReturned documents: {}\nElapsed: {} ms\n\nCommand payloads and results are not stored in history.",
                 item.mongo_command.as_deref().unwrap_or("command"),
@@ -1226,6 +1230,7 @@ impl App {
             (
                 vec![WorkspaceTab::Sql(tab)],
                 vec![ConsoleRecord {
+                    temporary: false,
                     id: tab_id,
                     name: "console".into(),
                     execution_target: None,
@@ -1296,6 +1301,7 @@ impl App {
             query_preview: None,
             pending_editor_target_switch: None,
             pending_executions: HashMap::new(),
+            sql_history: Default::default(),
             next_pending_execution_id: 0,
             pending_workspace_database_switch: None,
             pending_redis_browser_target: None,
@@ -3966,6 +3972,12 @@ impl App {
                     self.update(Action::ActivateSqlEditor(tab_id))
                 }
             }
+            UserIntent::SqlHistoryCleanup => {
+                let mut commands = self.update(Action::OpenSqlHistory);
+                commands.extend(self.update(Action::PreviewHistoryCleanup));
+                commands
+            }
+            UserIntent::NewTemporaryConsole => self.update(Action::NewTemporaryConsole),
             UserIntent::NewConsole { .. } => self.update(Action::NewConsole),
             UserIntent::OpenRelation { catalog_id, view } => {
                 self.navigate_to_relation(catalog_id, view)
@@ -4335,6 +4347,22 @@ impl App {
             action => self.update_inner(action),
         };
         self.defer_recovery_saves(&mut commands);
+        if self
+            .active_tab_id()
+            .is_some_and(|id| self.is_temporary_console(id))
+        {
+            for command in &mut commands {
+                if let Command::WriteClipboard(payload) = command {
+                    payload.sensitive = true;
+                    if !payload.description.starts_with("TEMP") {
+                        payload.description = format!(
+                            "TEMP · outside LazyDB on the clipboard · {}",
+                            payload.description
+                        );
+                    }
+                }
+            }
+        }
         if leader_context
             != (
                 self.focus,
@@ -6060,14 +6088,17 @@ impl App {
                     revision,
                     succeeded: true,
                 });
+                commands.extend(self.finish_temporary_copy(revision, true));
                 commands
             }
             Action::WorkspaceSaveFailed {
                 revision,
+                sql_saved,
                 message,
                 retryable,
             } => {
                 self.workspace_save.failed(revision);
+                self.finish_temporary_copy(revision, sql_saved);
                 if self.workspace_save_closing
                     && matches!(
                         self.workspace_quit_save,
@@ -6335,7 +6366,7 @@ impl App {
             }
             Action::SqlHistoryCopy => {
                 if let Some(Overlay::SqlHistory(view)) = self.overlay.as_ref()
-                    && let Some(item) = view.selected_item()
+                    && let Some(item) = view.selected_item().filter(|item| !item.metadata_only)
                 {
                     return vec![Command::WriteClipboard(ClipboardPayload {
                         description: item.source_label().into(),
@@ -6479,6 +6510,82 @@ impl App {
                     return self.load_sql_history_overlay(false);
                 }
                 Vec::new()
+            }
+            Action::PreviewHistoryCleanup
+            | Action::CancelHistoryCleanup
+            | Action::ConfirmHistoryCleanup => {
+                use crate::persistence::sql_history::CleanupRequest;
+                let Some(Overlay::SqlHistory(view)) = &mut self.overlay else {
+                    return vec![];
+                };
+                if view.cleanup_pending
+                    || view.mode != crate::model::sql_history_view::SqlHistoryMode::Browse
+                {
+                    return vec![];
+                }
+                let request = match action {
+                    Action::PreviewHistoryCleanup => {
+                        CleanupRequest::Preview(self.sql_history.retention_days)
+                    }
+                    Action::ConfirmHistoryCleanup => {
+                        let Some(preview) = view
+                            .cleanup
+                            .take()
+                            .filter(|plan| plan.days == self.sql_history.retention_days)
+                        else {
+                            return vec![];
+                        };
+                        CleanupRequest::Confirm(preview)
+                    }
+                    _ => {
+                        view.cleanup = None;
+                        return vec![];
+                    }
+                };
+                view.cleanup_pending = true;
+                vec![Command::CleanupSqlHistory {
+                    overlay_id: Some(view.overlay_id),
+                    request,
+                }]
+            }
+            Action::HistoryCleanupComplete { overlay_id, result } => {
+                use crate::persistence::sql_history::CleanupResult;
+                let mut current = false;
+                if let Some(Overlay::SqlHistory(view)) = &mut self.overlay
+                    && overlay_id == Some(view.overlay_id)
+                    && view.cleanup_pending
+                {
+                    view.cleanup_pending = false;
+                    current = true;
+                    if let Ok(CleanupResult::Review(plan)) = result {
+                        view.cleanup = Some(plan);
+                        return vec![];
+                    }
+                }
+                match result {
+                    Ok(CleanupResult::Removed(n)) if n > 0 || current => {
+                        self.notify_info("SQL history", format!("Removed {n} SQL history entries"));
+                    }
+                    Ok(CleanupResult::Review(plan)) if overlay_id.is_none() => {
+                        self.notify_info("SQL history", format!("Retention awaits approval for {} entries. F7 then Ctrl-d to review.", plan.count));
+                        return vec![];
+                    }
+                    Err(message) => self.notify_warning("SQL history", message),
+                    _ => return vec![],
+                }
+                // Startup can finish while F7 is open. Even a failed cleanup
+                // may already have committed earlier batches.
+                if (current || overlay_id.is_none())
+                    && let Some(Overlay::SqlHistory(view)) = &mut self.overlay
+                {
+                    view.cleanup = None;
+                    if view.mode == crate::model::sql_history_view::SqlHistoryMode::Sql {
+                        view.mode = crate::model::sql_history_view::SqlHistoryMode::Browse;
+                    }
+                    self.editor.close_console(view.editor_session_id);
+                    return self.load_sql_history_overlay(false);
+                }
+                vec![]
             }
             Action::SqlHistoryRefresh => self.load_sql_history_overlay(false),
             Action::SqlHistoryLoadNext => self.load_sql_history_overlay(true),
@@ -6815,6 +6922,18 @@ impl App {
                 Vec::new()
             }
             Action::DashboardMetricsDue | Action::DashboardProcessesDue => Vec::new(),
+            Action::CancelTemporaryClose | Action::SaveTemporaryCopy | Action::DiscardTemporary => {
+                self.resolve_temporary_close(action)
+            }
+            Action::NewTemporaryConsole => {
+                if !matches!(self.overlay, None | Some(Overlay::SqlEditorList(_))) {
+                    return vec![];
+                }
+                self.overlay = None;
+                self.console_manager_origin_target = None;
+                self.open_temporary_sql_draft(self.next_console_name(), "");
+                vec![]
+            }
             Action::NewConsole => self.create_and_activate_sql_editor(),
             Action::NewConsoleNamed(name) => self.create_and_activate_sql_editor_named(name),
             Action::NewUnboundConsole => self.create_and_activate_sql_editor_unbound(None),
@@ -6839,6 +6958,9 @@ impl App {
                     return Vec::new();
                 };
                 let id = tab.id;
+                if self.is_temporary_console(id) {
+                    return self.request_close_tab(id);
+                }
                 if self.guard_result_changes(id) {
                     return Vec::new();
                 }
@@ -6942,6 +7064,10 @@ impl App {
                 };
                 if !self.sql_editors.iter().any(|record| record.id == id) {
                     return Vec::new();
+                }
+                if self.is_temporary_console(id) {
+                    self.overlay = None;
+                    return self.request_close_tab(id);
                 }
                 if self.guard_result_changes(id) {
                     return Vec::new();
@@ -12187,7 +12313,11 @@ impl App {
                     return Vec::new();
                 };
                 let _ = self.editor.set_text(id, &text);
-                let mut commands = vec![self.persist_workspace_command()];
+                let mut commands = if self.is_temporary_console(id) {
+                    vec![]
+                } else {
+                    vec![self.persist_workspace_command()]
+                };
                 if let Some(key) = self.editor_diagnostics_key() {
                     self.active_console_mut().semantic_diagnostics.clear();
                     commands.push(Command::ScheduleDiagnostics(key));
@@ -12883,6 +13013,7 @@ impl App {
                             console_id,
                             target,
                             session.identity,
+                            pending.history_mode,
                             scope,
                             pending.dialect,
                         ));
@@ -14356,6 +14487,7 @@ impl App {
                             profile_id,
                             generation,
                         },
+                        pending.history_mode,
                         scope,
                         pending.dialect,
                     ));
@@ -19428,7 +19560,7 @@ impl App {
     }
 
     fn close_console(&mut self, id: Uuid) -> Vec<Command> {
-        self.close_tab(id)
+        self.request_close_tab(id)
     }
 
     fn close_tab(&mut self, id: Uuid) -> Vec<Command> {
@@ -19436,6 +19568,9 @@ impl App {
             return Vec::new();
         };
         let was_console = self.tabs[index].as_console().is_some();
+        if self.is_temporary_console(id) {
+            self.forget_temporary_session(id);
+        }
         if let WorkspaceTab::MongoConsole(console) = &self.tabs[index] {
             let command = self
                 .editor
@@ -19559,6 +19694,21 @@ impl App {
         vec![self.persist_workspace_command()]
     }
 
+    pub fn is_temporary_console(&self, id: Uuid) -> bool {
+        self.sql_editors
+            .iter()
+            .any(|record| record.id == id && record.temporary)
+    }
+
+    pub(crate) fn open_temporary_sql_draft(&mut self, name: String, sql: &str) -> Uuid {
+        self.record_active_location();
+        let id = self.create_console_document(name, None, sql, true);
+        self.active_tab = self.tabs.len().saturating_sub(1);
+        self.focus = Focus::Editor;
+        self.notify_info("TEMP", "No history · No autosave · Cannot recover after closing or a crash. Space d selects a target.");
+        id
+    }
+
     pub(crate) fn open_detached_sql_draft(&mut self, name: String, sql: &str) -> Uuid {
         let id = self.create_sql_editor_with_text(name, None, sql);
         self.active_tab = self.tabs.len().saturating_sub(1);
@@ -19653,12 +19803,27 @@ impl App {
         target: Option<ExecutionTarget>,
         sql: &str,
     ) -> Uuid {
+        self.create_console_document(name, target, sql, false)
+    }
+
+    fn create_console_document(
+        &mut self,
+        name: String,
+        target: Option<ExecutionTarget>,
+        sql: &str,
+        temporary: bool,
+    ) -> Uuid {
         let mut tab = ConsoleTab::new(name);
         tab.execution_target = target;
         let id = tab.id;
         self.editor.open_console(id, sql);
         self.editor.open_read_only(tab.output_editor_id, "");
+        if temporary {
+            self.editor.isolate_session(id);
+            self.editor.isolate_session(tab.output_editor_id);
+        }
         self.sql_editors.push(ConsoleRecord {
+            temporary,
             id,
             name: tab.name.clone(),
             execution_target: tab.execution_target.clone(),
@@ -19764,6 +19929,9 @@ impl App {
     }
 
     fn delete_console(&mut self, id: Uuid) -> Vec<Command> {
+        if self.is_temporary_console(id) {
+            return self.request_close_tab(id);
+        }
         if self.guard_result_changes(id) {
             return Vec::new();
         }
@@ -20345,14 +20513,31 @@ impl App {
     }
 
     fn remove_profile_workspace(&mut self, profile_id: Uuid) -> Vec<Uuid> {
+        // Temporary drafts have no file owned by the profile. Keep the text,
+        // but retire the target along with its connection.
+        let temporary = self
+            .sql_editors
+            .iter()
+            .filter(|r| {
+                r.temporary
+                    && r.execution_target
+                        .as_ref()
+                        .is_some_and(|target| target.profile_id == profile_id)
+            })
+            .map(|r| r.id)
+            .collect::<Vec<_>>();
+        for id in temporary {
+            self.bind_console_target(id, None);
+        }
         let mut console_ids = self
             .sql_editors
             .iter()
             .filter(|record| {
-                record
-                    .execution_target
-                    .as_ref()
-                    .is_some_and(|target| target.profile_id == profile_id)
+                !record.temporary
+                    && record
+                        .execution_target
+                        .as_ref()
+                        .is_some_and(|target| target.profile_id == profile_id)
             })
             .map(|record| record.id)
             .collect::<Vec<_>>();
@@ -20365,10 +20550,11 @@ impl App {
                 .sql_editors
                 .iter()
                 .filter(|record| {
-                    record
-                        .execution_target
-                        .as_ref()
-                        .is_some_and(|target| target.profile_id == profile_id)
+                    !record.temporary
+                        && record
+                            .execution_target
+                            .as_ref()
+                            .is_some_and(|target| target.profile_id == profile_id)
                 })
                 .map(|record| record.id)
                 .collect::<HashSet<_>>();
@@ -20391,10 +20577,11 @@ impl App {
                 .sql_editors
                 .iter()
                 .filter(|record| {
-                    record
-                        .execution_target
-                        .as_ref()
-                        .is_some_and(|target| target.profile_id == profile_id)
+                    !record.temporary
+                        && record
+                            .execution_target
+                            .as_ref()
+                            .is_some_and(|target| target.profile_id == profile_id)
                 })
                 .map(|record| record.id)
                 .collect::<HashSet<_>>();
@@ -26871,6 +27058,7 @@ mod tests {
         assert!(matches!(
             app.update(Action::WorkspaceSaveFailed {
                 revision,
+                sql_saved: false,
                 message: "test failure".into(),
                 retryable: true,
             })
@@ -26895,6 +27083,7 @@ mod tests {
         let revision = quit_revision(&mut app);
         app.update(Action::WorkspaceSaveFailed {
             revision,
+            sql_saved: false,
             message: "test failure".into(),
             retryable: true,
         });
@@ -26917,6 +27106,7 @@ mod tests {
         let revision = quit_revision(&mut app);
         app.update(Action::WorkspaceSaveFailed {
             revision,
+            sql_saved: false,
             message: "test failure".into(),
             retryable: true,
         });
@@ -30694,6 +30884,7 @@ mod tests {
 
     fn console_record(id: u128, name: &str, open: bool) -> ConsoleRecord {
         ConsoleRecord {
+            temporary: false,
             id: Uuid::from_u128(id),
             name: name.into(),
             execution_target: None,

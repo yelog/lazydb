@@ -576,6 +576,7 @@ fn opensearch_rest_history_copies_the_complete_native_request() {
     app.overlay = Some(Overlay::SqlHistory(SqlHistoryState {
         selected_execution: Some(execution_id),
         items: vec![ExecutionHistory {
+            metadata_only: false,
             execution_id,
             operation_id: uuid::Uuid::new_v4(),
             transaction_id: None,

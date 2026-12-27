@@ -228,6 +228,7 @@ fn shortcut_context_with_overlay(app: &App, include_help: bool) -> ShortcutConte
                 Overlay::ProfileGroup(_) => ShortcutContext::ProfileGroup,
                 Overlay::ExplorerAdd(_) => ShortcutContext::Explorer,
                 Overlay::SaveFavorite(_)
+                | Overlay::TemporaryClose { .. }
                 | Overlay::WorkspaceRecovery(_)
                 | Overlay::Message { .. } => ShortcutContext::Message,
                 Overlay::WorkspaceSaveFailed { .. } => ShortcutContext::WorkspaceSaveFailure,
@@ -588,6 +589,7 @@ pub enum HelpShortcutId {
     ConsoleManagerSearchMove,
     ConsoleManagerActivate,
     ConsoleManagerCreate,
+    ConsoleManagerTemporary,
     ConsoleManagerDelete,
     ConsoleManagerRename,
     ConsoleManagerSearch,
@@ -843,6 +845,7 @@ const fn footer_priority(id: HelpShortcutId) -> Option<u8> {
         | ProfileFormSave
         | ProfileScopeRefresh
         | ConsoleManagerCreate
+        | ConsoleManagerTemporary
         | HelpExecute
         | ProfileAccessClose
         | ExecutionToggle
@@ -1332,7 +1335,7 @@ static SHORTCUT_CATALOG: &[Shortcut] = &[
             PrincipalDdl
         ],
         "Space s",
-        "open console manager",
+        "open console manager · t creates TEMP",
         Leader,
         "s"
     ),
@@ -1433,7 +1436,7 @@ static SHORTCUT_CATALOG: &[Shortcut] = &[
             NotificationHistory
         ],
         "F7",
-        "open SQL execution history"
+        "open SQL execution history · Ctrl-d reviews cleanup"
     ),
     row!(
         OpenNotificationHistoryLeader,
@@ -3050,6 +3053,13 @@ static SHORTCUT_CATALOG: &[Shortcut] = &[
         [ConsoleManager],
         "a",
         "new console",
+        display
+    ),
+    row!(
+        ConsoleManagerTemporary,
+        [ConsoleManager],
+        "t",
+        "new temporary SQL console",
         display
     ),
     row!(
@@ -5306,6 +5316,7 @@ mod tests {
             ShortcutCapabilities::default(),
         );
         assert!(browse.iter().any(|row| row.sequence == "a"));
+        assert!(browse.iter().any(|row| row.sequence == "t"));
         assert!(browse.iter().any(|row| row.sequence == "d"));
         assert!(browse.iter().any(|row| row.sequence == "r"));
         let search = shortcuts(
@@ -5878,7 +5889,7 @@ mod tests {
             (ShortcutContext::ProfileManagerDelete, vec!["Enter", "Esc"]),
             (
                 ShortcutContext::ConsoleManager,
-                vec!["j/k or Up/Down", "Enter", "d", "r", "/", "a", "Esc"],
+                vec!["j/k or Up/Down", "Enter", "d", "r", "/", "a", "t", "Esc"],
             ),
             (
                 ShortcutContext::ConsoleManagerSearch,

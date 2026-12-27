@@ -38,6 +38,7 @@ impl ConsoleTab {
         let Some(last) = self.last_execution.as_ref() else {
             return Vec::new();
         };
+        let history_mode = last.draft.history_mode;
         let connection = last.draft.connection;
         let target = last.draft.target.clone();
         let source_sql = last.draft.sql.clone();
@@ -74,6 +75,7 @@ impl ConsoleTab {
         }
         self.query_status = QueryStatus::Running;
         vec![Command::RunQueryPage {
+            history_mode,
             connection,
             target,
             tab_id: self.id,

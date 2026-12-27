@@ -36,6 +36,7 @@ pub enum HistoryTransactionOutcome {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ExecutionHistory {
+    pub metadata_only: bool,
     pub execution_id: Uuid,
     pub operation_id: Uuid,
     pub transaction_id: Option<Uuid>,
@@ -70,6 +71,7 @@ impl ExecutionHistory {
         language: HistoryLanguage,
     ) -> Self {
         Self {
+            metadata_only: false,
             execution_id: Uuid::new_v4(),
             operation_id,
             transaction_id,
@@ -95,11 +97,27 @@ impl ExecutionHistory {
         }
     }
 
+    pub(crate) fn redact(&mut self) {
+        self.metadata_only = true;
+        self.sql = String::new();
+        self.source_sql = None;
+        self.database = None;
+        self.schema = None;
+        self.error_category = None;
+        self.mongo_command = None;
+    }
+
     pub fn display_sql(&self) -> &str {
+        if self.metadata_only {
+            return "";
+        }
         self.source_sql.as_deref().unwrap_or(&self.sql)
     }
 
     pub(crate) fn source_label(&self) -> &'static str {
+        if self.metadata_only {
+            return "Metadata only";
+        }
         match self.language {
             HistoryLanguage::Sql if self.source_sql.is_some() => "Original SQL",
             HistoryLanguage::Sql => "Archived SQL",
@@ -232,6 +250,7 @@ mod tests {
     #[test]
     fn confirmed_terminal_result_is_not_replaced_by_unknown_result() {
         let mut reducer = HistoryEventReducer::new(ExecutionHistory {
+            metadata_only: false,
             execution_id: Uuid::nil(),
             operation_id: Uuid::nil(),
             transaction_id: None,

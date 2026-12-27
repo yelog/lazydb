@@ -4549,6 +4549,7 @@ fn console_manager_fixture() -> App {
     let mut app = App::new(Vec::new());
     app.sql_editors = vec![
         lazydb::model::tab::ConsoleRecord {
+            temporary: false,
             id: uuid::Uuid::from_u128(1),
             name: "charlie".into(),
             execution_target: None,
@@ -4556,6 +4557,7 @@ fn console_manager_fixture() -> App {
             open: false,
         },
         lazydb::model::tab::ConsoleRecord {
+            temporary: false,
             id: uuid::Uuid::from_u128(2),
             name: "Beta".into(),
             execution_target: None,
@@ -4563,6 +4565,7 @@ fn console_manager_fixture() -> App {
             open: true,
         },
         lazydb::model::tab::ConsoleRecord {
+            temporary: false,
             id: uuid::Uuid::from_u128(3),
             name: "console".into(),
             execution_target: None,
@@ -4570,6 +4573,7 @@ fn console_manager_fixture() -> App {
             open: true,
         },
         lazydb::model::tab::ConsoleRecord {
+            temporary: false,
             id: uuid::Uuid::from_u128(4),
             name: "alpha".into(),
             execution_target: None,
@@ -4710,6 +4714,7 @@ fn console_manager_compact_popup_keeps_border_and_footer() {
     let app = console_manager_fixture();
     let output = render(&app, 80, 16);
     assert!(output.contains("CONSOLES"), "{output}");
+    assert!(output.contains("t temp"), "{output}");
     assert!(output.contains("Esc close"), "{output}");
     assert!(output.lines().any(|line| line.contains("╭")), "{output}");
     let footer_line = output

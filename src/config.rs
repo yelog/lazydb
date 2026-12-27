@@ -164,6 +164,8 @@ pub struct AppConfig {
     #[serde(default)]
     pub favorites: FavoritesConfig,
     #[serde(default)]
+    pub history: HistoryConfig,
+    #[serde(default)]
     pub connections: ConnectionsConfig,
     pub dashboard: DashboardConfig,
     #[serde(default)]
@@ -173,6 +175,28 @@ pub struct AppConfig {
     #[serde(default)]
     pub updates: UpdateConfig,
     pub keybindings: KeybindingConfig,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq)]
+#[serde(default, deny_unknown_fields)]
+pub struct HistoryConfig {
+    pub sql: SqlHistoryConfig,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq)]
+#[serde(default, deny_unknown_fields)]
+pub struct SqlHistoryConfig {
+    pub mode: SqlHistoryMode,
+    pub retention_days: Option<std::num::NonZeroU32>,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq)]
+#[serde(rename_all = "lowercase")]
+pub enum SqlHistoryMode {
+    #[default]
+    Full,
+    Metadata,
+    Off,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq)]

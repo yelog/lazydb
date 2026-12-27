@@ -1211,3 +1211,48 @@ fn ordinary_confirmation_survives_in_development_and_manual_ddl_keeps_the_commit
         [Command::ManualExecute { .. }]
     ));
 }
+
+#[test]
+fn temporary_execution_and_page_requests_keep_their_original_history_mode() {
+    use lazydb::{
+        config::SqlHistoryMode,
+        model::{pagination::PageSize, transaction::TransactionMode, workspace::QueryStatus},
+    };
+    for (temporary, expected) in [
+        (true, SqlHistoryMode::Off),
+        (false, SqlHistoryMode::Metadata),
+    ] {
+        let mut app = connected_app(ConfirmationPolicy::RiskyOnly);
+        let target = app.active_console().execution_target.clone();
+        if temporary {
+            app.update(Action::NewTemporaryConsole);
+            assert!(app.active_console().execution_target.is_none());
+            app.active_console_mut().execution_target = target.clone();
+        }
+        app.sql_history.mode = SqlHistoryMode::Metadata;
+        app.update(Action::ReplaceEditor("SELECT 100".into()));
+        assert!(
+            matches!(app.update(Action::RunActiveSql).as_slice(), [Command::RunQueryPage { history_mode, .. }] if *history_mode == expected)
+        );
+        app.sql_history.mode = SqlHistoryMode::Full;
+        app.active_console_mut().query_status = QueryStatus::Idle;
+        app.active_console_mut()
+            .last_execution
+            .as_mut()
+            .unwrap()
+            .result = lazydb::model::tab::ExecutionResult::Succeeded;
+        assert!(
+            matches!(app.update(Action::SetResultPageSize(PageSize::Ten)).as_slice(), [Command::RunQueryPage { history_mode, .. }] if *history_mode == expected)
+        );
+        app.active_console_mut().query_status = QueryStatus::Idle;
+        app.active_console_mut().transaction_mode = TransactionMode::Manual;
+        app.sql_history.mode = SqlHistoryMode::Off;
+        assert!(matches!(
+            app.update(Action::RunActiveSql).as_slice(),
+            [Command::ManualExecute {
+                history_mode: SqlHistoryMode::Off,
+                ..
+            }]
+        ));
+    }
+}

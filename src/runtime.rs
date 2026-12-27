@@ -198,9 +198,12 @@ impl WorkspaceSaveQueue {
             })
             .await
             .unwrap_or_else(|error| {
-                Err(crate::persistence::workspace::WorkspaceError::Invalid(
-                    format!("workspace save worker failed: {error}"),
-                ))
+                Err(
+                    crate::persistence::workspace::WorkspaceError::Invalid(format!(
+                        "workspace save worker failed: {error}"
+                    ))
+                    .into(),
+                )
             });
             let action = match result {
                 Ok(backups) => {
@@ -212,10 +215,11 @@ impl WorkspaceSaveQueue {
                     }
                     Action::WorkspaceSaveSucceeded { revision }
                 }
-                Err(error) => Action::WorkspaceSaveFailed {
+                Err(failure) => Action::WorkspaceSaveFailed {
                     revision,
-                    message: error.to_string(),
-                    retryable: error.is_retryable(),
+                    sql_saved: failure.sql_saved,
+                    message: failure.error.to_string(),
+                    retryable: failure.error.is_retryable(),
                 },
             };
             let _ = sender.send(action);
@@ -1073,12 +1077,38 @@ impl Runtime {
             }
             Command::RunQuery {
                 connection,
+                history_mode,
                 target,
                 tab_id,
                 generation,
                 console_id,
                 sql,
-            } => self.run_query(connection, target, tab_id, generation, console_id, sql),
+            } => self.run_query(
+                history_mode,
+                connection,
+                target,
+                tab_id,
+                generation,
+                console_id,
+                sql,
+            ),
+            Command::CleanupSqlHistory {
+                overlay_id,
+                request,
+            } => {
+                let store = self.history_store.clone();
+                let sender = self.event_sender.clone();
+                self.background_tasks.push(tokio::spawn(async move {
+                    let result = match store {
+                        Some(store) => store.cleanup(request).await.map_err(|_| {
+                            "Cleanup incomplete. Review remaining history in F7 and retry."
+                                .to_owned()
+                        }),
+                        None => Err("SQL history is unavailable. Open F7 to retry.".to_owned()),
+                    };
+                    let _ = sender.send(Action::HistoryCleanupComplete { overlay_id, result });
+                }));
+            }
             Command::LoadSqlHistory {
                 overlay_id,
                 generation,
@@ -1116,6 +1146,7 @@ impl Runtime {
             }
             Command::RunQueryPage {
                 connection,
+                history_mode,
                 target,
                 tab_id,
                 generation,
@@ -1124,7 +1155,15 @@ impl Runtime {
                 dialect,
                 page,
             } => self.run_query_page(
-                connection, target, tab_id, generation, console_id, source_sql, dialect, page,
+                history_mode,
+                connection,
+                target,
+                tab_id,
+                generation,
+                console_id,
+                source_sql,
+                dialect,
+                page,
             ),
             Command::RunDerivedQuery {
                 connection,
@@ -1185,6 +1224,7 @@ impl Runtime {
             ),
             Command::ManualExecute {
                 connection,
+                history_mode,
                 target,
                 tab_id,
                 console_id,
@@ -1193,6 +1233,7 @@ impl Runtime {
                 sql,
                 source_sql,
             } => self.manual_execute(
+                history_mode,
                 connection,
                 target,
                 tab_id,
@@ -1204,6 +1245,7 @@ impl Runtime {
             ),
             Command::ManualExecutePage {
                 connection,
+                history_mode,
                 target,
                 tab_id,
                 console_id,
@@ -1214,6 +1256,7 @@ impl Runtime {
                 count_sql,
                 page,
             } => self.manual_execute_page(
+                history_mode,
                 connection,
                 target,
                 tab_id,
@@ -6170,6 +6213,7 @@ impl Runtime {
     #[allow(clippy::too_many_arguments)]
     fn manual_execute(
         &mut self,
+        history_mode: crate::config::SqlHistoryMode,
         connection: ConnectionIdentity,
         target: ExecutionTarget,
         tab_id: Uuid,
@@ -6207,17 +6251,21 @@ impl Runtime {
             let worker = entry.forced_close_handle.clone();
             let started = std::time::Instant::now();
             let transaction_id = entry.transaction_id;
-            let recorder = self.history_recorder.clone();
-            let history = crate::model::sql_history::ExecutionHistory::running(
-                Uuid::new_v4(),
-                Some(transaction_id),
-                &history_target,
-                sql.clone(),
-                source_sql,
-                crate::model::sql_history::HistoryLanguage::Sql,
-            );
-            let execution_id = history.execution_id;
+            let recorder = self
+                .history_recorder
+                .as_ref()
+                .and_then(|r| r.for_sql(history_mode));
+            let execution_id;
             if let Some(recorder) = &recorder {
+                let history = crate::model::sql_history::ExecutionHistory::running(
+                    Uuid::new_v4(),
+                    Some(transaction_id),
+                    &history_target,
+                    sql.clone(),
+                    source_sql,
+                    crate::model::sql_history::HistoryLanguage::Sql,
+                );
+                execution_id = history.execution_id;
                 let recorder = recorder.clone();
                 let request_sender = entry.request_sender.clone();
                 let request_sql = sql;
@@ -6231,6 +6279,7 @@ impl Runtime {
                     });
                 }));
             } else {
+                execution_id = Uuid::nil();
                 let _ = entry.request_sender.send(TransactionRequest::Execute {
                     query_generation,
                     sql,
@@ -6330,6 +6379,7 @@ impl Runtime {
     #[allow(clippy::too_many_arguments)]
     fn manual_execute_page(
         &mut self,
+        history_mode: crate::config::SqlHistoryMode,
         connection: ConnectionIdentity,
         target: ExecutionTarget,
         tab_id: Uuid,
@@ -6343,6 +6393,7 @@ impl Runtime {
     ) {
         let (reply, result) = tokio::sync::oneshot::channel();
         self.ensure_manual_worker_page(
+            history_mode,
             connection,
             target,
             tab_id,
@@ -6546,6 +6597,7 @@ impl Runtime {
     #[allow(clippy::too_many_arguments)]
     fn ensure_manual_worker_page(
         &mut self,
+        history_mode: crate::config::SqlHistoryMode,
         connection: ConnectionIdentity,
         target: ExecutionTarget,
         tab_id: Uuid,
@@ -6584,14 +6636,18 @@ impl Runtime {
         if entry
             .request_sender
             .send(TransactionRequest::Page {
-                history: self.history_recorder.clone().map(|recorder| {
-                    Box::new(crate::history::ManualPageHistory {
-                        recorder,
-                        transaction_id: entry.transaction_id,
-                        operation_id: Uuid::new_v4(),
-                        target,
-                    })
-                }),
+                history: self
+                    .history_recorder
+                    .as_ref()
+                    .and_then(|r| r.for_sql(history_mode))
+                    .map(|recorder| {
+                        Box::new(crate::history::ManualPageHistory {
+                            recorder,
+                            transaction_id: entry.transaction_id,
+                            operation_id: Uuid::new_v4(),
+                            target,
+                        })
+                    }),
                 source_sql,
                 dialect,
                 count_sql,
@@ -8186,6 +8242,69 @@ mod workspace_save_tests {
     }
 
     #[tokio::test]
+    async fn temporary_copy_survives_mongo_failure_only_if_sql_was_saved() {
+        use crate::{action::Command, app::App, persistence::workspace::WorkspaceStore};
+        for sql_valid in [true, false] {
+            let temp = tempfile::tempdir().unwrap();
+            let store =
+                WorkspaceStore::new(temp.path().join("workspace.toml"), temp.path().join("sql"));
+            let mut queue = WorkspaceSaveQueue::new(store.clone(), Default::default());
+            let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+            let mut app = App::new(Vec::new());
+            app.update(Action::NewTemporaryConsole);
+            let original = app.active_console().id;
+            app.update(Action::ReplaceEditor("SELECT 'copy'".into()));
+            app.update(Action::CloseActiveTab);
+            app.update(Action::SaveTemporaryCopy);
+            let Some(Command::PersistWorkspace {
+                revision,
+                mut snapshot,
+                mut mongo,
+            }) = app.update(Action::SaveTemporaryCopy).pop()
+            else {
+                panic!("missing copy save");
+            };
+            let copy = snapshot
+                .sql
+                .iter()
+                .find(|(_, sql)| sql == "SELECT 'copy'")
+                .unwrap()
+                .clone();
+            // An unmatched command fails Mongo validation independently of SQL.
+            mongo
+                .commands
+                .push((uuid::Uuid::new_v4(), "invalid".into()));
+            if !sql_valid {
+                snapshot.sql.push(copy.clone());
+            }
+            queue.offer(revision, snapshot, mongo);
+            queue.poll(sender);
+            loop {
+                let action = receiver.recv().await.unwrap();
+                if let Action::WorkspaceSaveFailed { sql_saved, .. } = action {
+                    assert_eq!(sql_saved, sql_valid);
+                    app.update(action);
+                    break;
+                }
+                assert!(matches!(action, Action::WorkspaceRecovery(_)));
+                app.update(action);
+            }
+            assert!(app.is_temporary_console(original));
+            assert_eq!(app.editor_text(original).unwrap(), "SELECT 'copy'");
+            assert_eq!(app.workspace_snapshot().sql.contains(&copy), sql_valid);
+            assert_eq!(
+                store
+                    .load()
+                    .unwrap()
+                    .unwrap_or_default()
+                    .sql
+                    .contains(&copy),
+                sql_valid
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn failed_flush_does_not_emit_flushed_until_retry_succeeds() {
         let temp = tempfile::tempdir().unwrap();
         let store = crate::persistence::workspace::WorkspaceStore::new(
@@ -8449,6 +8568,7 @@ mod tests {
                     );
                 } else {
                     runtime.run_query_page(
+                        Default::default(),
                         owner,
                         target.clone(),
                         tab,
@@ -8997,6 +9117,7 @@ mod tests {
         // SQLx drain tasks as well as cancellation that only changes local UI state.
         for generation in 1..=8 {
             runtime.dispatch(Command::RunQuery {
+                history_mode: Default::default(),
                 connection: identity,
                 target: target.clone(),
                 tab_id,
@@ -9114,6 +9235,118 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn sql_history_privacy_applies_to_auto_pages_counts_failures_and_wal() {
+        use crate::config::SqlHistoryMode;
+        use crate::model::pagination::{PageRequest, PageSize};
+        use crate::persistence::sql_history::{HistoryPageRequest, HistoryStore};
+        let profile = import_connection_url(":memory:", None).unwrap().profile;
+        let connection = ConnectionIdentity {
+            profile_id: profile.id,
+            generation: 1,
+        };
+        let target = ExecutionTarget::from_profile(&profile);
+        let database = DatabaseConnection::connect(&profile, None).await.unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        let (sender, mut events) = mpsc::unbounded_channel();
+        let mut runtime = Runtime::new(
+            vec![profile],
+            HashSet::new(),
+            HashMap::new(),
+            None,
+            ProfileStore::new(temp.path().join("connections.toml")),
+            Arc::new(NativeSecretStore),
+            sender,
+        );
+        let store = HistoryStore::open(temp.path().join("history.sqlite3"))
+            .await
+            .unwrap();
+        let recorder = crate::history::HistoryRecorder::new(store.clone(), 1);
+        runtime.set_history_recorder(recorder.clone());
+        runtime.connection.lock().await.insert(
+            ConnectionKey::new(connection, target.clone()),
+            ActiveConnection {
+                database,
+                target: target.clone(),
+            },
+        );
+        for (mode, marker) in [
+            (SqlHistoryMode::Off, "TEMP_NEVER_ARCHIVE"),
+            (SqlHistoryMode::Metadata, "MASK_NEVER_ARCHIVE"),
+            (SqlHistoryMode::Full, "ARCHIVE_PUBLIC"),
+        ] {
+            let tab_id = Uuid::new_v4();
+            runtime.run_query_page(
+                mode,
+                connection,
+                target.clone(),
+                tab_id,
+                1,
+                tab_id,
+                format!("SELECT '{marker}' AS value"),
+                crate::sql::SqlDialect::Sqlite,
+                PageRequest::last(PageSize::Ten, 0),
+            );
+            assert!(matches!(
+                tokio::time::timeout(Duration::from_secs(5), events.recv())
+                    .await
+                    .unwrap(),
+                Some(Action::QueryPageFinished { .. })
+            ));
+            runtime.run_query(
+                mode,
+                connection,
+                target.clone(),
+                tab_id,
+                2,
+                tab_id,
+                format!("SELECT * FROM {marker}"),
+            );
+            assert!(matches!(
+                tokio::time::timeout(Duration::from_secs(5), events.recv())
+                    .await
+                    .unwrap(),
+                Some(Action::QueryFailed { .. })
+            ));
+        }
+        recorder.flush().await.unwrap();
+        let rows = store
+            .page(HistoryPageRequest {
+                limit: 20,
+                search: None,
+                cursor: None,
+                status: None,
+                transaction_outcome: None,
+                database: None,
+            })
+            .await
+            .unwrap()
+            .items;
+        assert_eq!(rows.len(), 6);
+        assert_eq!(
+            rows.iter()
+                .filter(|row| row.metadata_only
+                    && row.sql.is_empty()
+                    && row.database.is_none()
+                    && row.error_category.is_none()
+                    && row.source_sql.is_none())
+                .count(),
+            3
+        );
+        assert_eq!(
+            rows.iter()
+                .filter(|row| row.display_sql().contains("ARCHIVE_PUBLIC"))
+                .count(),
+            3
+        );
+        for file in std::fs::read_dir(temp.path()).unwrap() {
+            let bytes = std::fs::read(file.unwrap().path()).unwrap();
+            let marker = b"NEVER_ARCHIVE";
+            assert!(!bytes.windows(marker.len()).any(|window| window == marker));
+        }
+        runtime.shutdown().await;
+    }
+
+    #[tokio::test]
     async fn cancel_before_driver_resolution_skips_write_and_allows_next_page() {
         use crate::model::pagination::{PageRequest, PageSize, TotalRows};
         use crate::model::sql_history::{HistoryExecutionStatus, HistoryResultCertainty};
@@ -9157,6 +9390,7 @@ mod tests {
         let tab_id = Uuid::new_v4();
         let generation = 1;
         runtime.dispatch(Command::RunQuery {
+            history_mode: Default::default(),
             connection,
             target: target.clone(),
             tab_id,
@@ -9183,6 +9417,7 @@ mod tests {
         runtime.dispatch(Command::CancelQuery { tab_id, generation });
         let source = "SELECT id\nFROM items;";
         runtime.dispatch(Command::RunQueryPage {
+            history_mode: Default::default(),
             connection,
             target,
             tab_id,
@@ -9262,6 +9497,7 @@ mod tests {
         );
         let key = (Uuid::new_v4(), 1);
         runtime.run_query(
+            Default::default(),
             identity,
             target,
             key.0,
@@ -9396,6 +9632,7 @@ mod tests {
         ] {
             match (derived, page) {
                 (false, None) => runtime.run_query(
+                    Default::default(),
                     identity,
                     target.clone(),
                     tab_id,
@@ -9404,6 +9641,7 @@ mod tests {
                     sql.into(),
                 ),
                 (false, Some(page)) => runtime.run_query_page(
+                    Default::default(),
                     identity,
                     target.clone(),
                     tab_id,
@@ -9715,6 +9953,7 @@ mod tests {
 
         for (generation, release_generation) in [(31, false), (32, true)] {
             runtime.dispatch(Command::RunQuery {
+                history_mode: Default::default(),
                 connection: identity,
                 target: target.clone(),
                 tab_id: query_tab,
@@ -10022,6 +10261,7 @@ mod tests {
             })
         ));
         runtime.manual_execute_page(
+            Default::default(),
             connection,
             target,
             tab_id,
@@ -10219,6 +10459,7 @@ mod tests {
             },
         );
         runtime.manual_execute_page(
+            Default::default(),
             connection,
             target,
             tab_id,

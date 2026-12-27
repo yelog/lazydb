@@ -1561,6 +1561,7 @@ fn render_with_state_at(
         Some(
             Overlay::NotificationHistory(_)
                 | Overlay::NotificationDetail(_)
+                | Overlay::TemporaryClose { .. }
                 | Overlay::WorkspaceRecovery(_)
                 | Overlay::SaveFavorite(_)
                 | Overlay::WorkspaceSaveFailed { .. }
@@ -1917,6 +1918,7 @@ fn overlay_key(overlay: &Overlay) -> animation::OverlayKey {
         Overlay::ExplorerAdd(_) => animation::OverlayKey::ExplorerAdd,
         Overlay::Message { .. } => animation::OverlayKey::Message,
         Overlay::SaveFavorite(_)
+        | Overlay::TemporaryClose { .. }
         | Overlay::WorkspaceRecovery(_)
         | Overlay::WorkspaceSaveFailed { .. } => animation::OverlayKey::WorkspaceSaveFailed,
         Overlay::SubstituteConfirm { .. } => animation::OverlayKey::SubstituteConfirm,
@@ -2668,7 +2670,12 @@ fn render_tabs(
                             )
                     },
                 );
-                format!("{} @{connection_name}", tab.title())
+                let prefix = if app.is_temporary_console(console.id) {
+                    "TEMP · "
+                } else {
+                    ""
+                };
+                format!("{prefix}{} @{connection_name}", tab.title())
             } else {
                 let connection_name = match tab {
                     WorkspaceTab::Relation(relation) => app
@@ -3856,12 +3863,19 @@ fn render_editor(
         None => "TX N/A",
     };
     let native_rest = app.active_console_is_search_rest();
-    let full_left_title = if native_rest {
+    let temporary = app
+        .active_console_opt()
+        .is_some_and(|tab| app.is_temporary_console(tab.id));
+    let full_left_title = if temporary {
+        format!(" TEMP · No history · No autosave  {mode} ")
+    } else if native_rest {
         format!(" REST CONSOLE  {mode} ")
     } else {
         format!(" SQL EDITOR  {mode} ")
     };
-    let compact_left_title = if native_rest {
+    let compact_left_title = if temporary {
+        " TEMP "
+    } else if native_rest {
         " REST CONSOLE "
     } else {
         " SQL EDITOR "
@@ -3906,7 +3920,9 @@ fn render_editor(
     let remaining = available_width.saturating_sub(required_context_width);
     let left_title = if full_left_title.cell_width() <= remaining {
         full_left_title
-    } else if compact_left_title.cell_width() <= remaining {
+    } else if temporary && remaining >= 32 {
+        " TEMP · No history · No autosave ".to_owned()
+    } else if temporary || compact_left_title.cell_width() <= remaining {
         compact_left_title.to_owned()
     } else {
         String::new()
@@ -5349,6 +5365,72 @@ fn render_overlay(
         } => render_profile_access(frame, area, app, *profile_id, *selected, options, theme),
         Overlay::Message { title, body } => render_message(frame, area, title, body, theme),
         Overlay::SaveFavorite(view) => favorites::render(frame, area, view, theme, state),
+        Overlay::TemporaryClose {
+            documents,
+            preview,
+            saving,
+            ..
+        } => {
+            let popup = centered(area, 74, 11);
+            frame.render_widget(Clear, popup);
+            let title = format!(" TEMP · {} nonempty draft(s) ", documents.len());
+            let block = panel_block(&title, true, theme);
+            let inner = block.inner(popup);
+            frame.render_widget(block, popup);
+            if saving.is_some() {
+                frame.render_widget(
+                    Paragraph::new("Saving unbound copies to the ordinary workspace…"),
+                    inner,
+                );
+                return;
+            }
+            let (body, hints) = if *preview {
+                let mut body =
+                    String::from("Save SQL text as ordinary, unbound drafts with autosave.\n");
+                for (id, _) in documents.iter().take(3) {
+                    let text = app.editor_text(*id).unwrap_or_default();
+                    let line = text
+                        .lines()
+                        .find(|line| !line.trim().is_empty())
+                        .unwrap_or_default();
+                    body.push_str(&format!(
+                        "\n{} bytes · {}",
+                        text.len(),
+                        truncate_to_cells(
+                            &sanitize_terminal_text(line),
+                            usize::from(inner.width.saturating_sub(18))
+                        )
+                    ));
+                }
+                if documents.len() > 3 {
+                    body.push_str(&format!("\n… and {} more", documents.len() - 3));
+                }
+                (
+                    body,
+                    vec![
+                        ("Esc", "cancel", KeyCode::Esc),
+                        ("Enter", "save ordinary copies", KeyCode::Enter),
+                    ],
+                )
+            } else {
+                ("Temporary SQL cannot be recovered after closing or a crash.\n\nSave a copy to keep the SQL in your ordinary workspace.".to_owned(),
+                    vec![("Esc", "cancel", KeyCode::Esc), ("d", "discard", KeyCode::Char('d')), ("s", "save copy…", KeyCode::Char('s'))])
+            };
+            let chunks = Layout::vertical([Constraint::Min(1), Constraint::Length(1)]).split(inner);
+            frame.render_widget(
+                Paragraph::new(body)
+                    .style(theme.base())
+                    .wrap(Wrap { trim: false }),
+                chunks[0],
+            );
+            let hints = hints
+                .into_iter()
+                .map(|(key, label, code)| {
+                    ShortcutHint::with_keys(key, label, [KeyEvent::new(code, KeyModifiers::NONE)])
+                })
+                .collect::<Vec<_>>();
+            dialog::render_interactive_hints(frame, chunks[1], &hints, theme, state);
+        }
         Overlay::WorkspaceRecovery(view) => {
             workspace_recovery::render(frame, area, app, view, theme)
         }
@@ -7410,7 +7492,7 @@ fn render_console_manager(
         }
         _ => mode_height,
     };
-    let popup = centered(area, 80, desired_height.clamp(8, 24));
+    let popup = centered(area, 94, desired_height.clamp(8, 24));
     frame.render_widget(Clear, popup);
 
     let title = match &list.mode {
@@ -7517,7 +7599,11 @@ fn render_console_manager(
                 let name_width = available.saturating_sub(right_width + 6);
                 lines.extend(rows.iter().map(|(record, connection, location, icon)| {
                     let selected = list.selected_id == Some(record.id);
-                    let name = truncate_to_cells(&record.name, name_width);
+                    let name = if record.temporary {
+                        truncate_to_cells(&format!("TEMP · {}", record.name), name_width)
+                    } else {
+                        truncate_to_cells(&record.name, name_width)
+                    };
                     let status = match (icons.mode(), record.open) {
                         (icons::IconMode::Ascii, true) => "*",
                         (icons::IconMode::Ascii, false) => "o",
@@ -7663,12 +7749,16 @@ fn render_console_manager(
     }
     match &list.mode {
         SqlEditorListMode::Browse => {
-            let hints = vec![
-                ShortcutHint::with_keys(
+            let mut hints = Vec::new();
+            let compact = footer_area.width < 88;
+            if !compact {
+                hints.push(ShortcutHint::with_keys(
                     "j/k",
                     "move",
                     [KeyEvent::new(KeyCode::Down, KeyModifiers::NONE)],
-                ),
+                ));
+            }
+            hints.extend([
                 ShortcutHint::with_keys(
                     "Enter",
                     "open",
@@ -7678,6 +7768,11 @@ fn render_console_manager(
                     "a",
                     "new",
                     [KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE)],
+                ),
+                ShortcutHint::with_keys(
+                    "t",
+                    if compact { "temp" } else { "temporary" },
+                    [KeyEvent::new(KeyCode::Char('t'), KeyModifiers::NONE)],
                 ),
                 ShortcutHint::with_keys(
                     "d",
@@ -7699,7 +7794,7 @@ fn render_console_manager(
                     "close",
                     [KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)],
                 ),
-            ];
+            ]);
             shortcut_hints::render_interactive(
                 frame,
                 footer_area,

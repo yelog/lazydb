@@ -363,6 +363,7 @@ fn global_console_manager_search_uses_profile_target_and_pure_name_order() {
     app.tabs.push(WorkspaceTab::Sql(open_tab));
     app.sql_editors = vec![
         lazydb::model::tab::ConsoleRecord {
+            temporary: false,
             id: open_id,
             name: "zeta".into(),
             execution_target: Some(lazydb::model::execution_target::ExecutionTarget {
@@ -374,6 +375,7 @@ fn global_console_manager_search_uses_profile_target_and_pure_name_order() {
             open: true,
         },
         lazydb::model::tab::ConsoleRecord {
+            temporary: false,
             id: Uuid::from_u128(1),
             name: "alpha".into(),
             execution_target: None,

@@ -168,6 +168,8 @@ impl App {
                             focus: usize::from(invalid),
                             format: preview_format,
                         });
+                    } else if self.is_temporary_console(console_id) {
+                        self.notify_info("TEMP", "No autosave. Close the tab and choose Save copy to keep the SQL.");
                     } else if self.tabs.iter().any(|tab| tab.id() == console_id) {
                         self.notify_info("Editor", format!("Save requested (revision {revision})"));
                     }

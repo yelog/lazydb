@@ -16,7 +16,13 @@ CREATE TABLE IF NOT EXISTS history_executions (
     database_name TEXT,
     schema_name TEXT,
     language TEXT NOT NULL DEFAULT 'sql',
+    record_kind TEXT NOT NULL DEFAULT 'full',
     mongo_command TEXT
+);
+
+CREATE TABLE IF NOT EXISTS sql_retention (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    days INTEGER NOT NULL CHECK (days > 0)
 );
 
 CREATE INDEX IF NOT EXISTS history_executions_requested_at

@@ -245,6 +245,18 @@ Relation Data while edits or transaction restrictions are pending.
 | `Ctrl-PageUp` / `Ctrl-PageDown` | Previous/next workspace tab |
 | `Q` | Quit from Editor Normal mode |
 
+To start an unbound temporary SQL console, use `F2` → `>New Temporary SQL Console`
+or `F6` then `t`. Press `Space d` to select a target. TEMP tabs have no
+autosave or history. Closing a nonempty TEMP tab or quitting opens one
+review for the affected drafts. Press `Esc` or `Enter` to cancel, `d` to
+discard, or `s` to preview ordinary unbound copies and `Enter` to save them.
+Copies include only the SQL text.
+
+In `F7`, `Ctrl-d` previews [SQL history cleanup](configuration.md#sql-history-and-temporary-drafts)
+across all connections. Press `Esc` or `Enter` to cancel or `d` to confirm.
+`F2` → `>Review SQL History Cleanup` opens the same review. Metadata-only
+entries show execution information and have no text to copy, reopen or save.
+
 In `F7` execution history, `/` starts a literal search, including `%`, `_`
 and backslashes. Press `Enter` to return to the filtered list. The list,
 search, and `y` use the same text. **Original SQL** uses the saved source.

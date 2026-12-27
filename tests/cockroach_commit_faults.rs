@@ -570,6 +570,7 @@ impl RuntimeSession {
 
     async fn execute(&mut self, sql: String) -> Result<QueryOutcome, String> {
         self.runtime.dispatch(Command::ManualExecute {
+            history_mode: Default::default(),
             connection: self.connection,
             target: self.target.clone(),
             tab_id: self.tab_id,
@@ -647,6 +648,7 @@ async fn runtime_manual_page_cancellation_rolls_back_writes_during_count_and_sel
             .await
             .unwrap();
         session.runtime.dispatch(Command::ManualExecutePage {
+            history_mode: Default::default(),
             connection: session.connection,
             target: session.target.clone(),
             tab_id: session.tab_id,

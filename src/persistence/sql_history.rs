@@ -12,10 +12,15 @@ use crate::model::sql_history::{
     HistoryTransactionOutcome, error_category_name,
 };
 
+mod retention;
+pub use retention::{CleanupPreview, CleanupRequest, CleanupResult};
+
 const SCHEMA: &str = include_str!("sql_history/schema_v1.sql");
 
 #[derive(Debug, Error)]
 pub enum HistoryStoreError {
+    #[error("history changed during cleanup. Review the remaining rows and retry")]
+    StaleCleanup,
     #[error("history database error: {0}")]
     Database(#[from] sqlx::Error),
     #[error("invalid history identifier: {0}")]
@@ -83,13 +88,16 @@ impl HistoryStore {
         Ok(Self { pool })
     }
 
-    pub async fn insert(&self, history: ExecutionHistory) -> Result<(), HistoryStoreError> {
+    pub async fn insert(&self, mut history: ExecutionHistory) -> Result<(), HistoryStoreError> {
+        if history.metadata_only {
+            history.redact();
+        }
         sqlx::query(
             "INSERT INTO history_executions
              (execution_id, operation_id, transaction_id, requested_at, sql, source_sql, status,
               certainty, transaction_outcome, affected_rows, returned_rows, elapsed_millis,
-               profile_id, database_name, schema_name, language, mongo_command, error_category)
-              VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?)",
+               profile_id, database_name, schema_name, language, mongo_command, error_category, record_kind)
+              VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?)",
         )
         .bind(history.execution_id.to_string())
         .bind(history.operation_id.to_string())
@@ -113,6 +121,7 @@ impl HistoryStore {
                 .filter(|_| history.language == HistoryLanguage::Sql)
                 .map(error_category_name),
         )
+        .bind(if history.metadata_only { "metadata" } else { "full" })
         .execute(&self.pool)
         .await?;
         Ok(())
@@ -167,7 +176,7 @@ impl HistoryStore {
         sqlx::query(
             "UPDATE history_executions
              SET status = ?, certainty = ?, affected_rows = ?, returned_rows = ?, elapsed_millis = ?,
-                 error_category = CASE WHEN language = 'sql' THEN ? END
+                 error_category = CASE WHEN language = 'sql' AND record_kind = 'full' THEN ? END
              WHERE execution_id = ?
                AND (? OR certainty <> 'confirmed' OR status IN ('queued', 'running'))",
         )
@@ -220,7 +229,7 @@ impl HistoryStore {
         let row = sqlx::query(
             "SELECT execution_id, operation_id, transaction_id, sql, source_sql, status, certainty,
                     transaction_outcome, affected_rows, returned_rows, requested_at, elapsed_millis,
-                    profile_id, database_name, schema_name, language, mongo_command, error_category
+                    profile_id, database_name, schema_name, language, mongo_command, error_category, record_kind
              FROM history_executions WHERE execution_id = ?",
         )
         .bind(execution_id.to_string())
@@ -238,7 +247,7 @@ impl HistoryStore {
         let mut query = QueryBuilder::<Sqlite>::new(
             "SELECT execution_id, operation_id, transaction_id, sql, source_sql, status, certainty,
              transaction_outcome, affected_rows, returned_rows, requested_at, elapsed_millis,
-             profile_id, database_name, schema_name, language, mongo_command, error_category FROM history_executions WHERE 1 = 1",
+             profile_id, database_name, schema_name, language, mongo_command, error_category, record_kind FROM history_executions WHERE 1 = 1",
         );
         if let Some(search) = request.search {
             let literal = search
@@ -246,7 +255,7 @@ impl HistoryStore {
                 .replace('%', "\\%")
                 .replace('_', "\\_");
             query
-                .push(" AND COALESCE(source_sql, sql) LIKE ")
+                .push(" AND record_kind = 'full' AND COALESCE(source_sql, sql) LIKE ")
                 .push_bind(format!("%{literal}%"))
                 .push(r" ESCAPE '\'");
         }
@@ -345,6 +354,10 @@ async fn initialize_schema(pool: &SqlitePool) -> Result<(), HistoryStoreError> {
             "ALTER TABLE history_executions ADD COLUMN mongo_command TEXT",
         ),
         (
+            "record_kind",
+            "ALTER TABLE history_executions ADD COLUMN record_kind TEXT NOT NULL DEFAULT 'full'",
+        ),
+        (
             "source_sql",
             "ALTER TABLE history_executions ADD COLUMN source_sql TEXT",
         ),
@@ -362,7 +375,8 @@ async fn initialize_schema(pool: &SqlitePool) -> Result<(), HistoryStoreError> {
 }
 
 fn row_to_history(row: sqlx::sqlite::SqliteRow) -> Result<ExecutionHistory, HistoryStoreError> {
-    Ok(ExecutionHistory {
+    let mut history = ExecutionHistory {
+        metadata_only: row.try_get::<&str, _>("record_kind")? != "full",
         execution_id: parse_id(row.try_get("execution_id")?)?,
         operation_id: parse_id(row.try_get("operation_id")?)?,
         transaction_id: row
@@ -395,7 +409,11 @@ fn row_to_history(row: sqlx::sqlite::SqliteRow) -> Result<ExecutionHistory, Hist
         schema: row.try_get("schema_name")?,
         language: parse_language(row.try_get("language")?)?,
         mongo_command: row.try_get("mongo_command")?,
-    })
+    };
+    if history.metadata_only {
+        history.redact();
+    }
+    Ok(history)
 }
 
 fn language_name(language: crate::model::sql_history::HistoryLanguage) -> &'static str {

@@ -9,6 +9,7 @@ use uuid::Uuid;
 
 fn history(id: Uuid, sql: &str) -> ExecutionHistory {
     ExecutionHistory {
+        metadata_only: false,
         execution_id: id,
         operation_id: Uuid::new_v4(),
         transaction_id: None,
@@ -245,6 +246,10 @@ async fn opening_an_older_history_schema_adds_new_summary_columns() {
         .execute(&pool)
         .await
         .unwrap();
+    sqlx::query("ALTER TABLE history_executions DROP COLUMN record_kind")
+        .execute(&pool)
+        .await
+        .unwrap();
     sqlx::query("ALTER TABLE history_executions DROP COLUMN elapsed_millis")
         .execute(&pool)
         .await
@@ -278,6 +283,7 @@ async fn opening_an_older_history_schema_adds_new_summary_columns() {
     assert_eq!(old.source_sql, None);
     assert_eq!(old.error_category, None);
     assert_eq!(old.display_sql(), old_sql);
+    assert!(!old.metadata_only);
     let id = Uuid::new_v4();
     let mut new = history(id, old_sql);
     new.source_sql = Some("SELECT 1;".into());
@@ -322,4 +328,154 @@ async fn page_filters_by_status_transaction_outcome_and_database() {
         .await
         .unwrap();
     assert_eq!(page.items, vec![success]);
+}
+
+#[tokio::test]
+async fn metadata_only_redacts_before_storage_and_excludes_text_search() {
+    let temp = TempDir::new().unwrap();
+    let store = HistoryStore::open(temp.path().join("history.sqlite3"))
+        .await
+        .unwrap();
+    let marker = "PRIVACY_METADATA_MARKER_18247";
+    let mut row = history(Uuid::new_v4(), marker);
+    let id = row.execution_id;
+    row.metadata_only = true;
+    row.source_sql = Some(marker.into());
+    row.database = Some(marker.into());
+    row.schema = Some(marker.into());
+    row.error_category = Some(lazydb::db::ErrorCategory::Constraint);
+    store.insert(row).await.unwrap();
+    let result = store.detail(id).await.unwrap().unwrap();
+    assert!(result.metadata_only && result.sql.is_empty() && result.display_sql().is_empty());
+    assert_eq!(result.database, None);
+    assert_eq!(result.schema, None);
+    assert_eq!(result.source_sql, None);
+    assert_eq!(result.error_category, None);
+    let page = store
+        .page(HistoryPageRequest {
+            limit: 10,
+            cursor: None,
+            search: Some(marker.into()),
+            status: None,
+            transaction_outcome: None,
+            database: None,
+        })
+        .await
+        .unwrap();
+    assert!(page.items.is_empty());
+    for file in std::fs::read_dir(temp.path()).unwrap() {
+        let bytes = std::fs::read(file.unwrap().path()).unwrap();
+        assert!(
+            !bytes
+                .windows(marker.len())
+                .any(|window| window == marker.as_bytes())
+        );
+    }
+}
+
+#[tokio::test]
+async fn retention_protects_entire_transactions_and_rechecks_before_delete() {
+    use lazydb::persistence::sql_history::{CleanupRequest, CleanupResult};
+    use std::num::NonZeroU32;
+    let temp = TempDir::new().unwrap();
+    let store = HistoryStore::open(temp.path().join("history.sqlite3"))
+        .await
+        .unwrap();
+    let mut old = history(Uuid::new_v4(), "old");
+    old.status = HistoryExecutionStatus::Succeeded;
+    old.transaction_id = Some(Uuid::new_v4());
+    old.transaction_outcome = HistoryTransactionOutcome::Committed;
+    store.insert(old.clone()).await.unwrap();
+    let mut recent = old.clone();
+    recent.execution_id = Uuid::new_v4();
+    recent.requested_at = 86_400_000;
+    store.insert(recent.clone()).await.unwrap();
+    let days = NonZeroU32::new(1);
+    let mut uncertain = old.clone();
+    uncertain.execution_id = Uuid::new_v4();
+    uncertain.transaction_id = None;
+    uncertain.certainty = HistoryResultCertainty::Unknown;
+    store.insert(uncertain.clone()).await.unwrap();
+    let mut pending = old.clone();
+    pending.execution_id = Uuid::new_v4();
+    pending.transaction_id = Some(Uuid::new_v4());
+    pending.transaction_outcome = HistoryTransactionOutcome::Pending;
+    store.insert(pending.clone()).await.unwrap();
+    store
+        .insert(history(Uuid::new_v4(), "running"))
+        .await
+        .unwrap();
+    for lang in [
+        lazydb::model::sql_history::HistoryLanguage::Rest,
+        lazydb::model::sql_history::HistoryLanguage::Mongo,
+    ] {
+        let mut other = old.clone();
+        other.execution_id = Uuid::new_v4();
+        other.transaction_id = None;
+        other.language = lang;
+        store.insert(other).await.unwrap();
+    }
+    assert_eq!(
+        store
+            .preview_cleanup(172_800_000, days)
+            .await
+            .unwrap()
+            .count,
+        0
+    );
+    let plan = store.preview_cleanup(172_800_001, days).await.unwrap();
+    assert_eq!(
+        (plan.count, plan.oldest, plan.newest),
+        (2, Some(0), Some(86_400_000))
+    );
+    let mut late = old.clone();
+    late.execution_id = Uuid::new_v4();
+    late.status = HistoryExecutionStatus::Running;
+    store.insert(late.clone()).await.unwrap();
+    assert!(store.cleanup(CleanupRequest::Confirm(plan)).await.is_err());
+    assert!(store.detail(old.execution_id).await.unwrap().is_some());
+    store
+        .finish(
+            late.execution_id,
+            HistoryExecutionStatus::Succeeded,
+            HistoryResultCertainty::Confirmed,
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    let CleanupResult::Review(plan) = store
+        .cleanup(CleanupRequest::Startup(NonZeroU32::new(7)))
+        .await
+        .unwrap()
+    else {
+        panic!("new policy needs confirmation")
+    };
+    assert_eq!(plan.count, 3);
+    assert_eq!(
+        store.cleanup(CleanupRequest::Confirm(plan)).await.unwrap(),
+        CleanupResult::Removed(3)
+    );
+    assert!(store.detail(old.execution_id).await.unwrap().is_none());
+    assert!(store.detail(recent.execution_id).await.unwrap().is_none());
+    assert!(
+        store
+            .detail(uncertain.execution_id)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    assert!(store.detail(pending.execution_id).await.unwrap().is_some());
+    assert_eq!(
+        store
+            .cleanup(CleanupRequest::Startup(NonZeroU32::new(7)))
+            .await
+            .unwrap(),
+        CleanupResult::Removed(0)
+    );
+    assert!(matches!(
+        store.cleanup(CleanupRequest::Startup(days)).await.unwrap(),
+        CleanupResult::Review(_)
+    ));
 }

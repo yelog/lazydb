@@ -217,6 +217,7 @@ pub async fn run_tui(cli: Cli) -> Result<RunOutcome> {
         app.notify_warning("Workspace recovery", warning);
     }
     app.set_dashboard_refresh_interval_millis(settings.dashboard_refresh_interval_millis());
+    app.sql_history = settings.history.sql;
     app.set_help_panel_view(settings.ui.help_panel);
     app.set_record_view_mode(settings.ui.record_view);
     app.set_key_bindings(settings.keybindings.key_bindings()?);
@@ -249,6 +250,13 @@ pub async fn run_tui(cli: Cli) -> Result<RunOutcome> {
             "SQL history",
             format!("History unavailable. Queries will not be recorded. Open F7 to retry. {error}"),
         );
+    } else {
+        runtime.dispatch(Command::CleanupSqlHistory {
+            overlay_id: None,
+            request: crate::persistence::sql_history::CleanupRequest::Startup(
+                settings.history.sql.retention_days,
+            ),
+        });
     }
     runtime.install_workspace_store(
         workspace_store,
@@ -331,6 +339,7 @@ pub async fn run_tui(cli: Cli) -> Result<RunOutcome> {
                     ).await
                 }
                 Some(action) = event_receiver.recv() => {
+                    let saving_temporary = matches!(app.overlay, Some(crate::model::workspace::Overlay::TemporaryClose { saving: Some(_), .. }));
                     let deadline = tokio::time::Instant::now() + BACKGROUND_BATCH_BUDGET;
                     apply_ready_actions(action, &mut event_receiver, deadline, |action| {
                         if let Action::Osc52Clipboard { payload } = action {
@@ -348,7 +357,7 @@ pub async fn run_tui(cli: Cli) -> Result<RunOutcome> {
                         // subsequent action in this batch changes it back.
                         tui.keymap.expire_pending(&app, Instant::now());
                         app.should_quit
-                    }) || tui.sequence_changed(&app, Instant::now())
+                    }) || saving_temporary || tui.sequence_changed(&app, Instant::now())
                 }
                 changed = theme_receiver.changed(), if theme_task.is_some() => {
                     if changed.is_ok() {

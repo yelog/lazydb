@@ -112,7 +112,7 @@ impl App {
                 .iter()
                 .any(|(id, _)| affected(*id));
         if !(sql || mongo) {
-            return false;
+            return self.guard_temporary_drafts(intent);
         }
         self.overlay = Some(Overlay::WorkspaceRecovery(Box::new(RecoveryView {
             leave: Some(intent),
@@ -133,9 +133,13 @@ impl App {
     fn leave_memory_workspace(&mut self, intent: DeferredIntent) -> Vec<Command> {
         // Recheck transaction guards even when a backup was in progress.
         self.overlay = None;
-        if self.review_before_leaving(intent) {
+        if self.review_before_leaving(intent) || self.guard_temporary_drafts(intent) {
             return Vec::new();
         }
+        self.finish_reviewed_leave(intent)
+    }
+
+    pub(super) fn finish_reviewed_leave(&mut self, intent: DeferredIntent) -> Vec<Command> {
         match intent {
             DeferredIntent::CloseTab(id) => self.close_tab(id),
             DeferredIntent::CloseOtherTabs(keep) => self.close_other_tabs(keep),
@@ -446,6 +450,12 @@ impl App {
         }
         if replace {
             keep.extend(
+                self.sql_editors
+                    .iter()
+                    .filter(|record| record.temporary)
+                    .map(|r| r.id),
+            );
+            keep.extend(
                 sql.consoles
                     .iter()
                     .chain(sql.profiles.iter().flat_map(|p| &p.consoles))
@@ -674,6 +684,39 @@ mod tests {
     }
 
     #[test]
+    fn temporary_sql_survives_recovery_but_is_excluded_from_exports_and_inactive_profiles() {
+        let profiles = ["a", "b"].map(|name| {
+            crate::profile::import_connection_url(":memory:", Some(name))
+                .unwrap()
+                .profile
+        });
+        let mut app = App::new(profiles.to_vec());
+        app.activate_profile_workspace(profiles[0].id);
+        app.open_detached_sql_draft("ordinary".into(), "SELECT 1");
+        let private =
+            app.open_temporary_sql_draft("private".into(), "SELECT 'PRIVATE_RECOVERY_TOKEN'");
+        app.bind_console_target(private, ExecutionTarget::from_profile(&profiles[0]));
+        app.activate_profile_workspace(profiles[1].id);
+        let reviewed = app.workspace_snapshot();
+        assert!(!format!("{reviewed:?}").contains("PRIVATE_RECOVERY_TOKEN"));
+        assert!(!format!("{reviewed:?}").contains(&private.to_string()));
+        app.restore_recovered_sql(reviewed, true, HashSet::new());
+        assert_eq!(
+            app.editor_text(private).unwrap(),
+            "SELECT 'PRIVATE_RECOVERY_TOKEN'"
+        );
+        app.workspace_status.sql_issue = Some("broken".into());
+        app.update(Action::Quit);
+        app.update(Action::WorkspaceRecovery(RecoveryAction::Export));
+        let export = app.update(Action::WorkspaceRecovery(RecoveryAction::Enter));
+        let [Command::RecoverWorkspace { snapshot, .. }] = export.as_slice() else {
+            panic!("expected export")
+        };
+        assert!(!format!("{snapshot:?}").contains("PRIVATE_RECOVERY_TOKEN"));
+        assert!(snapshot.sql.iter().any(|(_, sql)| sql == "SELECT 1"));
+    }
+
+    #[test]
     fn workspace_confirmation_preserves_text_edited_after_the_request() {
         use crate::persistence::workspace::recovery::Finish;
         let mut app = App::new(Vec::new());
@@ -823,6 +866,7 @@ mod tests {
         assert!(!app.should_quit && app.restart_path.is_some());
         app.update(Action::WorkspaceSaveFailed {
             revision,
+            sql_saved: false,
             message: "save failed".into(),
             retryable: true,
         });

@@ -236,6 +236,43 @@ impl Keymap {
                 _ => None,
             };
         }
+        // Keep the cleanup acknowledgement's owner visible even when a
+        // global shortcut would normally suspend history behind another panel.
+        if let Some(Overlay::SqlHistory(view)) = &app.overlay
+            && (view.cleanup_pending || view.cleanup.is_some())
+        {
+            self.pending = None;
+            if view.cleanup_pending {
+                return None;
+            }
+            return match (event.kind, event.code, event.modifiers) {
+                (KeyEventKind::Press, KeyCode::Esc | KeyCode::Enter, KeyModifiers::NONE) => {
+                    Some(Action::CancelHistoryCleanup)
+                }
+                (KeyEventKind::Press, KeyCode::Char('d'), KeyModifiers::NONE) => {
+                    Some(Action::ConfirmHistoryCleanup)
+                }
+                _ => None,
+            };
+        }
+        if let Some(Overlay::TemporaryClose {
+            preview, saving, ..
+        }) = &app.overlay
+        {
+            self.pending = None;
+            if saving.is_some() || !event.modifiers.is_empty() || event.kind != KeyEventKind::Press
+            {
+                return None;
+            }
+            return match event.code {
+                KeyCode::Esc => Some(Action::CancelTemporaryClose),
+                KeyCode::Enter if *preview => Some(Action::SaveTemporaryCopy),
+                KeyCode::Enter => Some(Action::CancelTemporaryClose),
+                KeyCode::Char('d') if !*preview => Some(Action::DiscardTemporary),
+                KeyCode::Char('s') if !*preview => Some(Action::SaveTemporaryCopy),
+                _ => None,
+            };
+        }
         if let Some(Overlay::SaveFavorite(view)) = &app.overlay {
             use crate::model::favorites::FavoriteAction as Favorite;
             self.pending = None;
@@ -634,6 +671,13 @@ impl Keymap {
         if let Some(Overlay::SqlHistory(view)) = &app.overlay {
             use crate::model::sql_history_view::SqlHistoryMode;
             self.pending = None;
+            if view.mode == SqlHistoryMode::Browse
+                && event.kind == KeyEventKind::Press
+                && event.code == KeyCode::Char('d')
+                && event.modifiers == KeyModifiers::CONTROL
+            {
+                return Some(Action::PreviewHistoryCleanup);
+            }
             if view.error.is_some() && view.mode == SqlHistoryMode::Browse {
                 return match event.code {
                     KeyCode::Esc => Some(Action::DismissOverlay),
@@ -1469,6 +1513,9 @@ impl Keymap {
                     KeyCode::Up | KeyCode::Char('k') => Some(Action::SqlEditorListMove(-1)),
                     KeyCode::Down | KeyCode::Char('j') => Some(Action::SqlEditorListMove(1)),
                     KeyCode::Char('a') => Some(Action::SqlEditorListCreate),
+                    KeyCode::Char('t') if event.kind != KeyEventKind::Repeat => {
+                        Some(Action::NewTemporaryConsole)
+                    }
                     KeyCode::Char('d') => Some(Action::SqlEditorListDeleteRequest),
                     KeyCode::Char('r') => Some(Action::SqlEditorListRenameStart),
                     KeyCode::Char('/') => Some(Action::SqlEditorListSearchStart),

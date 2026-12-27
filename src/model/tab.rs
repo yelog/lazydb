@@ -302,6 +302,7 @@ pub struct ConsoleTab {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct ConsoleRecord {
+    pub temporary: bool,
     pub id: Uuid,
     pub name: String,
     pub execution_target: Option<ExecutionTarget>,

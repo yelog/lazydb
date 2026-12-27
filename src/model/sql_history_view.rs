@@ -25,6 +25,8 @@ pub struct SqlHistoryRequest {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SqlHistoryState {
     pub overlay_id: Uuid,
+    pub cleanup_pending: bool,
+    pub cleanup: Option<crate::persistence::sql_history::CleanupPreview>,
     pub mode: SqlHistoryMode,
     pub selected_execution: Option<Uuid>,
     pub list_offset: usize,
@@ -54,6 +56,8 @@ impl SqlHistoryState {
     pub fn new() -> Self {
         Self {
             overlay_id: Uuid::new_v4(),
+            cleanup_pending: false,
+            cleanup: None,
             mode: SqlHistoryMode::Browse,
             selected_execution: None,
             list_offset: 0,
@@ -220,6 +224,7 @@ mod tests {
 
     fn item(id: Uuid, sql: &str) -> ExecutionHistory {
         ExecutionHistory {
+            metadata_only: false,
             execution_id: id,
             operation_id: Uuid::new_v4(),
             transaction_id: None,

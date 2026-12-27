@@ -51,6 +51,7 @@ pub struct ManualPageHistory {
 
 #[derive(Clone, Debug)]
 pub struct HistoryRecorder {
+    metadata_only: bool,
     sender: Arc<Mutex<Option<mpsc::Sender<HistoryCommand>>>>,
     idle: Arc<Notify>,
 }
@@ -128,6 +129,7 @@ impl HistoryRecorder {
             worker_idle.notify_waiters();
         });
         Self {
+            metadata_only: false,
             sender: Arc::new(Mutex::new(Some(sender))),
             idle,
         }
@@ -137,7 +139,22 @@ impl HistoryRecorder {
         Self::new(store, DEFAULT_QUEUE_CAPACITY)
     }
 
-    pub async fn start(&self, history: ExecutionHistory) -> Result<(), HistoryRecorderError> {
+    /// A request keeps this policy even if the active console changes.
+    pub(crate) fn for_sql(&self, mode: crate::config::SqlHistoryMode) -> Option<Self> {
+        use crate::config::SqlHistoryMode;
+        if mode == SqlHistoryMode::Off {
+            return None;
+        }
+        Some(Self {
+            metadata_only: mode == SqlHistoryMode::Metadata,
+            ..self.clone()
+        })
+    }
+
+    pub async fn start(&self, mut history: ExecutionHistory) -> Result<(), HistoryRecorderError> {
+        if self.metadata_only || history.metadata_only {
+            history.redact();
+        }
         self.send(HistoryCommand::Start(history)).await
     }
 

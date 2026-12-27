@@ -25,6 +25,21 @@ pub(crate) struct WorkspaceSession {
     notices: Vec<PathBuf>,
 }
 
+#[derive(Debug)]
+pub(crate) struct SaveFailure {
+    pub error: WorkspaceError,
+    pub sql_saved: bool,
+}
+
+impl From<WorkspaceError> for SaveFailure {
+    fn from(error: WorkspaceError) -> Self {
+        Self {
+            error,
+            sql_saved: false,
+        }
+    }
+}
+
 impl WorkspaceSession {
     pub(crate) fn new(sql: WorkspaceSnapshot, mongo: PersistedMongoWorkspace) -> Self {
         Self {
@@ -68,6 +83,7 @@ impl WorkspaceSession {
         mongo: PersistedMongoWorkspace,
     ) -> Result<Vec<PathBuf>, WorkspaceError> {
         self.save_active(&mut store.clone(), local, mongo)
+            .map_err(|failure| failure.error)
     }
 
     pub(crate) fn save_active(
@@ -75,14 +91,15 @@ impl WorkspaceSession {
         store: &mut WorkspaceStore,
         local: WorkspaceSnapshot,
         mongo: PersistedMongoWorkspace,
-    ) -> Result<Vec<PathBuf>, WorkspaceError> {
+    ) -> Result<Vec<PathBuf>, SaveFailure> {
         if store.status.sql_issue.is_some() && store.status.mongo_issue.is_some() {
             return Ok(Vec::new());
         }
         let _lock = store.wait_for_lock()?;
         // Keep the two durability domains independent even if damage occurs
         // after startup. Advance only the baseline that was actually written.
-        let sql_result = if store.status.sql_issue.is_none() {
+        let save_sql = store.status.sql_issue.is_none();
+        let sql_result = if save_sql {
             self.save_sql(store, local)
         } else {
             Ok(())
@@ -103,7 +120,11 @@ impl WorkspaceSession {
             store.status.mongo_issue = Some(error.to_string());
         }
         sql_result?;
-        mongo_result?;
+        // Skipping a damaged SQL workspace is never proof that a copy was saved.
+        mongo_result.map_err(|error| SaveFailure {
+            error,
+            sql_saved: save_sql,
+        })?;
         Ok(std::mem::take(&mut self.notices))
     }
 

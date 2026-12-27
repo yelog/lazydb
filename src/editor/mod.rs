@@ -310,12 +310,23 @@ pub(crate) struct EditorWorkspace {
     current_sequence: Vec<EditorKey>,
     last_sequence: Option<Vec<EditorKey>>,
     prompt: Option<PromptSession>,
-    command_history: Vec<String>,
-    last_search: Option<String>,
-    last_search_backward: bool,
-    previous_substitute_pattern: Option<String>,
+    prompts: PromptHistory,
+    private: HashMap<Uuid, Box<PrivateState>>,
     substitute: Option<PendingSubstitute>,
     analysis_cache: RefCell<HashMap<sql::AnalysisKey, Arc<SqlDocument>>>,
+}
+
+#[derive(Default)]
+struct PrivateState {
+    prompts: PromptHistory,
+    store: modalkit::editing::store::Store<LazyDbApplicationInfo>,
+}
+
+#[derive(Default)]
+struct PromptHistory {
+    commands: Vec<String>,
+    last_search: Option<(String, bool)>,
+    previous_substitute_pattern: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -352,10 +363,8 @@ impl EditorWorkspace {
             current_sequence: Vec::new(),
             last_sequence: None,
             prompt: None,
-            command_history: Vec::new(),
-            last_search: None,
-            last_search_backward: false,
-            previous_substitute_pattern: None,
+            prompts: Default::default(),
+            private: Default::default(),
             substitute: None,
             analysis_cache: RefCell::new(HashMap::new()),
         }
@@ -435,7 +444,26 @@ impl EditorWorkspace {
         }
     }
 
+    pub(crate) fn isolate_session(&mut self, id: Uuid) {
+        self.private.entry(id).or_default();
+    }
+
+    fn prompts_for(&mut self, id: Uuid) -> &mut PromptHistory {
+        self.private
+            .get_mut(&id)
+            .map(|s| &mut s.prompts)
+            .unwrap_or(&mut self.prompts)
+    }
+
     pub(crate) fn close_console(&mut self, id: Uuid) {
+        self.private.remove(&id);
+        if self
+            .substitute
+            .as_ref()
+            .is_some_and(|sub| sub.console_id == id)
+        {
+            self.substitute = None;
+        }
         if self.prompt_active(id) {
             self.prompt = None;
         }
@@ -2874,9 +2902,25 @@ impl EditorWorkspace {
             }
         }
         self.sync_session_from_buffer(id)?;
-        self.sync_registers();
-        if yanked && let Some(copied) = self.register('"').filter(|s| !s.is_empty()) {
-            self.effects.push(EditorEffect::Yanked(copied.to_owned()));
+        // An implicit delete or change in TEMP must never replace the shared
+        // paste registers. An explicit yank can still publish a clipboard effect.
+        let copied = if let Some(private) = self.private.get_mut(&id) {
+            if yanked {
+                private
+                    .store
+                    .registers
+                    .get(&Register::Unnamed)
+                    .ok()
+                    .map(|v| v.value.to_string())
+            } else {
+                None
+            }
+        } else {
+            self.sync_registers();
+            self.register('"').filter(|_| yanked).map(str::to_owned)
+        };
+        if let Some(text) = copied.filter(|s| !s.is_empty()) {
+            self.effects.push(EditorEffect::Yanked(text));
         }
         let after = before.as_ref().map(|_| self.snapshot(id)).transpose()?;
         if let (Some(before), Some(after)) = (before.as_ref(), after.as_ref())
@@ -3006,8 +3050,13 @@ impl EditorWorkspace {
                     .write()
                     .map_err(|_| EditorError::Operation("buffer lock poisoned".into()))?;
                 let ctx = (session.group_id, &session.viewport, &context);
+                let store = self
+                    .private
+                    .get_mut(&id)
+                    .map(|s| &mut s.store)
+                    .unwrap_or(&mut self.store);
                 buffer
-                    .editor_command(&editor_action, &ctx, &mut self.store)
+                    .editor_command(&editor_action, &ctx, store)
                     .map_err(|error| EditorError::Operation(error.to_string()))?;
                 drop(buffer);
                 if let Some(before_position) = before_position {
@@ -3423,17 +3472,23 @@ impl EditorWorkspace {
         let Some(prompt) = self.prompt.as_mut() else {
             return;
         };
-        if self.command_history.is_empty() {
+        let commands = &self
+            .private
+            .get(&prompt.owner)
+            .map(|s| &s.prompts)
+            .unwrap_or(&self.prompts)
+            .commands;
+        if commands.is_empty() {
             return;
         }
         let next = match (prompt.history_index, forward) {
-            (None, false) => self.command_history.len().saturating_sub(1),
+            (None, false) => commands.len().saturating_sub(1),
             (Some(index), false) => index.saturating_sub(1),
-            (Some(index), true) if index + 1 < self.command_history.len() => index + 1,
+            (Some(index), true) if index + 1 < commands.len() => index + 1,
             (_, true) => return,
         };
         prompt.history_index = Some(next);
-        prompt.input.set(self.command_history[next].clone());
+        prompt.input.set(commands[next].clone());
     }
 
     fn submit_prompt(&mut self, id: Uuid) -> Result<(), EditorError> {
@@ -3443,7 +3498,7 @@ impl EditorWorkspace {
         let raw = prompt.input.value().to_owned();
         match prompt.kind {
             EditorPromptKind::Command => {
-                self.command_history.push(raw.clone());
+                self.prompts_for(id).commands.push(raw.clone());
                 if raw.trim_start().chars().next().is_some_and(|character| {
                     matches!(character, '.' | '$' | '%' | 's' | '<' | '0'..='9')
                 }) {
@@ -3487,9 +3542,9 @@ impl EditorWorkspace {
                 if raw.is_empty() {
                     return Ok(());
                 }
-                self.last_search = Some(raw.clone());
-                self.last_search_backward = kind == EditorPromptKind::SearchBackward;
-                if !self.search(id, &raw, self.last_search_backward)? {
+                let backward = kind == EditorPromptKind::SearchBackward;
+                self.prompts_for(id).last_search = Some((raw.clone(), backward));
+                if !self.search(id, &raw, backward)? {
                     self.prompt = Some(PromptSession {
                         owner: id,
                         kind,
@@ -3504,10 +3559,10 @@ impl EditorWorkspace {
     }
 
     fn repeat_search(&mut self, id: Uuid, reverse: bool) -> Result<(), EditorError> {
-        let Some(pattern) = self.last_search.clone() else {
+        let Some((pattern, backward)) = self.prompts_for(id).last_search.clone() else {
             return Ok(());
         };
-        let _ = self.search(id, &pattern, self.last_search_backward ^ reverse)?;
+        let _ = self.search(id, &pattern, backward ^ reverse)?;
         Ok(())
     }
 
@@ -3608,9 +3663,9 @@ impl EditorWorkspace {
             raw,
             cursor_line,
             selection,
-            self.previous_substitute_pattern.as_deref(),
+            self.prompts_for(id).previous_substitute_pattern.as_deref(),
         )?;
-        self.previous_substitute_pattern = Some(plan.pattern.clone());
+        self.prompts_for(id).previous_substitute_pattern = Some(plan.pattern.clone());
         if flags.confirm {
             let count = plan.matches.len();
             self.substitute = Some(PendingSubstitute {

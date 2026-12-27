@@ -45,6 +45,10 @@ impl NavigationHistory {
         self.back.push_back(location);
     }
 
+    pub(crate) fn forget(&mut self, id: Uuid) {
+        self.back.retain(|location| location.tab_id != id);
+    }
+
     pub fn pop(&mut self) -> Option<WorkspaceLocation> {
         self.back.pop_back()
     }

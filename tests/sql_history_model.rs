@@ -6,6 +6,7 @@ use uuid::Uuid;
 
 fn execution() -> ExecutionHistory {
     ExecutionHistory {
+        metadata_only: false,
         execution_id: Uuid::new_v4(),
         operation_id: Uuid::new_v4(),
         transaction_id: Some(Uuid::new_v4()),

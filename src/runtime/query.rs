@@ -420,8 +420,10 @@ impl Runtime {
                 .is_some_and(|stream| app.update_query_preview(key, stream))
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn run_query(
         &mut self,
+        history_mode: crate::config::SqlHistoryMode,
         expected: ConnectionIdentity,
         target: ExecutionTarget,
         tab_id: Uuid,
@@ -431,7 +433,10 @@ impl Runtime {
     ) {
         let sender = self.event_sender.clone();
         let connection = Arc::clone(&self.connection);
-        let recorder = self.history_recorder.clone();
+        let recorder = self
+            .history_recorder
+            .as_ref()
+            .and_then(|r| r.for_sql(history_mode));
         let duckdb_sessions = Arc::clone(&self.duckdb_sessions);
         let profiles = Arc::clone(&self.registry);
         let control = self.register_query((tab_id, generation), expected, console_id);
@@ -575,6 +580,7 @@ impl Runtime {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn run_query_page(
         &mut self,
+        history_mode: crate::config::SqlHistoryMode,
         expected: ConnectionIdentity,
         target: ExecutionTarget,
         tab_id: Uuid,
@@ -587,7 +593,10 @@ impl Runtime {
         let sender = self.event_sender.clone();
         let connection = Arc::clone(&self.connection);
         let duckdb_sessions = Arc::clone(&self.duckdb_sessions);
-        let recorder = self.history_recorder.clone();
+        let recorder = self
+            .history_recorder
+            .as_ref()
+            .and_then(|r| r.for_sql(history_mode));
         let control = self.register_query((tab_id, generation), expected, console_id);
         let task = tokio::spawn(async move {
             let result =

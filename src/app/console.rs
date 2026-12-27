@@ -10,6 +10,11 @@ impl App {
         if self.guard_result_changes(tab_id) {
             return Vec::new();
         }
+        let history_mode = if self.is_temporary_console(tab_id) {
+            crate::config::SqlHistoryMode::Off
+        } else {
+            self.sql_history.mode
+        };
         self.normalize_tidb_console_mode(tab_id);
         let target = self
             .active_console_opt()
@@ -45,6 +50,7 @@ impl App {
         let Some(target) = target else {
             self.next_pending_execution_id = self.next_pending_execution_id.saturating_add(1);
             let pending = PendingExecution {
+                history_mode,
                 request_id: self.next_pending_execution_id,
                 console_id: tab_id,
                 target: None,
@@ -91,6 +97,7 @@ impl App {
                 tab_id,
                 target,
                 session.identity,
+                history_mode,
                 scope,
                 dialect,
             );
@@ -117,6 +124,7 @@ impl App {
             self.pending_executions.insert(
                 tab_id,
                 PendingExecution {
+                    history_mode,
                     request_id: self.next_pending_execution_id,
                     console_id: tab_id,
                     target: Some(target.clone()),
@@ -136,7 +144,7 @@ impl App {
             self.notify_warning("Query", "No active database connection");
             return Vec::new();
         };
-        self.run_console_sql_on_session(tab_id, target, connection, scope, dialect)
+        self.run_console_sql_on_session(tab_id, target, connection, history_mode, scope, dialect)
     }
 
     pub(super) fn run_console_sql_on_session(
@@ -144,6 +152,7 @@ impl App {
         tab_id: Uuid,
         target: ExecutionTarget,
         connection: ConnectionIdentity,
+        history_mode: crate::config::SqlHistoryMode,
         scope: sql::ResolvedScope,
         dialect: SqlDialect,
     ) -> Vec<Command> {
@@ -220,7 +229,13 @@ impl App {
                     self.notify_warning("Transaction", "Cannot verify a single savepoint command");
                     return Vec::new();
                 }
-                return self.dispatch_transaction_sql(tab_id, connection, control, scope.sql);
+                return self.dispatch_transaction_sql(
+                    tab_id,
+                    connection,
+                    history_mode,
+                    control,
+                    scope.sql,
+                );
             }
             sql::TransactionSqlClassification::Unsupported(
                 sql::TransactionSqlError::MixedControlAndData,
@@ -264,7 +279,7 @@ impl App {
             );
             return Vec::new();
         }
-        let draft = sql::ExecutionDraft::new(
+        let mut draft = sql::ExecutionDraft::new(
             tab_id,
             tab.generation,
             connection,
@@ -278,6 +293,7 @@ impl App {
             tab.transaction_mode,
             tab.transaction_state,
         );
+        draft.history_mode = history_mode;
         if draft.has_transaction_control() {
             self.notify_warning(
                 "Query",
@@ -359,6 +375,11 @@ impl App {
             return Vec::new();
         }
         let draft = sql::ExecutionDraft {
+            history_mode: if self.is_temporary_console(tab_id) {
+                crate::config::SqlHistoryMode::Off
+            } else {
+                crate::config::SqlHistoryMode::Full
+            },
             console_id: tab_id,
             query_generation: tab.generation,
             connection,
@@ -390,6 +411,7 @@ impl App {
         &mut self,
         tab_id: Uuid,
         connection: ConnectionIdentity,
+        history_mode: crate::config::SqlHistoryMode,
         control: sql::TransactionControl,
         sql: String,
     ) -> Vec<Command> {
@@ -463,7 +485,7 @@ impl App {
                 if tab.transaction_mode == TransactionMode::Manual
                     && tab.transaction_state == TransactionState::Active =>
             {
-                self.dispatch_manual_sql(tab_id, connection, sql)
+                self.dispatch_manual_sql(tab_id, connection, history_mode, sql)
             }
             _ => {
                 self.notify_warning(
@@ -479,6 +501,7 @@ impl App {
         &mut self,
         tab_id: Uuid,
         connection: ConnectionIdentity,
+        history_mode: crate::config::SqlHistoryMode,
         sql: String,
     ) -> Vec<Command> {
         let tab = self.active_console();
@@ -506,6 +529,7 @@ impl App {
         tab.generation = query_generation;
         apply_transaction_snapshot(tab, next);
         vec![Command::ManualExecute {
+            history_mode,
             connection,
             target,
             tab_id,
@@ -820,6 +844,7 @@ impl App {
             return Vec::new();
         };
         let console_id = tab.id;
+        let history_mode = draft.history_mode;
         tab.execution_connection = Some(draft.connection);
         if draft.transaction_mode == TransactionMode::Manual {
             let connection = draft.connection;
@@ -850,6 +875,7 @@ impl App {
                     result: ExecutionResult::Dispatched,
                 });
                 return vec![Command::ManualExecute {
+                    history_mode,
                     connection,
                     target,
                     tab_id,
@@ -872,6 +898,7 @@ impl App {
         });
         if !native_rest && sql::derived_query_capable(&draft.sql, draft.dialect) {
             vec![Command::RunQueryPage {
+                history_mode,
                 connection: draft.connection,
                 target: draft.target,
                 tab_id: draft.console_id,
@@ -885,6 +912,7 @@ impl App {
             }]
         } else {
             vec![Command::RunQuery {
+                history_mode,
                 connection: draft.connection,
                 target: draft.target,
                 tab_id: draft.console_id,
@@ -988,12 +1016,14 @@ impl App {
             let tab_id = tab.id;
             let query_generation = tab.generation.saturating_add(1);
             let transaction_generation = tab.transaction_generation;
+            let history_mode = last.draft.history_mode;
             let source_sql = last.draft.sql.clone();
             let dialect = last.draft.dialect;
             let tab = self.active_console_mut();
             tab.generation = query_generation;
             tab.query_status = QueryStatus::Running;
             return vec![Command::ManualExecutePage {
+                history_mode,
                 connection,
                 target,
                 tab_id,
@@ -1030,6 +1060,7 @@ impl App {
         };
         let tab_id = tab.id;
         let generation = tab.generation.saturating_add(1);
+        let history_mode = last.draft.history_mode;
         let source_sql = last.draft.sql.clone();
         let dialect = last.draft.dialect;
         let Some(tab) = self
@@ -1043,6 +1074,7 @@ impl App {
         tab.result_edit = None;
         tab.query_status = QueryStatus::Running;
         vec![Command::RunQueryPage {
+            history_mode,
             connection,
             target,
             tab_id,
