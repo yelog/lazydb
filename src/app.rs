@@ -456,7 +456,7 @@ pub struct App {
     resolving_deferred: Option<DeferredTransactionPrompt>,
     query_preview: Option<Box<query_preview::QueryPreview>>,
     pending_editor_target_switch: Option<(Uuid, Uuid, u64)>,
-    pending_executions: HashMap<Uuid, PendingExecution>,
+    pending_executions: HashMap<Uuid, (ConnectionIdentity, PendingExecution)>,
     next_pending_execution_id: u64,
     pending_workspace_database_switch: Option<(Uuid, u64)>,
     pending_redis_browser_target: Option<(crate::db::redis::types::RedisTarget, u64)>,
@@ -4918,6 +4918,21 @@ impl App {
             }
             action => action,
         };
+        // Editor effects and header clicks can submit a query from inside
+        // dispatch_action. Run it after the usual guards, without stacking
+        // a second copy of that large match on the same thread.
+        match action {
+            Action::RunActiveSql => self.run_active_sql(false),
+            Action::RunAllSql => self.run_active_sql(true),
+            Action::SubmitDataQuery => {
+                self.finish_active_data_query_edit_group();
+                self.submit_data_query()
+            }
+            other => self.dispatch_action(other),
+        }
+    }
+
+    fn dispatch_action(&mut self, action: Action) -> Vec<Command> {
         match action {
             Action::OpenPrincipalDrop => {
                 let Some(ExplorerNodeId::Principal { entry }) =
@@ -11959,25 +11974,10 @@ impl App {
                     profile_id,
                     generation,
                 };
-                let target = self
-                    .connection
-                    .pending_target
-                    .clone()
-                    .filter(|target| target.profile_id == profile_id)
-                    .or_else(|| {
-                        self.sessions
-                            .get_by_identity(identity)
-                            .map(|session| session.target.clone())
-                    })
-                    .or_else(|| {
-                        self.profiles
-                            .iter()
-                            .find(|profile| profile.id == profile_id)
-                            .map(ExecutionTarget::from_profile)
-                    });
-                if let Some(target) = target {
-                    self.sessions.register_attempt(target, identity);
-                }
+                // This attempt has ended. A future credential prompt or retry
+                // must not carry an old console execution into a new session.
+                self.sessions.accept_failure(identity, message.clone());
+                self.discard_pending_executions(identity);
                 if !self.pending_connection_matches(profile_id, generation) {
                     return Vec::new();
                 }
@@ -12036,6 +12036,7 @@ impl App {
                 Vec::new()
             }
             Action::DisconnectCompleted { connection } => {
+                self.discard_pending_executions(connection);
                 let session_was_registered = self.sessions.get_by_identity(connection).is_some();
                 self.sessions.retire_identity(connection);
                 let pending_matches = self.connection.pending_identity() == Some(connection);
@@ -12518,8 +12519,9 @@ impl App {
             }
             Action::CompletionAccept => self.accept_completion(),
             Action::Explain(event) => self.explain(event),
-            Action::RunActiveSql => self.run_active_sql(false),
-            Action::RunAllSql => self.run_active_sql(true),
+            Action::RunActiveSql | Action::RunAllSql | Action::SubmitDataQuery => {
+                unreachable!("query submissions are handled before dispatch")
+            }
             Action::ResultFirstPage
             | Action::ResultPreviousPage
             | Action::ResultNextPage
@@ -13121,11 +13123,8 @@ impl App {
                         ));
                         return commands;
                     }
-                    self.pending_executions.insert(console_id, pending);
                     let mut commands = bind_commands;
-                    commands.extend(
-                        self.request_connection_target_for_editor_target(target, console_id),
-                    );
+                    commands.extend(self.connect_for_execution(pending));
                     return commands;
                 }
                 if let Some(console_id) = console_id {
@@ -13896,10 +13895,6 @@ impl App {
                 self.cancel_active_data_query();
                 Vec::new()
             }
-            Action::SubmitDataQuery => {
-                self.finish_active_data_query_edit_group();
-                self.submit_data_query()
-            }
             Action::CycleDataColumnSort(column) => {
                 if self.guard_active_result_changes() {
                     return Vec::new();
@@ -14557,11 +14552,11 @@ impl App {
                 let ready_pending = self
                     .pending_executions
                     .iter()
-                    .filter(|(_, pending)| pending.target.as_ref() == Some(&target))
+                    .filter(|(_, (expected, _))| *expected == identity)
                     .map(|(console_id, _)| *console_id)
                     .collect::<Vec<_>>();
                 for console_id in ready_pending {
-                    let Some(pending) = self.pending_executions.remove(&console_id) else {
+                    let Some((_, pending)) = self.pending_executions.remove(&console_id) else {
                         continue;
                     };
                     let Some(tab) = self
@@ -14572,7 +14567,8 @@ impl App {
                     else {
                         continue;
                     };
-                    if tab.execution_target.as_ref() != Some(&target)
+                    if pending.target.as_ref() != Some(&target)
+                        || tab.execution_target.as_ref() != Some(&target)
                         || tab.transaction_generation != pending.transaction_generation
                         || tab.transaction_mode != pending.transaction_mode
                         || tab.transaction_state != pending.transaction_state
@@ -14632,6 +14628,7 @@ impl App {
                 {
                     return Vec::new();
                 }
+                self.discard_pending_executions(failed_identity);
                 self.catalog_cache.invalidate(profile_id);
                 if self
                     .pending_redis_browser_target
@@ -14685,14 +14682,6 @@ impl App {
                         ConnectionStatus::Failed
                     };
                     self.connection.error = Some(message.clone());
-                    let failed_target = self
-                        .sessions
-                        .get_by_identity(failed_identity)
-                        .map(|session| session.target.clone());
-                    if let Some(failed_target) = failed_target {
-                        self.pending_executions
-                            .retain(|_, pending| pending.target.as_ref() != Some(&failed_target));
-                    }
                     if let Some(console_id) = target_console
                         && let Some(tab) = self
                             .tabs
@@ -20017,7 +20006,7 @@ impl App {
         let mut tab = ConsoleTab::new(record.name.clone());
         tab.id = id;
         tab.execution_target = record.execution_target.clone();
-        tab.transaction_mode = if self.is_tidb_target(tab.execution_target.as_ref()) {
+        tab.transaction_mode = if self.target_requires_autocommit(tab.execution_target.as_ref()) {
             TransactionMode::Auto
         } else {
             record.transaction_mode

@@ -521,7 +521,7 @@ impl App {
                                     .is_some_and(|schema| matches!(schema, "main" | "temp")))
                     })
             });
-            if self.is_tidb_target(tab.execution_target.as_ref()) {
+            if self.target_requires_autocommit(tab.execution_target.as_ref()) {
                 tab.transaction_mode = TransactionMode::Auto;
             }
             let text = snapshot
@@ -667,7 +667,7 @@ impl App {
             .find(|item| item.id == profile.profile_id);
         let mut records = profile.consoles.clone();
         for console in &mut records {
-            if self.is_tidb_target(console.target.as_ref()) {
+            if self.target_requires_autocommit(console.target.as_ref()) {
                 console.transaction_mode = TransactionMode::Auto;
             }
         }

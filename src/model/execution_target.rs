@@ -28,9 +28,14 @@ pub fn resolve_default_target(
             } else {
                 catalog_database.clone()
             };
-            let schema = (id.kind == crate::db::catalog::CatalogKind::Schema)
-                .then(|| id.native_path.get(1).cloned())
-                .flatten();
+            let schema = if profile.kind.uses_database_as_schema() || profile.kind.is_search_rest()
+            {
+                Some(database.clone())
+            } else if id.kind == crate::db::catalog::CatalogKind::Schema {
+                id.native_path.get(1).cloned()
+            } else {
+                None
+            };
             Some(ExecutionTarget {
                 profile_id: profile.id,
                 database,

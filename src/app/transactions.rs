@@ -109,10 +109,10 @@ impl App {
                 (true, ""),
             ];
         }
-        if self.is_tidb_target(tab.execution_target.as_ref()) {
+        if self.target_requires_autocommit(tab.execution_target.as_ref()) {
             return [
                 (true, ""),
-                (false, " (TiDB manual transactions unavailable)"),
+                (false, " (manual transactions unavailable)"),
                 (false, " (no active transaction)"),
                 (true, ""),
             ];
@@ -1155,15 +1155,17 @@ impl App {
         }
     }
 
-    pub(super) fn is_tidb_target(&self, target: Option<&ExecutionTarget>) -> bool {
+    pub(super) fn target_requires_autocommit(&self, target: Option<&ExecutionTarget>) -> bool {
         target.is_some_and(|target| {
             self.profiles.iter().any(|profile| {
-                profile.id == target.profile_id && profile.kind == DatabaseKind::TiDb
+                profile.id == target.profile_id
+                    && !crate::db::capabilities::DatabaseCapabilities::for_kind(profile.kind)
+                        .manual_transactions
             })
         })
     }
 
-    pub(super) fn normalize_tidb_console_mode(&mut self, console_id: Uuid) {
+    pub(super) fn normalize_console_transaction_mode(&mut self, console_id: Uuid) {
         let reset = self
             .tabs
             .iter()
@@ -1172,7 +1174,7 @@ impl App {
             .is_some_and(|tab| {
                 tab.transaction_state == TransactionState::Idle
                     && tab.transaction_mode == TransactionMode::Manual
-                    && self.is_tidb_target(tab.execution_target.as_ref())
+                    && self.target_requires_autocommit(tab.execution_target.as_ref())
             });
         if !reset {
             return;
@@ -1196,41 +1198,24 @@ impl App {
     }
 
     pub(super) fn set_transaction_mode(&mut self, mode: TransactionMode) -> Vec<Command> {
-        if mode == TransactionMode::Manual && self.active_console_is_search_rest() {
-            let product = self.search_rest_product(
-                self.active_console()
-                    .execution_target
-                    .as_ref()
-                    .unwrap()
-                    .profile_id,
-            );
-            self.notify_warning(
-                product,
-                format!("{product} does not support manual transactions"),
-            );
-            return Vec::new();
-        }
-        if mode == TransactionMode::Manual
-            && self
-                .active_console_opt()
-                .and_then(|tab| tab.execution_target.as_ref())
-                .and_then(|target| {
-                    self.profiles
-                        .iter()
-                        .find(|profile| profile.id == target.profile_id)
-                })
-                .or_else(|| self.active_profile())
-                .is_some_and(|profile| profile.kind == DatabaseKind::TiDb)
-        {
-            self.notify_warning(
-                "Transaction",
-                "TiDB manual transactions are not implemented",
-            );
-            return Vec::new();
-        }
         let Some(tab) = self.active_console_opt() else {
             return Vec::new();
         };
+        if tab.query_running() {
+            self.notify_warning("Transaction", "Wait for the current query to finish");
+            return Vec::new();
+        }
+        // A disconnected draft has no driver until a target is selected.
+        // The active Explorer connection may belong to a different tab.
+        if mode == TransactionMode::Manual
+            && self.target_requires_autocommit(tab.execution_target.as_ref())
+        {
+            self.notify_warning(
+                "Transaction",
+                "The selected target does not support manual transactions",
+            );
+            return Vec::new();
+        }
         if tab.transaction_mode == mode {
             return Vec::new();
         }

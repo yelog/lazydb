@@ -463,6 +463,76 @@ fn successful_switch_keeps_profile_workspaces_available_together() {
 }
 
 #[test]
+fn database_alias_nodes_are_targets_before_their_schema_children_load() {
+    use lazydb::model::{execution_target::resolve_default_target, workspace::Overlay};
+    for driver in ["mysql", "mariadb", "tidb", "clickhouse"] {
+        let mut profile = import_connection_url(&format!("{driver}://localhost/app"), Some(driver))
+            .unwrap()
+            .profile;
+        profile.catalog_scope.databases = CatalogSelection::All;
+        let profile_id = profile.id;
+        let default = ExecutionTarget::from_profile(&profile);
+        let id = CatalogId::new(profile_id, CatalogKind::Database, ["other"]);
+        let target = ExecutionTarget {
+            profile_id,
+            database: "other".into(),
+            schema: Some("other".into()),
+        };
+        let mut app = app_with_console(vec![profile]);
+        assert_eq!(
+            resolve_default_target(
+                Some(&ExplorerNodeId::Catalog(id.clone())),
+                &app.profiles,
+                std::slice::from_ref(&default),
+            ),
+            Some(target.clone()),
+            "{driver} should use the selected database instead of the previous target"
+        );
+        app.connection.status = ConnectionStatus::Connected;
+        app.connection.profile_id = Some(profile_id);
+        app.connection.target = Some(default);
+        let database = CatalogEntry::database(
+            id,
+            QualifiedName {
+                database: Some("other".into()),
+                schema: None,
+                object: "other".into(),
+            },
+            "database",
+            OptionalMetadata::Supported(None),
+            true,
+        )
+        .unwrap();
+        app.explorer
+            .normalized
+            .profiles
+            .get_mut(&profile_id)
+            .unwrap()
+            .catalog
+            .insert_subtree(vec![database])
+            .unwrap();
+        app.update(Action::OpenTargetSelector);
+        let Some(Overlay::TargetSelector { candidates, .. }) = &app.overlay else {
+            panic!("{driver} target selector should open");
+        };
+        let selected = candidates
+            .iter()
+            .position(|candidate| candidate.target() == Some(&target))
+            .unwrap_or_else(|| panic!("{driver} is missing its database target"));
+        let commands = app.update(Action::SelectTargetSelector(selected));
+        assert!(
+            !commands
+                .iter()
+                .any(|command| matches!(command, Command::Connect { .. }))
+        );
+        assert_eq!(
+            app.active_console().execution_target.as_ref(),
+            Some(&target)
+        );
+    }
+}
+
+#[test]
 fn target_selector_binds_only_the_selected_console_before_connection_success() {
     let mut profile = memory_profile("target");
     profile.catalog_scope.databases = CatalogSelection::All;

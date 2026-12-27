@@ -15,7 +15,7 @@ impl App {
         } else {
             self.sql_history.mode
         };
-        self.normalize_tidb_console_mode(tab_id);
+        self.normalize_console_transaction_mode(tab_id);
         let target = self
             .active_console_opt()
             .and_then(|tab| tab.execution_target.clone());
@@ -107,13 +107,6 @@ impl App {
             .is_some_and(|_| console_connection != connection)
             || self.connection.target.as_ref() != Some(&target)
         {
-            if self
-                .pending_executions
-                .get(&tab_id)
-                .is_some_and(|pending| pending.target.as_ref() == Some(&target))
-            {
-                return Vec::new();
-            }
             if self.connection.pending_generation.is_some()
                 && self.connection.pending_target.as_ref() != Some(&target)
             {
@@ -121,24 +114,20 @@ impl App {
                 return Vec::new();
             }
             self.next_pending_execution_id = self.next_pending_execution_id.saturating_add(1);
-            self.pending_executions.insert(
-                tab_id,
-                PendingExecution {
-                    history_mode,
-                    request_id: self.next_pending_execution_id,
-                    console_id: tab_id,
-                    target: Some(target.clone()),
-                    document_revision: self.editor.revision(tab_id).unwrap_or_default(),
-                    scope: scope.kind,
-                    source: scope.source.clone(),
-                    sql: scope.sql.clone(),
-                    dialect,
-                    transaction_generation: self.active_console().transaction_generation,
-                    transaction_mode: self.active_console().transaction_mode,
-                    transaction_state: self.active_console().transaction_state,
-                },
-            );
-            return self.request_connection_target_for_editor_target(target, tab_id);
+            return self.connect_for_execution(PendingExecution {
+                history_mode,
+                request_id: self.next_pending_execution_id,
+                console_id: tab_id,
+                target: Some(target),
+                document_revision: self.editor.revision(tab_id).unwrap_or_default(),
+                scope: scope.kind,
+                source: scope.source,
+                sql: scope.sql,
+                dialect,
+                transaction_generation: self.active_console().transaction_generation,
+                transaction_mode: self.active_console().transaction_mode,
+                transaction_state: self.active_console().transaction_state,
+            });
         }
         let Some(connection) = connection else {
             self.notify_warning("Query", "No active database connection");
@@ -199,7 +188,7 @@ impl App {
         let manual_supported =
             crate::db::capabilities::DatabaseCapabilities::for_kind(profile.kind)
                 .manual_transactions;
-        self.normalize_tidb_console_mode(tab_id);
+        self.normalize_console_transaction_mode(tab_id);
         match sql::classify_transaction_sql(&scope.sql, dialect) {
             sql::TransactionSqlClassification::Control(control) => {
                 if read_only {

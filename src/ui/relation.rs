@@ -1061,13 +1061,22 @@ fn data_block(
     let label = format!("TX {status} ");
     let badge = super::environment_badge(profile, theme);
     let remaining = width.saturating_sub(17 + label.len() as u16 + badge.content.len() as u16);
-    let detail = format!(
-        "#{} {} / {} ",
-        target.connection_label(&app.profiles),
-        profile.name,
-        database
+    let location = super::target_label::location(
+        Some(profile.kind),
+        database,
+        tab.descriptor.qualified_name.schema.as_deref(),
     );
-    let detail = super::truncate_to_cell_width(&sanitize_terminal_text(&detail), remaining);
+    let (name, location) = super::target_label::parts(
+        profile,
+        &app.profiles,
+        &location,
+        remaining.saturating_sub(4),
+    );
+    let detail = if location.is_empty() {
+        format!("{name} ")
+    } else {
+        format!("{name} / {location} ")
+    };
     block.title_top(Line::from(vec![badge, Span::raw(label), Span::raw(detail)]).right_aligned())
 }
 

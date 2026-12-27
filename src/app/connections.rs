@@ -1,6 +1,35 @@
 use super::*;
 
 impl App {
+    pub(super) fn connect_for_execution(&mut self, pending: PendingExecution) -> Vec<Command> {
+        let Some(target) = &pending.target else {
+            return Vec::new();
+        };
+        // Another explicit run can select a different statement while the
+        // connection is opening. Keep only that request on the same attempt.
+        if let Some((identity, previous)) = self.pending_executions.get_mut(&pending.console_id)
+            && previous.target == pending.target
+            && self.connection.pending_identity() == Some(*identity)
+        {
+            *previous = pending;
+            return Vec::new();
+        }
+        let commands =
+            self.request_connection_target_for_editor_target(target.clone(), pending.console_id);
+        if let Some(identity) = self.connection.pending_identity()
+            && self.connection.pending_target.as_ref() == Some(target)
+        {
+            self.pending_executions
+                .insert(pending.console_id, (identity, pending));
+        }
+        commands
+    }
+
+    pub(super) fn discard_pending_executions(&mut self, identity: ConnectionIdentity) {
+        self.pending_executions
+            .retain(|_, (expected, _)| *expected != identity);
+    }
+
     pub(super) fn request_connection_target(&mut self, target: ExecutionTarget) -> Vec<Command> {
         self.request_connection_target_inner(target, None)
     }
@@ -148,7 +177,7 @@ impl App {
         {
             for entry in state.catalog.entries().values() {
                 let selectable = entry.kind == crate::db::catalog::CatalogKind::Schema
-                    || (profile.kind == DatabaseKind::MySql
+                    || (profile.kind.uses_database_as_schema()
                         && entry.kind == crate::db::catalog::CatalogKind::Database);
                 if !selectable {
                     continue;
@@ -266,6 +295,15 @@ impl App {
             );
             return Vec::new();
         }
+        // A late connection response must not rebind this console or run
+        // a statement requested before the user changed its target.
+        self.pending_executions.remove(&console_id);
+        if self
+            .pending_editor_target_switch
+            .is_some_and(|(owner, _, _)| owner == console_id)
+        {
+            self.pending_editor_target_switch = None;
+        }
         tab.result_edit = None;
         tab.execution_target = target.clone();
         tab.execution_connection = None;
@@ -292,7 +330,7 @@ impl App {
             record.execution_target = target.clone();
         }
         self.sync_cached_console_target(console_id, target.as_ref());
-        self.normalize_tidb_console_mode(console_id);
+        self.normalize_console_transaction_mode(console_id);
         if let Some(target) = &target {
             self.remember_target(target);
         }
@@ -464,6 +502,8 @@ impl App {
         profile_id: Uuid,
         runtime_active: Option<ConnectionIdentity>,
     ) -> Vec<Command> {
+        self.pending_executions
+            .retain(|_, (expected, _)| expected.profile_id != profile_id);
         let mut commands = self.cancel_relation_requests_for_profile(profile_id);
         let session_identities = self.sessions.identities_for_profile(profile_id);
         let active = self

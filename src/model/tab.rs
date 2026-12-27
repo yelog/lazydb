@@ -96,6 +96,26 @@ pub enum WorkspaceTab {
 }
 
 impl WorkspaceTab {
+    /// The tab's own target can differ from the active Explorer connection.
+    pub(crate) fn profile_id(&self) -> Option<Uuid> {
+        match self {
+            Self::Sql(tab) => tab
+                .execution_target
+                .as_ref()
+                .map(|target| target.profile_id),
+            Self::Relation(tab) => Some(tab.descriptor.key.profile_id),
+            Self::Dashboard(tab) => tab
+                .connection
+                .map(|identity| identity.profile_id)
+                .or(tab.profile_id),
+            Self::RedisBrowser(tab) => Some(tab.target.profile_id),
+            Self::MongoBrowser(tab) => Some(tab.profile_id),
+            Self::MongoConsole(tab) => Some(tab.profile_id),
+            Self::MongoDashboard(tab) => Some(tab.profile_id),
+            Self::PrincipalDdl(tab) => Some(tab.entry.id.profile_id),
+        }
+    }
+
     pub fn grid_edit(&self) -> Option<&RelationEditSession> {
         match self {
             Self::Sql(tab) => tab.result_edit.as_ref().map(|session| &session.edit),

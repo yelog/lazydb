@@ -2779,6 +2779,34 @@ fn console_manager_uses_ascii_open_markers_without_connection_status_text() {
 }
 
 #[test]
+fn narrow_console_manager_keeps_names_distinct_for_duplicate_long_targets() {
+    let mut app = console_manager_fixture();
+    for (index, record) in app.sql_editors.iter_mut().take(2).enumerate() {
+        let mut profile = import_connection_url(
+            "postgres://localhost/billing_archive_migrations_2025_west",
+            Some("shared_reporting_warehouse_production"),
+        )
+        .unwrap()
+        .profile;
+        profile.id = uuid::Uuid::from_u128(index as u128 + 1);
+        record.execution_target = Some(ExecutionTarget::from_profile(&profile));
+        app.profiles.push(profile);
+    }
+    let text = render_with_icons(&app, 56, 20, IconSet::new(IconMode::Ascii)).0;
+    for (record, label) in [("charlie", "#00000000-1"), ("Beta", "#00000000-2")] {
+        assert!(
+            text.lines().any(|row| {
+                row.contains(record)
+                    && row.contains(label)
+                    && row.contains("…")
+                    && row.contains("west")
+            }),
+            "{text}"
+        );
+    }
+}
+
+#[test]
 fn console_manager_marks_invalid_bound_target_without_changing_open_marker() {
     let mut app = console_manager_fixture();
     let profile = import_connection_url("sqlite::memory:", Some("warehouse"))
@@ -5758,14 +5786,26 @@ fn explorer_find_keeps_group_counts_and_column_metadata_visible() {
 fn explorer_find_preserves_profile_row_icon_and_styles() {
     let mut app = fixture();
     app.focus = Focus::Explorer;
-    let (normal, _) = render_buffer_with_icons(&app, 120, 36, IconSet::new(IconMode::Ascii));
+    // The same name also appears in the tab title. Restrict the comparison
+    // to the profile row, not the panel border on the title line.
+    let profile_row = |app: &App| {
+        let (buffer, state) = render_buffer_with_icons(app, 120, 36, IconSet::new(IconMode::Ascii));
+        let y = state
+            .hit_regions
+            .iter()
+            .find(|r| matches!(r.target, HitTarget::ExplorerRow(ExplorerNodeId::Profile(_))))
+            .unwrap()
+            .area
+            .y;
+        let x = find_ascii_cells(&buffer, y, "orbital-lab").unwrap();
+        (buffer, x, y)
+    };
+    let (normal, normal_label_x, normal_y) = profile_row(&app);
 
     app.update(Action::ExplorerFindOpen);
-    app.update(Action::ExplorerFindInsert('u'));
-    let (search, _) = render_buffer_with_icons(&app, 120, 36, IconSet::new(IconMode::Ascii));
-
-    let (normal_label_x, normal_y) = find_text_cell(&normal, "orbital-lab").unwrap();
-    let (search_label_x, search_y) = find_text_cell(&search, "orbital-lab").unwrap();
+    // Match the profile itself, keeping its selection state unchanged.
+    app.update(Action::ExplorerFindInsert('b'));
+    let (search, search_label_x, search_y) = profile_row(&app);
     assert_eq!(normal_label_x, search_label_x);
 
     for x in 0..normal_label_x {
@@ -5984,7 +6024,177 @@ fn relation_title_is_bounded_in_workspace_tab_bar() {
     app.active_tab = 1;
     let output = render(&app, 120, 36);
     assert!(!output.contains(&"x".repeat(200)));
-    assert!(output.contains(&"x".repeat(48)));
+    let tab_bar = output.lines().next().unwrap();
+    assert!(
+        tab_bar.contains("…") && tab_bar.contains("END @Invalid target"),
+        "{tab_bar}"
+    );
+    assert!(!tab_bar.contains(&"x".repeat(48)));
+}
+
+#[test]
+fn relation_tabs_qualify_only_conflicting_names_in_the_same_profile() {
+    let profile = import_connection_url("postgres://localhost/store", Some("shop"))
+        .unwrap()
+        .profile;
+    let mut app = App::new(vec![profile.clone()]);
+    app.focus = Focus::Results;
+    let table = |database: &str, schema: &str| {
+        let mut tab = RelationTab::new("orders");
+        tab.descriptor.key.profile_id = profile.id;
+        tab.descriptor.qualified_name.database = Some(database.into());
+        tab.descriptor.qualified_name.schema = Some(schema.into());
+        WorkspaceTab::Relation(tab)
+    };
+    app.tabs = vec![table("store", "east"), table("store", "west")];
+    app.active_tab = 1;
+    let tabs = |app: &App| render(app, 160, 40).lines().next().unwrap().to_owned();
+    let labels = tabs(&app);
+    assert!(
+        labels.contains("east.orders @shop") && labels.contains("west.orders @shop"),
+        "{labels}"
+    );
+    assert!(!labels.contains("store."), "{labels}");
+    app.tabs[1] = table("archive", "east");
+    let labels = tabs(&app);
+    assert!(
+        labels.contains("store.orders @shop") && labels.contains("archive.orders @shop"),
+        "{labels}"
+    );
+    app.tabs.pop();
+    app.active_tab = 0;
+    let labels = tabs(&app);
+    assert!(
+        labels.contains("orders @shop") && !labels.contains(".orders"),
+        "{labels}"
+    );
+    assert_eq!(app.tabs[0].title(), "orders");
+}
+
+#[test]
+fn long_target_headers_preserve_permissions_suffix_and_hit_regions_in_plain_mode() {
+    let mut profile = import_connection_url("mysql://localhost/invoices", Some("billing"))
+        .unwrap()
+        .profile;
+    profile.name = format!("HK-{}-09", "结算中心".repeat(15));
+    profile.environment = Environment::Production;
+    profile.read_only = true;
+    let mut app = App::new(vec![profile.clone()]);
+    app.update(Action::NewConsole);
+    app.focus = Focus::Editor;
+    app.active_console_mut().execution_target = Some(ExecutionTarget::from_profile(&profile));
+    app.active_console_mut().name = format!("{}END", "核对".repeat(25));
+    let mut relation = RelationTab::new("orders");
+    relation.descriptor.key.profile_id = profile.id;
+    relation.descriptor.qualified_name.database = Some("invoices".into());
+    relation.descriptor.qualified_name.schema = Some("invoices".into());
+    app.tabs.push(WorkspaceTab::Relation(relation));
+    for (width, height) in [(56, 20), (80, 24), (120, 30), (160, 40)] {
+        for focus in [Focus::Editor, Focus::Results] {
+            app.focus = focus;
+            app.active_tab = app.tabs.len() - if focus == Focus::Editor { 2 } else { 1 };
+            let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+            let mut state = UiState::new();
+            terminal
+                .draw(|frame| {
+                    ui::render_with_state_using_icons_sequence_and_theme(
+                        frame,
+                        &app,
+                        &mut state,
+                        IconSet::new(IconMode::Ascii),
+                        None,
+                        Theme::for_color_mode(lazydb::cli::ColorMode::Never),
+                    )
+                })
+                .unwrap();
+            let buffer = terminal.backend().buffer();
+            let line = |y| {
+                (0..width)
+                    .map(|x| buffer[(x, y)].symbol())
+                    .collect::<String>()
+            };
+            let target = (0..height)
+                .map(line)
+                .find(|row| row.contains("[PROD] RO"))
+                .expect("bound profile");
+            for part in ["HK-", "…", "-09", "invoices"] {
+                assert!(target.contains(part), "{width} missing {part}: {target}");
+            }
+            assert!(
+                !target.contains("invoices.invoices") && !target.contains('#'),
+                "{target}"
+            );
+            if focus == Focus::Results {
+                assert!(target.contains("TX IDLE"), "{target}");
+            } else {
+                assert!(target.contains("OFFLINE"), "{target}");
+                assert!(line(0).contains("END @HK-"), "{}", line(0));
+                let region = state
+                    .hit_regions
+                    .iter()
+                    .find(|region| region.target == HitTarget::EditorExecutionTarget)
+                    .unwrap()
+                    .area;
+                assert!(
+                    find_ascii_cells(buffer, region.y, "invoices")
+                        .is_some_and(|x| x >= region.x && x + 8 <= region.right())
+                );
+                assert_eq!(
+                    map_mouse(
+                        MouseEvent {
+                            kind: MouseEventKind::Down(MouseButton::Left),
+                            column: region.x + 2,
+                            row: region.y,
+                            modifiers: KeyModifiers::NONE
+                        },
+                        &state,
+                        &app
+                    ),
+                    Some(Action::OpenTargetSelector)
+                );
+            }
+            let active = app.tabs[app.active_tab].id();
+            let close = state
+                .hit_regions
+                .iter()
+                .find(|region| region.target == HitTarget::CloseTab(active))
+                .unwrap()
+                .area;
+            assert_eq!(buffer[(close.x, close.y)].symbol(), "x", "{}", line(0));
+        }
+    }
+}
+
+#[test]
+fn duplicate_connection_labels_survive_narrow_relation_headers() {
+    let profiles = [1, 2].map(|suffix| {
+        let mut profile = import_connection_url(":memory:", Some("shared"))
+            .unwrap()
+            .profile;
+        profile.id = uuid::Uuid::from_u128(suffix);
+        profile
+    });
+    let mut app = App::new(profiles.to_vec());
+    app.tabs = profiles
+        .iter()
+        .map(|profile| {
+            let mut tab = RelationTab::new("orders");
+            tab.descriptor.key.profile_id = profile.id;
+            WorkspaceTab::Relation(tab)
+        })
+        .collect();
+    app.focus = Focus::Results;
+    for index in 0..2 {
+        app.active_tab = index;
+        let text = render(&app, 56, 20);
+        let label = format!("#00000000-{}", index + 1);
+        assert!(text.lines().next().unwrap().contains(&label), "{text}");
+        assert!(
+            text.lines()
+                .any(|row| row.contains("TX IDLE") && row.contains(&label)),
+            "{text}"
+        );
+    }
 }
 
 #[test]
@@ -8965,11 +9175,119 @@ fn target_selector_renders_real_target_and_navigation_hint() {
 
     assert_eq!(output.matches("TARGET SELECTOR").count(), 1);
     assert!(!output.contains("EXECUTION TARGET"));
+    assert!(output.contains("Bind only · No SQL will run"), "{output}");
     assert!(output.contains(":memory:.main"));
     assert!(output.contains("current"));
-    assert!(output.contains("Enter confirm"));
+    assert!(output.contains("Enter bind only"), "{output}");
     assert!(output.contains("Cancel"));
     assert!(!output.contains("Target selector is available"));
+}
+
+#[test]
+fn target_selector_disambiguates_identical_profile_and_database_names() {
+    let profiles = [1, 2].map(|suffix| {
+        let mut profile = import_connection_url(":memory:", Some("shared"))
+            .unwrap()
+            .profile;
+        profile.id = uuid::Uuid::from_u128(suffix);
+        profile
+    });
+    let mut app = App::new(profiles.into());
+    app.update(Action::NewUnboundConsoleNamed("scratch".into()));
+    app.update(Action::OpenTargetSelector);
+    let output = render(&app, 80, 24);
+    for suffix in [1, 2] {
+        assert!(
+            output.contains(&format!("#00000000-{suffix} shared")),
+            "{output}"
+        );
+    }
+}
+
+#[test]
+fn target_selector_shows_run_scope_and_access_before_dispatch_on_narrow_screens() {
+    let mut prod = import_connection_url(":memory:", Some("production"))
+        .unwrap()
+        .profile;
+    prod.environment = Environment::Production;
+    prod.read_only = true;
+    let mut dev = import_connection_url(":memory:", Some("development"))
+        .unwrap()
+        .profile;
+    dev.environment = Environment::Development;
+    dev.read_only = false;
+    let mut app = App::new(vec![prod, dev]);
+    app.update(Action::NewUnboundConsoleNamed("scratch".into()));
+    app.update(Action::ReplaceEditor("SELECT 1; SELECT 2;".into()));
+
+    for (action, expected) in [
+        (Action::RunActiveSql, "Current statement"),
+        (Action::RunAllSql, "Entire editor (all SQL)"),
+    ] {
+        assert!(app.update(action).is_empty());
+        let initial = render(&app, 56, 16);
+        assert!(initial.contains("Enter stay offline"), "{initial}");
+        assert!(initial.contains("No connection · cancel run"), "{initial}");
+        app.update(Action::MoveTargetSelector(1));
+        let (output, state) = render_with_icons(&app, 56, 16, IconSet::new(IconMode::Ascii));
+        for label in [
+            "[PROD] RO",
+            "[DEV] RW",
+            "Enter bind and run",
+            "Esc cancel",
+            "Click a target to bind and run",
+        ] {
+            assert!(output.contains(label), "{label}: {output}");
+        }
+        assert!(
+            output.contains(&format!("Bind and run · {expected}")),
+            "{output}"
+        );
+        let cancel = state
+            .hit_regions
+            .iter()
+            .find(|region| region.target == HitTarget::TargetSelectorCancel)
+            .unwrap()
+            .area;
+        let row = output.lines().nth(usize::from(cancel.y)).unwrap();
+        assert!(row.contains("Cancel"), "{output}");
+        let click = MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: cancel.x + cancel.width / 2,
+            row: cancel.y,
+            modifiers: KeyModifiers::NONE,
+        };
+        let cancel = map_mouse(click, &state, &app).unwrap();
+        assert_eq!(cancel, Action::CancelTargetSelector);
+        assert!(app.update(cancel).is_empty());
+        assert!(app.overlay.is_none());
+        assert!(app.active_console().execution_target.is_none());
+        assert!(app.connection.pending_generation.is_none());
+    }
+}
+
+#[test]
+fn target_selector_distinguishes_visual_sql_from_complete_rest_requests() {
+    let sql = import_connection_url(":memory:", Some("sql"))
+        .unwrap()
+        .profile;
+    let rest = import_connection_url("elasticsearch://localhost:9200", Some("search"))
+        .unwrap()
+        .profile;
+    let mut app = App::new(vec![sql, rest]);
+    app.update(Action::NewUnboundConsoleNamed("scratch".into()));
+    app.update(Action::ReplaceEditor("SELECT 1; SELECT 2;".into()));
+    for code in [KeyCode::Esc, KeyCode::Char('v'), KeyCode::Char('l')] {
+        app.update(Action::EditorKey(KeyEvent::new(code, KeyModifiers::NONE)));
+    }
+    assert!(app.update(Action::RunActiveSql).is_empty());
+    app.update(Action::MoveTargetSelector(1));
+    let output = render(&app, 80, 24);
+    assert!(output.contains("Bind and run · Selected text"), "{output}");
+    assert!(output.contains("Full REST"), "{output}");
+    app.update(Action::MoveTargetSelector(1));
+    let output = render(&app, 80, 24);
+    assert!(output.contains("One complete REST request"), "{output}");
 }
 
 #[test]

@@ -41,6 +41,7 @@ pub(crate) mod scrollbar;
 mod shortcut_hints;
 pub(crate) mod sql_history_modal;
 pub(crate) mod sql_preview;
+mod target_label;
 pub mod text_detail;
 pub mod text_selection;
 pub mod theme;
@@ -1577,6 +1578,7 @@ fn render_with_state_at(
                 | Overlay::ResultExport(_)
                 | Overlay::Explain(_)
                 | Overlay::ExportProgress
+                | Overlay::TargetSelector { .. }
                 | Overlay::ExecutionConfirm { .. }
                 | Overlay::ManualCancelConfirm { .. }
                 | Overlay::TransactionExitConfirm { .. }
@@ -2557,33 +2559,6 @@ struct RenderedTab {
     width: u16,
 }
 
-fn tab_database_kind(app: &App, tab: &WorkspaceTab) -> Option<DatabaseKind> {
-    let profile_id = match tab {
-        WorkspaceTab::Sql(tab) => tab.execution_target.as_ref()?.profile_id,
-        WorkspaceTab::Relation(tab) => tab.descriptor.key.profile_id,
-        WorkspaceTab::Dashboard(tab) => tab
-            .connection
-            .map(|connection| connection.profile_id)
-            .or(tab.profile_id)?,
-        WorkspaceTab::RedisBrowser(tab) => {
-            return app
-                .profiles
-                .iter()
-                .find(|profile| profile.id == tab.target.profile_id)
-                .map(|profile| profile.kind);
-        }
-        WorkspaceTab::MongoBrowser(_) => return Some(DatabaseKind::MongoDb),
-        WorkspaceTab::MongoConsole(_) => return Some(DatabaseKind::MongoDb),
-        WorkspaceTab::MongoDashboard(_) => return Some(DatabaseKind::MongoDb),
-        WorkspaceTab::PrincipalDdl(tab) => tab.entry.id.profile_id,
-    };
-
-    app.profiles
-        .iter()
-        .find(|profile| profile.id == profile_id)
-        .map(|profile| profile.kind)
-}
-
 const TAB_OVERFLOW_CONTROLS_WIDTH: u16 = 2;
 
 fn tab_viewport(widths: &[u16], active: usize, area_width: u16) -> TabViewport {
@@ -2660,121 +2635,116 @@ fn render_tabs(
     state: &mut UiState,
     icons: icons::IconSet,
 ) {
+    // A profile suffix distinguishes connections. Within one connection add
+    // only the differing namespace components to equally named table tabs.
+    let mut namespaces = HashMap::new();
+    for tab in &app.tabs {
+        if let WorkspaceTab::Relation(tab) = tab {
+            let name = &tab.descriptor.qualified_name;
+            let (first, database, schema) = namespaces
+                .entry((tab.descriptor.key.profile_id, tab.title()))
+                .or_insert((name, false, false));
+            *database |= first.database != name.database;
+            *schema |= first.schema != name.schema;
+        }
+    }
     let rendered_tabs = app
         .tabs
         .iter()
         .enumerate()
         .map(|(index, tab)| {
-            let title = if let Some(console) = tab.as_console() {
-                let connection_name = console.execution_target.as_ref().map_or_else(
-                    || "Unbound".to_owned(),
-                    |target| {
-                        app.profiles
-                            .iter()
-                            .find(|profile| profile.id == target.profile_id)
-                            .map_or_else(
-                                || "Invalid target".to_owned(),
-                                |profile| {
-                                    if target.is_valid(profile) {
-                                        profile.name.clone()
-                                    } else {
-                                        format!("Invalid:{}", profile.name)
-                                    }
-                                },
-                            )
-                    },
-                );
-                let prefix = if app.is_temporary_console(console.id) {
-                    "TEMP · "
-                } else {
-                    ""
-                };
-                format!("{prefix}{} @{connection_name}", tab.title())
-            } else {
-                let connection_name = match tab {
-                    WorkspaceTab::Relation(relation) => app
-                        .profiles
-                        .iter()
-                        .find(|profile| profile.id == relation.descriptor.key.profile_id)
-                        .map(|profile| profile.name.clone())
-                        .unwrap_or_else(|| "Invalid target".to_owned()),
-                    WorkspaceTab::Dashboard(dashboard) => dashboard
-                        .connection
-                        .or_else(|| {
-                            dashboard.profile_id.map(|profile_id| {
-                                crate::identity::ConnectionIdentity {
-                                    profile_id,
-                                    generation: 0,
-                                }
-                            })
-                        })
-                        .and_then(|connection| {
-                            app.profiles
-                                .iter()
-                                .find(|profile| profile.id == connection.profile_id)
-                        })
-                        .map(|profile| profile.name.clone())
-                        .unwrap_or_else(|| "Unbound".to_owned()),
-                    WorkspaceTab::Sql(_) => unreachable!(),
-                    WorkspaceTab::RedisBrowser(redis) => app
-                        .profiles
-                        .iter()
-                        .find(|profile| profile.id == redis.target.profile_id)
-                        .map(|profile| profile.name.clone())
-                        .unwrap_or_else(|| "Invalid target".to_owned()),
-                    WorkspaceTab::MongoDashboard(dashboard) => app
-                        .profiles
-                        .iter()
-                        .find(|profile| profile.id == dashboard.profile_id)
-                        .map(|profile| profile.name.clone())
-                        .unwrap_or_else(|| "Invalid target".to_owned()),
-                    WorkspaceTab::MongoBrowser(mongo) => app
-                        .profiles
-                        .iter()
-                        .find(|profile| profile.id == mongo.profile_id)
-                        .map(|profile| profile.name.clone())
-                        .unwrap_or_else(|| "Invalid target".to_owned()),
-                    WorkspaceTab::MongoConsole(mongo) => app
-                        .profiles
-                        .iter()
-                        .find(|profile| profile.id == mongo.profile_id)
-                        .map(|profile| profile.name.clone())
-                        .unwrap_or_else(|| "Invalid target".to_owned()),
-                    WorkspaceTab::PrincipalDdl(principal) => app
-                        .profiles
-                        .iter()
-                        .find(|profile| profile.id == principal.entry.id.profile_id)
-                        .map(|profile| profile.name.clone())
-                        .unwrap_or_else(|| "Invalid target".to_owned()),
-                };
-                match tab {
-                    WorkspaceTab::RedisBrowser(redis) => {
-                        format!("db{}@{connection_name}", redis.target.database)
-                    }
-                    WorkspaceTab::PrincipalDdl(principal) => {
-                        format!("{}@{connection_name}", principal.entry.name)
-                    }
-                    _ => format!("{} @{connection_name}", tab.title()),
-                }
+            let profile = tab
+                .profile_id()
+                .and_then(|id| app.profiles.iter().find(|profile| profile.id == id));
+            let kind = match tab {
+                WorkspaceTab::MongoBrowser(_)
+                | WorkspaceTab::MongoConsole(_)
+                | WorkspaceTab::MongoDashboard(_) => Some(DatabaseKind::MongoDb),
+                _ => profile.map(|profile| profile.kind),
             };
-            let title = sanitize_terminal_text(&title)
-                .chars()
-                .take(48)
-                .collect::<String>();
             let icon = match tab {
                 WorkspaceTab::Relation(tab) => icons.catalog(tab.descriptor.kind),
-                _ => tab_database_kind(app, tab)
+                _ => kind
                     .map(|kind| icons.database(kind))
                     .unwrap_or_else(|| icons.catalog(CatalogKind::Database)),
             };
-            let icon_color = tab_database_kind(app, tab).map(|kind| icons.database_color(kind));
-            let label = format!(" {icon} {title} ");
+            let icon_color = kind.map(|kind| icons.database_color(kind));
             let can_close = index != 0 || tab.as_console().is_some();
             let marker = if can_close {
                 format!("{} ", icons.close())
             } else {
                 String::new()
             };
+            let title = match tab {
+                WorkspaceTab::Sql(console) if app.is_temporary_console(console.id) => {
+                    format!("TEMP · {}", tab.title())
+                }
+                WorkspaceTab::Relation(relation) => {
+                    let (_, database, schema) =
+                        namespaces[&(relation.descriptor.key.profile_id, tab.title())];
+                    let name = &relation.descriptor.qualified_name;
+                    let namespace = target_label::location(
+                        kind,
+                        if database {
+                            name.database.as_deref().unwrap_or_default()
+                        } else {
+                            ""
+                        },
+                        if schema { name.schema.as_deref() } else { None },
+                    );
+                    if namespace.is_empty() {
+                        tab.title().to_owned()
+                    } else {
+                        format!("{namespace}.{}", tab.title())
+                    }
+                }
+                WorkspaceTab::RedisBrowser(redis) => format!("db{}", redis.target.database),
+                WorkspaceTab::PrincipalDdl(principal) => principal.entry.name.clone(),
+                _ => tab.title().to_owned(),
+            };
+            let separator = if matches!(
+                tab,
+                WorkspaceTab::RedisBrowser(_) | WorkspaceTab::PrincipalDdl(_)
+            ) {
+                "@"
+            } else {
+                " @"
+            };
+            let title = target_label::single_line(&title);
+            let budget = area
+                .width
+                .saturating_sub(
+                    TAB_OVERFLOW_CONTROLS_WIDTH + icon.cell_width() + marker.cell_width() + 3,
+                )
+                .min(48)
+                .saturating_sub(separator.cell_width());
+            let name_width = budget.saturating_sub(title.cell_width().min(budget / 2));
+            let target = tab
+                .as_console()
+                .and_then(|console| console.execution_target.as_ref());
+            let connection = match profile {
+                Some(profile) if target.is_some_and(|target| !target.is_valid(profile)) => {
+                    format!(
+                        "Invalid:{}",
+                        target_label::connection(
+                            profile,
+                            &app.profiles,
+                            name_width.saturating_sub(8)
+                        )
+                    )
+                }
+                Some(profile) => target_label::connection(profile, &app.profiles, name_width),
+                None if matches!(tab, WorkspaceTab::Dashboard(_))
+                    || (tab.as_console().is_some() && target.is_none()) =>
+                {
+                    "Unbound".to_owned()
+                }
+                None => "Invalid target".to_owned(),
+            };
+            let title =
+                target_label::middle(&title, budget.saturating_sub(connection.cell_width()));
+            let title = format!("{title}{separator}{connection}");
+            let label = format!(" {icon} {title} ");
             let label_width = label.cell_width();
             let marker_width = marker.cell_width();
             let width = label_width + marker_width;
@@ -3818,53 +3788,6 @@ fn render_editor(
     let bound_profile =
         bound_target.and_then(|target| app.profiles.iter().find(|p| p.id == target.profile_id));
     let badge = bound_profile.map(|p| environment_badge(p, theme));
-    let target = app
-        .active_console_opt()
-        .and_then(|tab| tab.execution_target.as_ref())
-        .and_then(|target| {
-            app.profiles
-                .iter()
-                .find(|profile| profile.id == target.profile_id)
-                .map(|profile| {
-                    let target_label = format!(
-                        "[{}] {}{}",
-                        profile.name,
-                        target.database,
-                        target
-                            .schema
-                            .as_deref()
-                            .map(|schema| format!(".{schema}"))
-                            .unwrap_or_default()
-                    );
-                    if app.connection.active_identity().is_some()
-                        && app.connection.target.as_ref() == Some(target)
-                        && app.sessions.get(target).is_some_and(|session| {
-                            session.status == crate::model::session::SessionStatus::Connected
-                        })
-                    {
-                        format!("{target_label} READY")
-                    } else if app.connection.pending_target.as_ref() == Some(target) {
-                        format!("{target_label} CONNECTING")
-                    } else if app
-                        .active_console_opt()
-                        .and_then(|tab| tab.target_error.as_ref())
-                        .is_some()
-                    {
-                        format!("{target_label} TARGET ERROR")
-                    } else if app.connection.active_identity().is_some() {
-                        format!("{target_label} TARGET INACTIVE")
-                    } else {
-                        format!("{target_label} OFFLINE")
-                    }
-                })
-        })
-        .unwrap_or_else(|| {
-            if app.connection.active_identity().is_some() {
-                "TARGET REQUIRED".to_owned()
-            } else {
-                "OFFLINE / NO TARGET".to_owned()
-            }
-        });
     let transaction = match app
         .active_console_opt()
         .map(|tab| (tab.transaction_mode, tab.transaction_state))
@@ -3919,19 +3842,8 @@ fn render_editor(
         query_status.map_or(0, |(label, _)| format!(" {label} ").cell_width());
     let available_width = area.width.saturating_sub(2);
     let badge_width = badge.as_ref().map_or(0, |s| s.content.cell_width());
-    // Narrow panes keep the operation and transaction on the top border.
-    // Move the target to the bottom border instead of dropping either label.
-    let target_below = badge.is_some()
-        && compact_left_title.cell_width()
-            + query_segment_width
-            + badge_width
-            + transaction_segment.cell_width()
-            + 11
-            > available_width;
-    let required_context_width = query_segment_width
-        .saturating_add(if target_below { 0 } else { badge_width })
-        .saturating_add(transaction_segment.cell_width());
-    let remaining = available_width.saturating_sub(required_context_width);
+    let remaining =
+        available_width.saturating_sub(query_segment_width + transaction_segment.cell_width());
     let left_title = if full_left_title.cell_width() <= remaining {
         full_left_title
     } else if temporary && remaining >= 32 {
@@ -3944,30 +3856,60 @@ fn render_editor(
     let spare = remaining.saturating_sub(left_title.cell_width());
     let show_diagnostics =
         !diagnostic_segment.is_empty() && diagnostic_segment.cell_width() <= spare;
-    let spare = if target_below {
-        available_width.saturating_sub(badge_width)
-    } else if show_diagnostics {
-        spare - diagnostic_segment.cell_width()
+    // Keep the operation and transaction on top. Reserve enough room for
+    // a short profile identifier, a database and the session status together.
+    let inline_space = spare.saturating_sub(if show_diagnostics {
+        diagnostic_segment.cell_width()
     } else {
-        spare
-    };
-    let mut target_segment = format!(" {} ", sanitize_terminal_text(&target));
-    if let (Some(profile), Some(target)) = (bound_profile, bound_target) {
-        let id = target.connection_label(&app.profiles);
-        let ambiguous = app
-            .profiles
-            .iter()
-            .any(|p| p.id != profile.id && p.name == profile.name);
-        if ambiguous || target_segment.cell_width() > spare {
-            let short = format!(" #{} ", id);
-            let db = sanitize_terminal_text(&target.database);
-            target_segment = if short.cell_width() + db.cell_width() < spare {
-                format!("{short}{db} ")
-            } else {
-                short
-            };
-        }
+        0
+    });
+    let target_below = badge.is_some() && inline_space < badge_width + 34;
+    let spare = if target_below {
+        available_width
+    } else {
+        inline_space
     }
+    .saturating_sub(badge_width);
+    let target_segment = match (bound_target, bound_profile) {
+        (Some(target), Some(profile)) => {
+            let status = if !target.is_valid(profile) {
+                "INVALID TARGET"
+            } else if app.connection.active_identity().is_some()
+                && app.connection.target.as_ref() == Some(target)
+                && app.sessions.get(target).is_some_and(|session| {
+                    session.status == crate::model::session::SessionStatus::Connected
+                })
+            {
+                "READY"
+            } else if app.connection.pending_target.as_ref() == Some(target) {
+                "CONNECTING"
+            } else if app
+                .active_console_opt()
+                .is_some_and(|tab| tab.target_error.is_some())
+            {
+                "TARGET ERROR"
+            } else if app.connection.active_identity().is_some() {
+                "TARGET INACTIVE"
+            } else {
+                "OFFLINE"
+            };
+            let location = target_label::location(
+                Some(profile.kind),
+                &target.database,
+                target.schema.as_deref(),
+            );
+            let (name, location) = target_label::parts(
+                profile,
+                &app.profiles,
+                &location,
+                spare.saturating_sub(status.cell_width() + 6),
+            );
+            format!(" [{name}] {location} {status} ")
+        }
+        (Some(_), None) => " INVALID TARGET ".to_owned(),
+        (None, _) if app.connection.active_identity().is_some() => " TARGET REQUIRED ".to_owned(),
+        _ => " OFFLINE / NO TARGET ".to_owned(),
+    };
     let show_target = target_segment.cell_width() <= spare;
     let mut context = Vec::new();
     let mut bottom = Vec::new();
@@ -5839,151 +5781,169 @@ fn render_overlay(
             candidates,
             selected,
             console_id,
-            ..
+            execution,
         } => {
             const MAX_VISIBLE_ROWS: usize = 16;
-            let height = (candidates.len().min(MAX_VISIBLE_ROWS) as u16)
-                .saturating_add(5)
-                .clamp(8, 24);
-            let popup = centered(area, 68, height);
-            frame.render_widget(Clear, popup);
-            let block = panel_block(" TARGET SELECTOR ", true, theme);
-            let inner = block.inner(popup);
-            frame.render_widget(block, popup);
-            let visible_count = candidates
-                .len()
-                .min(MAX_VISIBLE_ROWS)
-                .min(usize::from(inner.height.saturating_sub(3)));
+            let height = (candidates.len().min(MAX_VISIBLE_ROWS) as u16 + 5).max(8);
+            let popup = centered(area, 76, height);
+            let inner = dialog::render_frame(frame, popup, " TARGET SELECTOR ", theme);
+            let [intent, rows, actions, help] = Layout::vertical([
+                Constraint::Length(1),
+                Constraint::Min(1),
+                Constraint::Length(1),
+                Constraint::Length(1),
+            ])
+            .areas(inner);
             let current = app
                 .tabs
                 .iter()
                 .find(|tab| console_id.is_none_or(|id| tab.id() == id))
                 .and_then(WorkspaceTab::as_console)
                 .and_then(|tab| tab.execution_target.as_ref());
+            let selected_target = candidates
+                .get(*selected)
+                .and_then(TargetSelectorCandidate::target);
+            let (mode, detail, confirm) = if let Some(pending) = execution {
+                // A REST target always consumes the full request, even from a SQL selection.
+                let rest = selected_target.is_some_and(|target| {
+                    app.profiles.iter().any(|profile| {
+                        profile.id == target.profile_id && profile.kind.is_search_rest()
+                    })
+                });
+                let scope = if rest {
+                    "One complete REST request"
+                } else {
+                    execution_confirm::sql_scope_label(pending.scope)
+                };
+                ("Bind and run", scope, "bind and run")
+            } else if console_id.is_some() {
+                ("Bind only", "No SQL will run", "bind only")
+            } else {
+                ("Connect", "Change the active connection", "connect")
+            };
+            let enter = if selected_target.is_some() {
+                confirm
+            } else if execution.is_some() || current.is_none() {
+                "stay offline"
+            } else {
+                "unbind"
+            };
+            frame.render_widget(
+                Paragraph::new(Line::from(vec![
+                    Span::styled(format!(" {mode} "), theme.title(true)),
+                    Span::styled(format!("· {detail}"), Style::new().fg(theme.text)),
+                ])),
+                intent,
+            );
+
+            // Only this dialog owns clicks, including the blank space below short lists.
+            state.hit_regions.clear();
+            state.input_selection_targets.clear();
+            let visible_count = candidates.len().min(usize::from(rows.height));
             let start = selected
                 .saturating_sub(visible_count.saturating_sub(1))
                 .min(candidates.len().saturating_sub(visible_count));
-            let end = start.saturating_add(visible_count);
-            let mut lines = Vec::with_capacity(visible_count.saturating_add(2));
-            lines.extend(
-                candidates[start..end]
-                    .iter()
-                    .enumerate()
-                    .map(|(offset, candidate)| {
-                        let index = start + offset;
-                        let marker = if index == *selected { ">" } else { " " };
-                        let (profile, profile_label, target_label, current_candidate) =
-                            match candidate {
-                                TargetSelectorCandidate::None => (
-                                    None,
-                                    String::new(),
-                                    "No connection".to_owned(),
-                                    current.is_none(),
-                                ),
-                                TargetSelectorCandidate::Target(target) => {
-                                    let profile = app
-                                        .profiles
-                                        .iter()
-                                        .find(|profile| profile.id == target.profile_id);
-                                    let profile_label = profile
-                                        .map(|profile| {
-                                            format!("{}: ", sanitize_terminal_text(&profile.name))
-                                        })
-                                        .unwrap_or_default();
-                                    let target_label = format!(
-                                        "{}{}",
-                                        sanitize_terminal_text(&target.database),
-                                        target
-                                            .schema
-                                            .as_deref()
-                                            .map(|schema| {
-                                                format!(".{}", sanitize_terminal_text(schema))
-                                            })
-                                            .unwrap_or_default(),
-                                    );
-                                    (
-                                        profile,
-                                        profile_label,
-                                        target_label,
-                                        current == Some(target),
-                                    )
-                                }
-                            };
-                        let current_marker = if current_candidate { " current" } else { "" };
-                        let target_label = format!("{target_label}{current_marker}");
-                        let background = if index == *selected {
-                            theme.selection
-                        } else {
-                            theme.surface_raised
-                        };
-                        let text_style = if index == *selected {
-                            Style::new()
-                                .fg(theme.text)
-                                .bg(background)
-                                .add_modifier(Modifier::BOLD)
-                        } else if current_candidate {
-                            Style::new().fg(theme.accent).bg(background)
-                        } else {
-                            Style::new().fg(theme.text).bg(background)
-                        };
-                        let icon = profile.map(|profile| icons.database(profile.kind));
-                        let icon_width = icon.map_or(0, |icon| usize::from(icon.cell_width()));
-                        let prefix = format!("{marker} ");
-                        let text_width = usize::from(inner.width)
-                            .saturating_sub(usize::from(prefix.cell_width()))
-                            .saturating_sub(usize::from(profile_label.cell_width()))
-                            .saturating_sub(icon_width.saturating_add(1));
-                        let mut spans = vec![Span::styled(prefix, text_style)];
-                        if let Some(profile) = profile {
-                            spans.push(Span::styled(
-                                format!("{} ", icons.database(profile.kind)),
-                                Style::new()
-                                    .fg(icons.database_color(profile.kind))
-                                    .bg(background),
-                            ));
-                        }
-                        spans.push(Span::styled(profile_label, text_style));
-                        spans.push(Span::styled(
-                            truncate_to_cells(&target_label, text_width),
-                            text_style,
+            for (offset, candidate) in candidates[start..start + visible_count].iter().enumerate() {
+                let index = start + offset;
+                let active = index == *selected;
+                let is_current = execution.is_none() && current == candidate.target();
+                let style = if active {
+                    Style::new()
+                        .fg(theme.text)
+                        .bg(theme.selection)
+                        .add_modifier(Modifier::BOLD)
+                } else {
+                    Style::new().fg(if is_current { theme.accent } else { theme.text })
+                };
+                let marker = if is_current { " current" } else { "" };
+                let mut line = Line::from(if active { "> " } else { "  " });
+                if let Some(target) = candidate.target() {
+                    let profile = app.profiles.iter().find(|p| p.id == target.profile_id);
+                    let location = target_label::location(
+                        profile.map(|p| p.kind),
+                        &target.database,
+                        target.schema.as_deref(),
+                    );
+                    if let Some(profile) = profile {
+                        line.push_span(environment_badge(profile, theme));
+                        line.push_span(Span::styled(
+                            format!("{} ", icons.database(profile.kind)),
+                            Style::new().fg(icons.database_color(profile.kind)),
                         ));
-                        Line::from(spans)
-                    }),
-            );
-            lines.push(Line::raw(""));
-            lines.push(Line::from(Span::styled(
-                " Cancel ",
-                Style::new().fg(theme.text).bg(theme.surface_raised),
-            )));
-            let cancel_y = inner.y.saturating_add(visible_count as u16 + 2);
-            if inner.width > 0 && cancel_y < inner.bottom() {
+                        if execution.is_some() && profile.kind.is_search_rest() {
+                            line.push_span("Full REST · ");
+                        }
+                    }
+                    let available = rows
+                        .width
+                        .saturating_sub(line.width() as u16 + marker.cell_width() + 2);
+                    let (name, location) = if let Some(profile) = profile {
+                        target_label::parts(profile, &app.profiles, &location, available)
+                    } else {
+                        let name = format!("#{}", target.connection_label(&app.profiles));
+                        let location = target_label::middle(
+                            &location,
+                            available.saturating_sub(name.cell_width()),
+                        );
+                        (name, location)
+                    };
+                    line.push_span(format!("{name}: {location}"));
+                } else {
+                    line.push_span(if execution.is_some() {
+                        "No connection · cancel run"
+                    } else {
+                        "No connection"
+                    });
+                }
+                line.push_span(marker);
+                let row = Rect::new(rows.x, rows.y + offset as u16, rows.width, 1);
+                frame.render_widget(Paragraph::new(line).style(style), row);
                 state.hit_regions.push(HitRegion {
-                    area: Rect::new(inner.x, cancel_y, inner.width, 1),
+                    area: row,
+                    target: HitTarget::TargetSelectorRow(index),
+                });
+            }
+
+            let instruction = if candidates.iter().all(|row| row.target().is_none()) {
+                " Add a connection in Explorer first".to_owned()
+            } else {
+                format!(" Click a target to {confirm}")
+            };
+            frame.render_widget(
+                Paragraph::new(instruction).style(Style::new().fg(theme.muted)),
+                actions,
+            );
+            for action in dialog::render_actions_aligned(
+                frame,
+                actions,
+                &[DialogButton {
+                    label: "Cancel",
+                    tone: DialogTone::Normal,
+                    emphasis: dialog::DialogEmphasis::Secondary,
+                    enabled: true,
+                }],
+                None,
+                dialog::DialogActionAlignment::Right,
+                theme,
+            ) {
+                state.hit_regions.push(HitRegion {
+                    area: action.area,
                     target: HitTarget::TargetSelectorCancel,
                 });
             }
-            for (offset, _) in candidates[start..end].iter().enumerate() {
-                let index = start + offset;
-                let row = inner.y.saturating_add(offset as u16);
-                if inner.width > 0 && row < inner.bottom() {
-                    state.hit_regions.push(HitRegion {
-                        area: Rect::new(inner.x, row, inner.width, 1),
-                        target: HitTarget::TargetSelectorRow(index),
-                    });
-                }
-            }
+            let navigation = if help.width >= 56 {
+                "j/k or Up/Down"
+            } else {
+                "j/k"
+            };
             shortcut_hints::render_interactive(
                 frame,
-                Rect::new(inner.x, inner.bottom().saturating_sub(1), inner.width, 1),
+                help,
                 &[
-                    ShortcutHint::with_keys(
-                        "j/k or Up/Down",
-                        "select",
-                        [KeyEvent::new(KeyCode::Down, KeyModifiers::NONE)],
-                    ),
+                    ShortcutHint::new(navigation, "select"),
                     ShortcutHint::with_keys(
                         "Enter",
-                        "confirm",
+                        enter,
                         [KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)],
                     ),
                     ShortcutHint::with_keys(
@@ -5994,12 +5954,8 @@ fn render_overlay(
                 ],
                 theme,
                 theme.surface_raised,
-                Alignment::Center,
+                Alignment::Left,
                 state,
-            );
-            frame.render_widget(
-                Paragraph::new(lines).style(Style::new().fg(theme.text).bg(theme.surface_raised)),
-                inner,
             );
         }
         Overlay::DatabaseSelector(selector) => {
@@ -7568,27 +7524,18 @@ fn render_console_manager(
                         let target_valid = target
                             .zip(profile)
                             .is_some_and(|(target, profile)| target.is_valid(profile));
-                        let connection = profile.map_or_else(
-                            || {
-                                if target.is_none() {
-                                    "Unbound"
-                                } else {
-                                    "Invalid target"
-                                }
-                                .to_owned()
-                            },
-                            |profile| {
-                                if target_valid {
-                                    profile.name.clone()
-                                } else {
-                                    "Invalid target".to_owned()
-                                }
-                            },
-                        );
+                        let connection = move |width| match profile {
+                            Some(profile) if target_valid => {
+                                target_label::connection(profile, &app.profiles, width)
+                            }
+                            _ if target.is_none() => target_label::middle("Unbound", width),
+                            _ => target_label::middle("Invalid target", width),
+                        };
                         let location = target.map_or_else(String::new, |target| {
-                            target.schema.as_deref().map_or_else(
-                                || target.database.clone(),
-                                |schema| format!("{}/{}", target.database, schema),
+                            target_label::location(
+                                profile.map(|p| p.kind),
+                                &target.database,
+                                target.schema.as_deref(),
                             )
                         });
                         let icon = profile.map(|profile| {
@@ -7606,11 +7553,12 @@ fn render_console_manager(
                     .map(|(_, _, location, _)| usize::from(location.cell_width()))
                     .max()
                     .unwrap_or(0)
-                    .min(28usize);
+                    .min(28)
+                    .min(available / 3);
                 let connection_natural = rows
                     .iter()
                     .map(|(_, connection, _, icon)| {
-                        usize::from(connection.cell_width())
+                        usize::from(connection(u16::MAX).cell_width())
                             + icon
                                 .as_ref()
                                 .map_or(0, |(icon, _)| usize::from(icon.cell_width()) + 1)
@@ -7619,7 +7567,7 @@ fn render_console_manager(
                     .unwrap_or(0);
                 let connection_width = connection_natural.min(
                     available
-                        .saturating_sub(location_width + 8)
+                        .saturating_sub(location_width + 16) // leave eight cells for the console name
                         .min(available * 3 / 5),
                 );
                 let right_width = connection_width + location_width + 2usize;
@@ -7637,12 +7585,12 @@ fn render_console_manager(
                         (_, true) => "●",
                         (_, false) => "○",
                     };
-                    let connection = truncate_to_cells(connection, connection_width);
-                    let location = truncate_to_cells(location, location_width);
-                    let connection_used = usize::from(connection.cell_width())
-                        + icon
-                            .as_ref()
-                            .map_or(0, |(icon, _)| usize::from(icon.cell_width()) + 1);
+                    let icon_width = icon
+                        .as_ref()
+                        .map_or(0, |(icon, _)| usize::from(icon.cell_width()) + 1);
+                    let connection = connection(connection_width.saturating_sub(icon_width) as u16);
+                    let location = target_label::middle(location, location_width as u16);
+                    let connection_used = usize::from(connection.cell_width()) + icon_width;
                     let connection_padding = connection_width.saturating_sub(connection_used);
                     let location_padding =
                         location_width.saturating_sub(usize::from(location.cell_width()));

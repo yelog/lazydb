@@ -142,17 +142,21 @@ top-right border are also mouse controls. Clicking the target opens the same
 execution-target selector as `Space d`; clicking a valid target row confirms it
 immediately, just like selecting it and pressing `Enter`. The selector contains
 the profile default and currently loaded catalog targets when the target's
-connection is online. The selector also contains `No connection`. Selecting a
-target only binds the Console; it does not connect. Running SQL establishes or
-reuses that connection, while `No connection` keeps the Console available for
-offline editing and formatting.
+connection is online. In **Bind only** mode, selecting a target changes the
+Console binding without connecting or executing SQL. When an unbound Console
+opens the selector from a run command, **Bind and run** shows the execution
+scope. Selecting a target continues that run, including any required safety
+review. Choosing `No connection` cancels the pending run and keeps the Console
+available for offline editing and formatting.
 Selecting an already-online current target is a no-op.
 `Space D` and the workspace header database name select the active connection
 database without rebinding existing Console or Relation tabs; `Space d` remains
 the per-Console target selector.
 
 When the current SQL Editor transaction is idle, clicking the transaction status
-toggles between `Auto` and `Manual` immediately. With an active, aborted, or
+toggles between `Auto` and `Manual` if the bound driver supports manual transactions.
+Binding a draft to an auto-commit-only target such as ClickHouse resets its mode
+to `Auto`. With an active, aborted, or
 unknown-outcome transaction, the transaction menu remains available so the
 existing resolution and confirmation flow can enforce its safety restrictions.
 Running queries and in-progress transaction operations never bypass those
@@ -1270,7 +1274,11 @@ Enter/y clears the unknown outcome. Esc/n/q cancels.
 
 ### Target Selector
 
-`j/k` or Up/Down moves between targets; Enter confirms; Esc cancels.
+`j/k` or Up/Down moves between targets. Each row shows the environment and
+read-only (`RO`) or read/write (`RW`) setting. `Enter` or a click accepts the
+row. `Space d` opens **Bind only**. An unbound `F5` opens **Bind and run**
+for the statement or selection, and `Shift-F5` requests the entire editor.
+REST targets use a complete request. `Esc` cancels the choice and any pending run.
 
 ### Delete SQL Editor
 
