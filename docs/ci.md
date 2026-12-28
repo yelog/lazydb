@@ -155,10 +155,33 @@ setting only `RUSTC_WRAPPER` does not cache that work. Prebuilt build images or
 feature changes should be evaluated separately if image preparation or cold
 native compilation remains a bottleneck.
 
+## macOS runner capacity
+
+`Retry macOS capacity failures` runs on Ubuntu after CI or Pages fails. It
+checks the macOS Rust and DuckDB jobs in CI and the macOS online installation
+in Pages. Release is outside its scope.
+
+Every unsuccessful job must be an eligible cancellation with no assigned
+runner and no steps. GitHub's check annotations must confirm both a hosted
+runner acquisition failure and a macOS capacity shortage. Missing evidence,
+manual cancellation or a test failure stops automatic retries.
+
+After 60 seconds the workflow checks that the same attempt still needs a
+retry and that no newer CI run for that branch or newer Pages run exists.
+It retries the affected jobs together and monitors the original run. The
+limit is four attempts in total, including the initial run and any manual
+reruns. Successful jobs, including the Pages deployment, are preserved.
+
+The workflow uses the default branch's script and the built-in GitHub token.
+It never checks out the triggering PR or executes its artifacts. Keep the
+allowlist in `scripts/ci/retry-macos.py` limited to jobs without dependents,
+since GitHub also reruns downstream jobs.
+
 ## Local validation
 
 ```sh
-actionlint .github/workflows/ci.yml .github/workflows/release.yml
+actionlint .github/workflows/*.yml
+python3 -I scripts/ci/test-retry-macos.py
 shellcheck scripts/release/build-linux.sh scripts/release/test-distribution.sh
 shellcheck scripts/release/build-container-image.sh scripts/release/publish-container-image.sh scripts/release/test-container-image.sh
 shellcheck scripts/ci/rust-cache-command.sh

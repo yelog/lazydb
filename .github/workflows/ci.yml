@@ -126,6 +126,8 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with: { persist-credentials: false }
       - run: rustup toolchain install 1.94.0 --profile minimal --no-self-update
+      - name: Test macOS runner retry policy
+        run: python3 -I scripts/ci/test-retry-macos.py
       - run: sh scripts/release/test-distribution.sh
       - name: Require native Linux ELF scan and strip test
         run: |
